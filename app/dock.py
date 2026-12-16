@@ -260,7 +260,7 @@ class WindowDocker:
         self._last_rect: dict[str, int] | None = None
         self._orig_game: dict[str, Any] | None = None
         self._orig_app: dict[str, Any] | None = None
-        self._stop_event = threading.Event()
+        self._stop_event: threading.Event | None = None
         self._z_thread: threading.Thread | None = None
         self._last_error: str = ""
         self._last_reason: str = "never_enabled"
@@ -607,7 +607,7 @@ class WindowDocker:
                 self._set_topmost_locked(g_hwnd, True)
             elif self._is_topmost:
                 self._set_topmost_locked(g_hwnd, False)
-            self._ensure_z_thread_locked()
+            self._ensure_z_thread_locked(force_restart=True)
             return {"ok": True, **self.status()}
 
     def update(self, rect_css: dict[str, Any], dpr: float = 1.0, aspect: str = "native") -> dict[str, Any]:
@@ -619,6 +619,7 @@ class WindowDocker:
             return {"ok": False, "error": "올바른 프레임 좌표(rect_css)가 필요해요."}
         norm_aspect = _normalize_aspect(aspect)
 
+        disable_req: tuple[bool, bool, str, str] | None = None
         with self._lock:
             if not self._active:
                 return {"ok": True, "skipped": True, **self.status()}
@@ -626,14 +627,24 @@ class WindowDocker:
             a_hwnd = self._app_hwnd
             if not self._api.is_window(g_hwnd):
                 self._last_reason = "game_closed"
-                self.disable(restore_game=False, restore_app=True, reason="game_closed")
-                return {"ok": False, "error": "게임 창이 닫혀 도킹을 해제했어요."}
-            if not self._api.is_window(a_hwnd):
+                disable_req = (False, True, "game_closed", "게임 창이 닫혀 도킹을 해제했어요.")
+            elif not self._api.is_window(a_hwnd):
                 self._last_reason = "app_closed"
-                self.disable(restore_game=True, restore_app=False, reason="app_closed")
-                return {"ok": False, "error": "앱 창이 닫혀 도킹을 해제했어요."}
-            if self._api.is_iconic(g_hwnd):
+                disable_req = (True, False, "app_closed", "앱 창이 닫혀 도킹을 해제했어요.")
+            elif self._api.is_iconic(g_hwnd):
                 return {"ok": True, "skipped": True, **self.status()}
+        if disable_req is not None:
+            rg, ra, rsn, err_msg = disable_req
+            res_dis = self.disable(restore_game=rg, restore_app=ra, reason=rsn, expected_game_hwnd=g_hwnd)
+            if res_dis.get("ignored"):
+                return {"ok": True, "skipped": True, **self.status()}
+            return {"ok": False, "error": err_msg}
+
+        with self._lock:
+            if not self._active:
+                return {"ok": True, "skipped": True, **self.status()}
+            g_hwnd = self._game_hwnd
+            a_hwnd = self._app_hwnd
 
             size_override: tuple[int, int] | None = None
             keep_size = norm_aspect == "native"
@@ -704,6 +715,7 @@ class WindowDocker:
         restore_app: bool = True,
         reason: str = "disable",
         client_id: str = "",
+        expected_game_hwnd: int = 0,
     ) -> dict[str, Any]:
         """도킹을 해제하고 저장된 원래 창 위치·상태를 복원합니다."""
         if not self._is_windows():
@@ -712,14 +724,21 @@ class WindowDocker:
             cid = str(client_id or "").strip()[:80]
             if cid and self._owner_client_id and cid != self._owner_client_id:
                 return {"ok": True, "ignored": True, "reason": "stale_client"}
+            exp = int(expected_game_hwnd or 0)
+            if exp and self._game_hwnd != exp:
+                return {"ok": True, "ignored": True, "reason": "stale_game"}
             was_active = self._active
             prev_game = self._game_hwnd
+            prev_app = self._app_hwnd
             had_topmost = self._is_topmost
             self._active = False
             self._owner_client_id = ""
             if was_active:
                 self._last_reason = str(reason or "disable")
-            self._stop_event.set()
+            stop_ev = self._stop_event
+            self._stop_event = None
+            if stop_ev is not None:
+                stop_ev.set()
             z_thread = self._z_thread
             self._z_thread = None
             orig_game = self._orig_game
@@ -729,21 +748,37 @@ class WindowDocker:
             self._game_hwnd = 0
             self._app_hwnd = 0
             self._last_rect = None
+            self._is_topmost = False
 
         if z_thread is not None and z_thread.is_alive() and z_thread is not threading.current_thread():
             z_thread.join(timeout=1.5)
 
         with self._lock:
-            if not self._active:
-                if prev_game and (was_active or had_topmost or self._is_topmost):
-                    self._set_topmost_locked(prev_game, False, force=True)
-                else:
-                    self._is_topmost = False
-                if was_active:
-                    if restore_app:
-                        self._restore_saved_locked(orig_app)
-                    if restore_game:
-                        self._restore_saved_locked(orig_game)
+            same_game_reenabled = bool(self._active and prev_game and self._game_hwnd == prev_game)
+            same_app_reenabled = bool(self._active and prev_app and self._app_hwnd == prev_app)
+            if prev_game and not same_game_reenabled:
+                if was_active or had_topmost:
+                    if not self._active:
+                        self._set_topmost_locked(prev_game, False, force=True)
+                    elif self._api.is_window(prev_game):
+                        try:
+                            self._api.set_window_pos(
+                                prev_game,
+                                HWND_NOTOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                            )
+                        except Exception:
+                            pass
+                if was_active and restore_game:
+                    self._restore_saved_locked(orig_game)
+            elif not self._active and not prev_game:
+                self._is_topmost = False
+            if was_active and restore_app and not same_app_reenabled:
+                self._restore_saved_locked(orig_app)
         return {"ok": True, **self.status()}
 
     def status(self) -> dict[str, Any]:
@@ -758,30 +793,39 @@ class WindowDocker:
                 "last_error": self._last_error,
             }
 
-    def _ensure_z_thread_locked(self) -> None:
-        if self._z_thread is not None and self._z_thread.is_alive():
+    def _ensure_z_thread_locked(self, *, force_restart: bool = False) -> None:
+        if (
+            not force_restart
+            and self._z_thread is not None
+            and self._z_thread.is_alive()
+            and self._stop_event is not None
+            and not self._stop_event.is_set()
+        ):
             return
-        self._stop_event.clear()
-        self._z_thread = threading.Thread(target=self._zorder_loop, name="dock-zorder", daemon=True)
+        if self._stop_event is not None:
+            self._stop_event.set()
+        stop_ev = threading.Event()
+        self._stop_event = stop_ev
+        self._z_thread = threading.Thread(target=self._zorder_loop, args=(stop_ev,), name="dock-zorder", daemon=True)
         self._z_thread.start()
 
-    def _zorder_loop(self) -> None:
-        while not self._stop_event.wait(_ZORDER_INTERVAL_SEC):
+    def _zorder_loop(self, stop_ev: threading.Event) -> None:
+        while not stop_ev.wait(_ZORDER_INTERVAL_SEC):
             with self._lock:
-                if not self._active:
+                if stop_ev.is_set() or not self._active:
                     break
                 g_hwnd = self._game_hwnd
                 a_hwnd = self._app_hwnd
             try:
                 if not self._api.is_window(g_hwnd):
-                    self.disable(restore_game=False, restore_app=True, reason="game_closed")
+                    self.disable(restore_game=False, restore_app=True, reason="game_closed", expected_game_hwnd=g_hwnd)
                     break
                 if not self._api.is_window(a_hwnd):
-                    self.disable(restore_game=True, restore_app=False, reason="app_closed")
+                    self.disable(restore_game=True, restore_app=False, reason="app_closed", expected_game_hwnd=g_hwnd)
                     break
                 want_top = self._should_be_topmost(a_hwnd, g_hwnd)
                 with self._lock:
-                    if not self._active or self._game_hwnd != g_hwnd or self._app_hwnd != a_hwnd:
+                    if stop_ev.is_set() or not self._active or self._game_hwnd != g_hwnd or self._app_hwnd != a_hwnd:
                         break
                     self._set_topmost_locked(g_hwnd, want_top)
             except Exception:

@@ -124,11 +124,24 @@
                 <span>미리보기 표시</span>
               </label>
 
-              <div class="preview-box" id="previewBox">
+              <div class="preview-box" id="previewBox" data-shield="none">
                 <img id="previewImg" class="preview-img" alt="게임 창 미리보기" hidden>
                 <div class="preview-empty" id="previewEmpty">감시를 시작하면 화면 미리보기가 표시됩니다.</div>
+                <div class="preview-shield-veil" id="previewShieldVeil" aria-hidden="true">화면 가림 · 마우스를 올리면 잠깐 보여요</div>
+                <span class="pilot-target-dot" id="pilotTargetDot" aria-hidden="true" hidden></span>
               </div>
               <p class="hint" id="previewHint" hidden>게임 창이 다른 창에 가려지지 않게 옆에 나란히 두세요.</p>
+
+              <div class="field preview-shield-field">
+                <label class="field-label" for="previewShieldSelect">안심 미리보기</label>
+                <select id="previewShieldSelect" class="control control-compact" aria-label="안심 미리보기">
+                  <option value="none" selected>그대로</option>
+                  <option value="dim">어둡게</option>
+                  <option value="blur">흐리게</option>
+                  <option value="hide">완전 가리기</option>
+                </select>
+                <p class="hint">미리보기 창에만 적용돼요. 실제 게임 창은 작게 두거나 채팅창에 시선을 두고 쓰세요.</p>
+              </div>
 
               <div class="meter-wrap">
                 <div class="meter-head">
@@ -1054,7 +1067,7 @@
                       <option value="medium">보통</option>
                       <option value="high">높음</option>
                     </select>
-                    <span class="hint">GPT-6 · Gemini 4/3에서 '낮음'으로 두면 답장이 빨라지고 토큰이 줄어요.</span>
+                    <span class="hint">GPT-6 등 OpenAI 호환 모델에서 '낮음'으로 두면 답장이 빨라지고 토큰이 줄어요.</span>
                   </div>
                 </div>
               </details>
@@ -1069,6 +1082,76 @@
                 <button type="button" class="btn btn-sm flex-1" id="btnClearChat">대화 비우기</button>
                 <button type="button" class="btn btn-sm flex-1" id="btnSaveLog">로그 저장 (.md)</button>
               </div>
+            </div>
+          </details>
+
+          <details class="panel" id="panelPilot">
+            <summary class="panel-summary">대리 플레이 (실험)</summary>
+            <div class="panel-body">
+              <div class="pilot-warn" role="note">싱글 스토리·비주얼노벨 게임 전용이에요. 온라인·안티치트 보호 게임에서는 쓰지 마세요. F9를 누르거나 마우스를 움직이면 즉시 멈춰요.</div>
+
+              <label class="check-row">
+                <input type="checkbox" id="chkPilotEnabled">
+                <span>대리 플레이 켜기</span>
+              </label>
+
+              <div class="field">
+                <label class="field-label" for="pilotSpeakerSelect">조종할 캐릭터</label>
+                <select id="pilotSpeakerSelect" class="control">
+                  <option value="">자동 (다 같이)</option>
+                </select>
+              </div>
+
+              <div class="pilot-num-grid">
+                <div class="field">
+                  <label class="field-label" for="pilotInterval">진행 간격 (초)</label>
+                  <input type="number" id="pilotInterval" class="control mono" min="3" max="30" step="1" value="5">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="pilotMaxActions">최대 연속 클릭</label>
+                  <input type="number" id="pilotMaxActions" class="control mono" min="1" max="200" step="1" value="30">
+                </div>
+              </div>
+
+              <div class="pilot-count-row">
+                <span class="field-label">누적 실행</span>
+                <div class="pilot-count-right">
+                  <span class="meta-badge mono" id="pilotCountBadge">0 / 30</span>
+                  <button type="button" class="btn btn-xs" id="btnPilotReset">초기화</button>
+                </div>
+              </div>
+
+              <label class="check-row">
+                <input type="checkbox" id="chkPilotConfirmChoices" checked>
+                <span>선택지·위험 버튼은 먼저 물어보기</span>
+              </label>
+              <label class="check-row">
+                <input type="checkbox" id="chkPilotGrid" checked>
+                <span>좌표 격자 안내 보내기 (정확도 향상)</span>
+              </label>
+              <label class="check-row">
+                <input type="checkbox" id="chkPilotPauseMouse" checked>
+                <span>마우스 움직이면 즉시 정지</span>
+              </label>
+
+              <div class="field">
+                <label class="field-label" for="pilotShieldSelect">안심 미리보기</label>
+                <select id="pilotShieldSelect" class="control control-compact" aria-label="대리 플레이 안심 미리보기">
+                  <option value="none" selected>그대로</option>
+                  <option value="dim">어둡게</option>
+                  <option value="blur">흐리게</option>
+                  <option value="hide">완전 가리기</option>
+                </select>
+              </div>
+
+              <div class="pilot-btn-grid">
+                <button type="button" class="btn btn-primary btn-sm" id="btnPilotStep" disabled>한 번 대신 누르기</button>
+                <button type="button" class="btn btn-sm" id="btnPilotAdvance" disabled>대사 1칸 (무료)</button>
+                <button type="button" class="btn btn-success btn-sm" id="btnPilotStart" disabled>자동 진행 시작</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btnPilotStop" disabled>자동 진행 멈춤</button>
+              </div>
+
+              <div class="inline-result pilot-status" id="pilotStatusText" role="status" aria-live="polite">대기 중</div>
             </div>
           </details>
         </div>
@@ -1162,6 +1245,16 @@
 
           <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden>최신 글로 이동</button>
 
+          <div class="pilot-confirm-wrap" id="pilotConfirmBanner" role="region" aria-label="대리 플레이 확인 요청" hidden>
+            <div class="pilot-confirm-inner">
+              <p class="pilot-confirm-text" id="pilotConfirmText"></p>
+              <div class="pilot-confirm-actions">
+                <button type="button" class="btn btn-primary btn-xs" id="btnPilotApprove">실행</button>
+                <button type="button" class="btn btn-xs" id="btnPilotReject">건너뛰기</button>
+              </div>
+            </div>
+          </div>
+
           <form class="composer composer-form" id="composerForm">
             <div class="composer-inner">
               <div class="sticker-popover" id="stickerPopover" role="dialog" aria-label="스티커 선택" hidden>
@@ -1175,10 +1268,16 @@
                 </div>
               </div>
               <div class="composer-top">
-                <label class="check-row check-sm">
-                  <input type="checkbox" id="chkAttachScreen" checked>
-                  <span>현재 화면 같이 보내기</span>
-                </label>
+                <div class="composer-top-left">
+                  <label class="check-row check-sm">
+                    <input type="checkbox" id="chkAttachScreen" checked>
+                    <span>현재 화면 같이 보내기</span>
+                  </label>
+                  <div class="pilot-quick-actions" id="pilotQuickActions" hidden>
+                    <button type="button" class="btn btn-xs" id="btnQuickPilotStep">대신 누르기</button>
+                    <button type="button" class="btn btn-xs btn-danger" id="btnQuickPilotStop" hidden>자동 정지</button>
+                  </div>
+                </div>
                 <span class="composer-hint">Enter 전송 · Shift+Enter 줄바꿈</span>
               </div>
               <div class="composer-row">

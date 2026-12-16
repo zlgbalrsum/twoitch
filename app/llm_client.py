@@ -74,6 +74,104 @@ _GEMINI_COMPANION_TTS_SCHEMA: dict[str, Any] = {
     },
     "required": ["messages"],
 }
+_PILOT_ACTION_ENUM = ["click", "right_click", "key", "wait", "ask_user"]
+_PILOT_KEY_ENUM = ["", "space", "enter", "escape", "up", "down", "left", "right"]
+
+
+def _build_openai_companion_schema(tts_required: bool, pilot_enabled: bool) -> dict[str, Any]:
+    if tts_required and not pilot_enabled:
+        return _OPENAI_COMPANION_TTS_SCHEMA
+    msg_props: dict[str, Any] = {
+        "speaker": {"type": "string"},
+        "text": {"type": "string"},
+    }
+    msg_req = ["speaker", "text"]
+    if tts_required:
+        msg_props["tts"] = {"type": "string"}
+        msg_req.append("tts")
+    root_props: dict[str, Any] = {
+        "messages": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": msg_props,
+                "required": msg_req,
+                "additionalProperties": False,
+            },
+        }
+    }
+    root_req = ["messages"]
+    if pilot_enabled:
+        root_props["action"] = {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": list(_PILOT_ACTION_ENUM)},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "key": {"type": "string", "enum": list(_PILOT_KEY_ENUM)},
+                "reason": {"type": "string"},
+                "needs_confirm": {"type": "boolean"},
+            },
+            "required": ["type", "x", "y", "key", "reason", "needs_confirm"],
+            "additionalProperties": False,
+        }
+        root_req.append("action")
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "companion_pilot_reply" if pilot_enabled else "companion_reply",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": root_props,
+                "required": root_req,
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _build_gemini_companion_schema(tts_required: bool, pilot_enabled: bool) -> dict[str, Any]:
+    if tts_required and not pilot_enabled:
+        return _GEMINI_COMPANION_TTS_SCHEMA
+    msg_props: dict[str, Any] = {
+        "speaker": {"type": "STRING"},
+        "text": {"type": "STRING"},
+    }
+    msg_req = ["speaker", "text"]
+    if tts_required:
+        msg_props["tts"] = {"type": "STRING"}
+        msg_req.append("tts")
+    root_props: dict[str, Any] = {
+        "messages": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": msg_props,
+                "required": msg_req,
+            },
+        }
+    }
+    root_req = ["messages"]
+    if pilot_enabled:
+        root_props["action"] = {
+            "type": "OBJECT",
+            "properties": {
+                "type": {"type": "STRING", "enum": list(_PILOT_ACTION_ENUM)},
+                "x": {"type": "NUMBER"},
+                "y": {"type": "NUMBER"},
+                "key": {"type": "STRING", "enum": list(_PILOT_KEY_ENUM)},
+                "reason": {"type": "STRING"},
+                "needs_confirm": {"type": "BOOLEAN"},
+            },
+            "required": ["type", "x", "y", "key", "reason", "needs_confirm"],
+        }
+        root_req.append("action")
+    return {
+        "type": "OBJECT",
+        "properties": root_props,
+        "required": root_req,
+    }
 
 _VERTEX_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 _THINKING_LIMIT_MSG = (
@@ -220,7 +318,7 @@ def redact(text: str, secrets: Iterable[str] | None = None) -> str:
     if secrets:
         for sec in secrets:
             s = str(sec or "").strip()
-            if not s:
+            if len(s) < 4:
                 continue
             tokens.append(s)
             if "\n" in s:
@@ -324,7 +422,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
         if m:
             spk = m.group(1).strip().strip('"').strip("'")
             body = m.group(2).strip().strip('"').strip("'")
-            if spk and body and spk.lower() not in ("http", "https", "speaker", "text", "messages") and "{" not in spk and not spk.startswith("["):
+            if spk and body and spk.lower() not in ("http", "https", "speaker", "text", "messages", "action", "type", "reason", "needs_confirm", "key", "x", "y", "tts") and "{" not in spk and not spk.startswith("["):
                 line_msgs.append({"speaker": spk[:40], "text": body})
                 continue
         line_msgs.append({"speaker": default_speaker, "text": line})
@@ -332,6 +430,32 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
     if line_msgs:
         return line_msgs
     return [{"speaker": default_speaker, "text": plain}]
+
+
+def parse_llm_pilot_action(raw: str) -> dict[str, Any] | None:
+    """모델 응답의 최상위 JSON 객체에서 action 딕셔너리를 추출합니다."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    candidates: list[str] = [text]
+    for m in _FENCE_RE.finditer(text):
+        inner = m.group(1).strip()
+        if inner:
+            candidates.insert(0, inner)
+    for cand in candidates:
+        snippets = [cand]
+        lb = cand.find("{")
+        rb = cand.rfind("}")
+        if lb != -1 and rb > lb and cand[lb : rb + 1] != cand:
+            snippets.append(cand[lb : rb + 1])
+        for snip in snippets:
+            try:
+                obj = json.loads(snip)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("action"), dict):
+                return dict(obj["action"])
+    return None
 
 
 def _extract_error_from_dict(data: dict[str, Any]) -> str:
@@ -754,6 +878,7 @@ def call_llm(
     tts_required: bool = False,
     tts_lang: str = "",
     output_lang: str = "",
+    pilot_enabled: bool = False,
     openai_response_format: dict[str, Any] | None = None,
     gemini_response_schema: dict[str, Any] | None = None,
 ) -> str:
@@ -788,7 +913,7 @@ def call_llm(
     mtok = int(max_tokens if max_tokens is not None else cfg.get("max_tokens", 4096))
     hist = history or []
     u_text = str(user_text or "").strip() or "React to the current game screen."
-    if tts_required:
+    if tts_required and not pilot_enabled:
         norm_tl = str(tts_lang or "").strip().lower()
         norm_ol = str(output_lang or "").strip().lower()
         if norm_tl == "ja" and norm_ol == "ko":
@@ -809,6 +934,32 @@ def call_llm(
             )
         else:
             u_text += '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}]} with a "tts" field for every message.]'
+    elif pilot_enabled:
+        if tts_required:
+            norm_tl = str(tts_lang or "").strip().lower()
+            norm_ol = str(output_lang or "").strip().lower()
+            if norm_tl == "ja" and norm_ol == "ko":
+                tts_hint = '"text" MUST be Korean and "tts" natural spoken Japanese (no Hangul/stickers/emojis). '
+            elif norm_tl == "ja":
+                tts_hint = 'Include natural spoken Japanese in "tts" for every message. '
+            elif norm_tl in ("ko", "en"):
+                tl_name = "Korean" if norm_tl == "ko" else "English"
+                tts_hint = f'Include natural spoken {tl_name} in "tts" for every message. '
+            else:
+                tts_hint = 'Include a "tts" field for every message. '
+            u_text += (
+                '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}],'
+                '"action":{"type","x","y","key","reason","needs_confirm"}}. '
+                f'{tts_hint}Use normalized 0.0..1.0 coordinates matching the grid overlay; '
+                'set "needs_confirm": true or "type": "ask_user" for choices or risky/uncertain actions.]'
+            )
+        else:
+            u_text += (
+                '\n[Reminder: Return JSON {"messages":[{"speaker","text"}],'
+                '"action":{"type","x","y","key","reason","needs_confirm"}}. '
+                'Use normalized 0.0..1.0 coordinates matching the grid overlay; '
+                'set "needs_confirm": true or "type": "ask_user" for choices or risky/uncertain actions.]'
+            )
     b64_img = base64.b64encode(image_jpeg).decode("ascii") if image_jpeg else None
 
     if provider == "vertex_sa":
@@ -889,7 +1040,9 @@ def call_llm(
     payload_variants: list[dict[str, Any]] = []
     if provider in ("gemini_native", "vertex_sa"):
         gem_schema = gemini_response_schema if gemini_response_schema is not None else (
-            _GEMINI_COMPANION_TTS_SCHEMA if (json_mode and tts_required) else None
+            _build_gemini_companion_schema(tts_required, pilot_enabled)
+            if (json_mode and (tts_required or pilot_enabled))
+            else None
         )
         if json_mode and gem_schema is not None:
             p_schema = json.loads(json.dumps(payload))
@@ -899,7 +1052,9 @@ def call_llm(
             payload_variants = [payload]
     else:
         oa_fmt = openai_response_format if openai_response_format is not None else (
-            _OPENAI_COMPANION_TTS_SCHEMA if (json_mode and tts_required) else None
+            _build_openai_companion_schema(tts_required, pilot_enabled)
+            if (json_mode and (tts_required or pilot_enabled))
+            else None
         )
         if json_mode and oa_fmt is not None:
             p_schema = dict(payload)

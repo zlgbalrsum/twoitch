@@ -322,7 +322,7 @@ def clean_speaker_label(title: str) -> str:
     raw = (title or "").strip()
     if not raw:
         return "동행"
-    if raw == "__self__":
+    if raw in ("__self__", "__user__"):
         return raw
     cur = raw
     for _ in range(4):
@@ -417,6 +417,8 @@ def _build_system_prompt_with_stats(
     memory_summary: str = "",
     tts_enabled: bool = False,
     tts_lang: str = "same",
+    pilot_enabled: bool = False,
+    pilot_speaker: str = "",
 ) -> tuple[str, dict[str, tuple[int, bool]]]:
     """모델에게 전달할 영어 시스템 프롬프트와 항목별 반영 통계(included_chars, truncated)를 생성합니다."""
     is_compact = prompt_mode != "full"
@@ -456,16 +458,27 @@ def _build_system_prompt_with_stats(
         "ko": "natural spoken Korean (한국어)",
         "en": "natural spoken English",
     }
+    norm_output_lang = str(output_lang or "ko").strip().lower()
     norm_tts_lang = str(tts_lang or "same").strip().lower()
-    tts_label = tts_lang_labels.get(norm_tts_lang, "") if tts_enabled else ""
+    tts_label = tts_lang_labels.get(norm_tts_lang, "") if (tts_enabled and norm_output_lang != norm_tts_lang) else ""
     if tts_label:
-        schema_line = (
-            f'{{"messages": [{{"speaker": "{speaker_hint}", '
+        msg_item_schema = (
+            f'{{"speaker": "{speaker_hint}", '
             '"text": "1-2 short natural live-commentary sentences", '
-            f'"tts": "same line written in {tts_label} for voice playback"}}]}}'
+            f'"tts": "same line written in {tts_label} for voice playback"}}'
         )
     else:
-        schema_line = f'{{"messages": [{{"speaker": "{speaker_hint}", "text": "1-2 short natural live-commentary sentences"}}]}}'
+        msg_item_schema = f'{{"speaker": "{speaker_hint}", "text": "1-2 short natural live-commentary sentences"}}'
+    clean_pilot_speaker = re.sub(r"[\r\n]+", " ", str(pilot_speaker or "")).strip()[:60]
+    if pilot_enabled:
+        action_schema = (
+            '{"type": "click|right_click|key|wait|ask_user", '
+            '"x": 0.5, "y": 0.8, "key": "", '
+            '"reason": "short Korean reason", "needs_confirm": false}'
+        )
+        schema_line = f'{{"messages": [{msg_item_schema}], "action": {action_schema}}}'
+    else:
+        schema_line = f'{{"messages": [{msg_item_schema}]}}'
 
     header_lines = [
         "You are a live game-watching companion sitting next to the player on a couch or in voice chat.",
@@ -495,6 +508,23 @@ def _build_system_prompt_with_stats(
                 '(natural spoken conversational style). Omit sticker tokens, emojis, parenthetical stage directions, and markdown from "tts". '
                 '(Only set "tts": "" when a message is strictly a sticker token with no spoken words.)'
             )
+    if pilot_enabled:
+        header_lines.extend(
+            [
+                "Pilot mode (game control) rules:",
+                '- REQUIRED top-level "action" object: choose exactly ONE safe next action for the single-player game screenshot.',
+                '- Allowed "type" values: "click", "right_click", "key", "wait", "ask_user".',
+                '- For "click"/"right_click", provide normalized "x" and "y" in 0.0..1.0 (0.0 is left/top, 1.0 is right/bottom, matching the grid overlay when visible). Set "key": "".',
+                '- For "key", provide ONE key from: "space", "enter", "escape", "up", "down", "left", "right" (no modifier combos or typed text). Set "x": 0.5, "y": 0.5.',
+                '- For "wait" or "ask_user", set "x": 0, "y": 0, "key": "".',
+                '- Write a concise Korean explanation in "reason" (what button/area is targeted and why).',
+                '- You MUST set "needs_confirm": true or "type": "ask_user" for story choices, save/load/delete/overwrite/quit/exit/new game/reset/purchase menus, text input fields, dragging or complex puzzles, or whenever you are uncertain.',
+            ]
+        )
+        if clean_pilot_speaker:
+            header_lines.append(
+                f'- "{clean_pilot_speaker}" is currently holding the mouse/controller and MUST lead the first message and decide the game action (other active characters may still chime in briefly).'
+            )
     header_lines.extend(
         [
             "Output format:",
@@ -503,8 +533,9 @@ def _build_system_prompt_with_stats(
         ]
     )
 
-    if game_title and game_title.strip():
-        header_lines.append(f"Current game window title: {game_title.strip()}")
+    safe_game_title = re.sub(r"[\r\n]+", " ", str(game_title or "")).strip()[:200]
+    if safe_game_title:
+        header_lines.append(f"Current game window title: {safe_game_title}")
     if user_note and user_note.strip():
         header_lines.append(f"Player preference note (follow this closely): {user_note.strip()}")
 
@@ -523,8 +554,16 @@ def _build_system_prompt_with_stats(
         else:
             footer_lines.append(
                 f'- CRITICAL: Every message object MUST include a "tts" field in {tts_label} '
-                "matching the character's spoken voice (no stickers, emojis, parenthetical stage directions, or markdown)."
+                "matching the character's spoken voice (no stickers, emojis, parenthetical stage directions, or markdown). "
+                '(Only set "tts": "" for strictly sticker-only messages.)'
             )
+    if pilot_enabled:
+        lead_note = f' "{clean_pilot_speaker}" leads the first line and action.' if clean_pilot_speaker else ""
+        footer_lines.append(
+            '- CRITICAL (Pilot mode): Include the top-level "action" object with normalized 0.0..1.0 coordinates '
+            'and a short Korean "reason". Always set "needs_confirm": true or "type": "ask_user" for choices, '
+            f'save/load/delete/quit/new game/purchase menus, text input, drags/puzzles, or uncertainty.{lead_note}'
+        )
     footer_block = "\n".join(footer_lines)
     body_cap = max(800, total_cap - len(footer_block))
 
@@ -642,6 +681,8 @@ def build_system_prompt(
     memory_summary: str = "",
     tts_enabled: bool = False,
     tts_lang: str = "same",
+    pilot_enabled: bool = False,
+    pilot_speaker: str = "",
 ) -> str:
     """모델에게 전달할 영어 시스템 프롬프트를 생성합니다."""
     prompt, _ = _build_system_prompt_with_stats(
@@ -659,6 +700,8 @@ def build_system_prompt(
         memory_summary=memory_summary,
         tts_enabled=tts_enabled,
         tts_lang=tts_lang,
+        pilot_enabled=pilot_enabled,
+        pilot_speaker=pilot_speaker,
     )
     return prompt
 
@@ -679,6 +722,8 @@ def summarize_card_public(
     memory_summary: str = "",
     tts_enabled: bool = False,
     tts_lang: str = "same",
+    pilot_enabled: bool = False,
+    pilot_speaker: str = "",
 ) -> dict[str, Any] | None:
     """API 응답용 카드 요약/상세 딕셔너리."""
     if not card:
@@ -702,6 +747,8 @@ def summarize_card_public(
         memory_summary=memory_summary,
         tts_enabled=tts_enabled,
         tts_lang=tts_lang,
+        pilot_enabled=pilot_enabled,
+        pilot_speaker=pilot_speaker,
     )
     truncated_count = sum(1 for _, (_, tr) in entry_stats.items() if tr)
     desc = str(card.get("description") or "")

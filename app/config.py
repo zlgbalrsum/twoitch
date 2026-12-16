@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from typing import Any
 import uuid
@@ -52,6 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "card_path": "",
     "selected_entries": [],
     "preview_enabled": True,
+    "preview_shield": "none",  # "none" | "dim" | "blur" | "hide"
     "theme": "folklore",  # "folklore" | "halo_light" | "halo_dark" | "default" | "light"
     "chat_style": "bubble",  # "bubble" | "vn" | "stream"
     "font_family": "system",  # "system" | "malgun" | "serif" | "gungsuh" | "rounded" | "mono" | "custom"
@@ -69,6 +71,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "layout_mode": "split",  # "split" | "theater"
     "theater_ratio": 64,
     "dock_aspect": "native",  # "native" | "16:9" | "fill"
+    "pilot_enabled": False,
+    "pilot_speaker": "",
+    "pilot_interval_sec": 5,
+    "pilot_max_actions": 30,
+    "pilot_confirm_choices": True,
+    "pilot_grid_overlay": True,
+    "pilot_pause_on_mouse": True,
     "cards_dir": "",
     "api_profiles": [],
     "active_profile_id": "",
@@ -108,6 +117,7 @@ VALID_EMOJI_MODES = {"off", "auto", "on"}
 VALID_STICKER_MODES = {"off", "auto", "on"}
 VALID_LAYOUT_MODES = {"split", "theater"}
 VALID_DOCK_ASPECTS = {"native", "16:9", "fill"}
+VALID_PREVIEW_SHIELDS = {"none", "dim", "blur", "hide"}
 VALID_REASONING_EFFORTS = {"", "minimal", "low", "medium", "high"}
 VALID_NOTIFY_SOUNDS = {"off", "soft", "pop"}
 VALID_TTS_PROVIDERS = {"browser", "elevenlabs", "openai_tts", "voicevox"}
@@ -133,7 +143,7 @@ _SPEAKER_LEADING_EMOJI_RE = re.compile(
 def normalize_speaker_key(name: Any) -> str:
     """화자명 앞의 대괄호 태그([태그])와 선행 장식/이모지를 반복 제거한 정규화 키를 반환합니다."""
     raw = str(name or "").strip()
-    if not raw or raw == "__self__":
+    if not raw or raw in ("__self__", "__user__"):
         return raw
     cur = raw
     for _ in range(4):
@@ -664,6 +674,9 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["selected_entries"] = cleaned
 
     cfg["preview_enabled"] = _to_bool(raw.get("preview_enabled"), cfg["preview_enabled"])
+    psh = str(raw.get("preview_shield", cfg["preview_shield"])).strip().lower()
+    if psh in VALID_PREVIEW_SHIELDS:
+        cfg["preview_shield"] = psh
 
     theme = str(raw.get("theme", cfg["theme"])).strip()
     if theme == "office":
@@ -709,6 +722,14 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     dock_aspect = str(raw.get("dock_aspect", cfg["dock_aspect"])).strip().lower()
     if dock_aspect in VALID_DOCK_ASPECTS:
         cfg["dock_aspect"] = dock_aspect
+    cfg["pilot_enabled"] = _to_bool(raw.get("pilot_enabled"), cfg["pilot_enabled"])
+    if isinstance(raw.get("pilot_speaker"), str):
+        cfg["pilot_speaker"] = raw["pilot_speaker"].strip()[:60]
+    cfg["pilot_interval_sec"] = _clamp_int(raw.get("pilot_interval_sec"), 3, 30, cfg["pilot_interval_sec"])
+    cfg["pilot_max_actions"] = _clamp_int(raw.get("pilot_max_actions"), 1, 200, cfg["pilot_max_actions"])
+    cfg["pilot_confirm_choices"] = _to_bool(raw.get("pilot_confirm_choices"), cfg["pilot_confirm_choices"])
+    cfg["pilot_grid_overlay"] = _to_bool(raw.get("pilot_grid_overlay"), cfg["pilot_grid_overlay"])
+    cfg["pilot_pause_on_mouse"] = _to_bool(raw.get("pilot_pause_on_mouse"), cfg["pilot_pause_on_mouse"])
     if isinstance(raw.get("cards_dir"), str):
         cfg["cards_dir"] = raw["cards_dir"].strip()[:1024]
     if isinstance(raw.get("active_profile_id"), str):
@@ -777,11 +798,30 @@ class ConfigStore:
             "elevenlabs": "",
             "openai_tts": "",
         }
+        self._load_backup_failed = False
         self._load()
 
     @property
     def path(self) -> Path:
         return self._path
+
+    def _backup_corrupt_file_locked(self) -> bool:
+        try:
+            if not self._path.is_file() or self._path.stat().st_size <= 0:
+                return True
+        except OSError:
+            return False
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        cand = self._path.with_name(f"config.json.corrupt.{stamp}.bak")
+        seq = 1
+        while cand.exists() and seq < 1000:
+            cand = self._path.with_name(f"config.json.corrupt.{stamp}.{seq}.bak")
+            seq += 1
+        try:
+            shutil.copy2(self._path, cand)
+            return True
+        except OSError:
+            return False
 
     def _load(self) -> None:
         with self._lock:
@@ -790,8 +830,12 @@ class ConfigStore:
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
             except Exception:
+                if not self._backup_corrupt_file_locked():
+                    self._load_backup_failed = True
                 return
             if not isinstance(raw, dict):
+                if not self._backup_corrupt_file_locked():
+                    self._load_backup_failed = True
                 return
             self._config = _sanitize_config(raw)
             for field in _SECRET_FIELDS:
@@ -901,6 +945,10 @@ class ConfigStore:
         }
 
     def _save_locked(self) -> None:
+        if self._load_backup_failed:
+            if not self._backup_corrupt_file_locked():
+                raise OSError("손상된 기존 config.json 백업에 실패해 덮어쓰기를 중단했습니다.")
+            self._load_backup_failed = False
         self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = copy.deepcopy(self._config)
         payload["api_profiles"] = [

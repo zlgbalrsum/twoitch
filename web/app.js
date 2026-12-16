@@ -76,6 +76,9 @@
   const VALID_BUBBLE_RADII = new Set(["sharp", "normal", "round"]);
   const VALID_LAYOUT_MODES = new Set(["split", "theater"]);
   const VALID_DOCK_ASPECTS = new Set(["native", "16:9", "fill"]);
+  const VALID_PREVIEW_SHIELDS = new Set(["none", "dim", "blur", "hide"]);
+  const PILOT_DOT_TTL_MS = 8000;
+  const PILOT_CLICK_TYPES = new Set(["click", "right_click"]);
   const VALID_NOTIFY_SOUNDS = new Set(["off", "soft", "pop"]);
   const VALID_REASONING_EFFORTS = new Set(["", "minimal", "low", "medium", "high"]);
   const VALID_TTS_PROVIDERS = new Set(["browser", "elevenlabs", "openai_tts", "voicevox"]);
@@ -96,7 +99,7 @@
   const MEMORY_CLEAR_CONFIRM_MS = 2000;
   const MEMORY_SUMMARY_MAX = 6000;
   const NOTIFY_DEBOUNCE_MS = 1500;
-  const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+  const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
   const SELF_AVATAR_KEY = "__user__";
   const LS_KEYS = {
     theme: "gb_theme",
@@ -111,6 +114,7 @@
     layoutMode: "gb_layout_mode",
     theaterRatio: "gb_theater_ratio",
     dockAspect: "gb_dock_aspect",
+    previewShield: "gb_preview_shield",
   };
   const THEATER_RATIO_MIN = 45;
   const THEATER_RATIO_MAX = 78;
@@ -235,8 +239,12 @@
     btnStart: $("btnStart"),
     btnStop: $("btnStop"),
     chkPreview: $("chkPreview"),
+    previewBox: $("previewBox"),
     previewImg: $("previewImg"),
     previewEmpty: $("previewEmpty"),
+    previewShieldVeil: $("previewShieldVeil"),
+    pilotTargetDot: $("pilotTargetDot"),
+    previewShieldSelect: $("previewShieldSelect"),
     previewHint: $("previewHint"),
     diffValue: $("diffValue"),
     diffFill: $("diffFill"),
@@ -359,6 +367,30 @@
     btnClearChat: $("btnClearChat"),
     btnSaveLog: $("btnSaveLog"),
 
+    panelPilot: $("panelPilot"),
+    chkPilotEnabled: $("chkPilotEnabled"),
+    pilotSpeakerSelect: $("pilotSpeakerSelect"),
+    pilotInterval: $("pilotInterval"),
+    pilotMaxActions: $("pilotMaxActions"),
+    pilotCountBadge: $("pilotCountBadge"),
+    btnPilotReset: $("btnPilotReset"),
+    chkPilotConfirmChoices: $("chkPilotConfirmChoices"),
+    chkPilotGrid: $("chkPilotGrid"),
+    chkPilotPauseMouse: $("chkPilotPauseMouse"),
+    pilotShieldSelect: $("pilotShieldSelect"),
+    btnPilotStep: $("btnPilotStep"),
+    btnPilotAdvance: $("btnPilotAdvance"),
+    btnPilotStart: $("btnPilotStart"),
+    btnPilotStop: $("btnPilotStop"),
+    pilotStatusText: $("pilotStatusText"),
+    pilotConfirmBanner: $("pilotConfirmBanner"),
+    pilotConfirmText: $("pilotConfirmText"),
+    btnPilotApprove: $("btnPilotApprove"),
+    btnPilotReject: $("btnPilotReject"),
+    pilotQuickActions: $("pilotQuickActions"),
+    btnQuickPilotStep: $("btnQuickPilotStep"),
+    btnQuickPilotStop: $("btnQuickPilotStop"),
+
     speakerBar: $("speakerBar"),
     speakerCount: $("speakerCount"),
     speakerChips: $("speakerChips"),
@@ -404,6 +436,27 @@
     layoutMode: "split",
     theaterRatio: 64,
     dockAspect: "native",
+    previewShield: "none",
+    pilotEnabled: false,
+    pilotSpeaker: "",
+    pilotIntervalSec: 5,
+    pilotMaxActions: 30,
+    pilotConfirmChoices: true,
+    pilotGridOverlay: true,
+    pilotPauseOnMouse: true,
+    pilotBusy: false,
+    pilotSpeakerSig: "",
+    pendingPilotSpeakerRender: false,
+    pilotDotTimer: null,
+    pilot: {
+      auto_running: false,
+      action_count: 0,
+      max_actions: 30,
+      pending_action: null,
+      last_action: null,
+      last_error: "",
+      next_in_sec: null,
+    },
     speakerAvatars: {},
     speakerColors: {},
     avatarVersion: 0,
@@ -473,6 +526,7 @@
     dockRetryTimer: null,
     dockRetrySeq: 0,
     dockUnloadSent: false,
+    pilotStopUnloadSent: false,
     resizingStage: false,
     stageObserver: null,
     cardsDir: "",
@@ -609,7 +663,11 @@
 
   function normalizeHexColor(raw) {
     const s = String(raw || "").trim().toLowerCase();
-    return HEX_COLOR_RE.test(s) ? s : "";
+    if (!HEX_COLOR_RE.test(s)) return "";
+    if (s.length === 4) {
+      return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+    }
+    return s;
   }
 
   function serializeStringMap(map) {
@@ -846,16 +904,16 @@
     return typeof container.contains === "function" && container.contains(ae);
   }
 
-  function setControlValueIfIdle(node, value) {
+  function setControlValueIfIdle(node, value, force = false) {
     if (!node) return;
-    if (document.activeElement === node) return;
+    if (!force && document.activeElement === node) return;
     const next = String(value);
     if (node.value !== next) node.value = next;
   }
 
-  function setCheckboxIfIdle(node, checked) {
+  function setCheckboxIfIdle(node, checked, force = false) {
     if (!node) return;
-    if (document.activeElement === node) return;
+    if (!force && document.activeElement === node) return;
     const next = Boolean(checked);
     if (node.checked !== next) node.checked = next;
   }
@@ -1084,6 +1142,10 @@
       },
       { persistLocal: migrated, skipFontLoad: true }
     );
+    const storedShield = readStorage(LS_KEYS.previewShield);
+    if (storedShield && VALID_PREVIEW_SHIELDS.has(storedShield)) {
+      applyPreviewShield(storedShield, { persistLocal: false });
+    }
   }
 
   async function loadPcFonts(notifyError = false) {
@@ -1371,6 +1433,22 @@
     }
   }
 
+  function sendPilotStopKeepalive() {
+    if (!state.pilot || !state.pilot.auto_running) return;
+    if (state.pilotStopUnloadSent) return;
+    state.pilotStopUnloadSent = true;
+    try {
+      fetch("/api/pilot/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // 페이지 종료 중 오류 무시
+    }
+  }
+
   function initStageResizer() {
     if (!el.stageResizer || !el.mainPane) return;
     let activePointerId = null;
@@ -1594,6 +1672,14 @@
     if (data.notify_sound !== undefined || data.notify_volume !== undefined) {
       applyNotifyPrefs(data.notify_sound, data.notify_volume);
     }
+    if (data.preview_shield !== undefined) {
+      applyPreviewShield(data.preview_shield, { persistLocal: true });
+    }
+    if (data.pilot && typeof data.pilot === "object") {
+      applyPilotState(data.pilot);
+    } else if (typeof data.busy === "boolean") {
+      renderPilotUi();
+    }
 
     syncPreviewPolling();
   }
@@ -1611,8 +1697,20 @@
     if (message) el.previewEmpty.textContent = message;
   }
 
-  async function refreshPreviewOnce() {
-    if (state.previewInFlight || !el.chkPreview.checked || !state.running || document.hidden) return;
+  function shouldPollPreview() {
+    if (!el.chkPreview || !el.chkPreview.checked) return false;
+    if (state.running) return true;
+    const p = state.pilot;
+    return Boolean(
+      state.pilotEnabled &&
+        getValidTargetHwnd() > 0 &&
+        p &&
+        (p.auto_running || p.pending_action || p.last_action)
+    );
+  }
+
+  async function refreshPreviewOnce(opts = {}) {
+    if (state.previewInFlight || !el.chkPreview.checked || document.hidden || (!opts.force && !shouldPollPreview())) return;
     state.previewInFlight = true;
     try {
       const res = await fetch(`/api/preview.jpg?t=${Date.now()}`, { cache: "no-store" });
@@ -1639,7 +1737,7 @@
   }
 
   function syncPreviewPolling() {
-    const shouldPoll = state.running && el.chkPreview.checked;
+    const shouldPoll = shouldPollPreview();
     if (el.previewHint) el.previewHint.hidden = !shouldPoll;
     if (!shouldPoll) {
       if (state.previewTimer) {
@@ -1865,7 +1963,7 @@
       state.activeSessionId = cfg.active_session_id;
       renderSessions();
     }
-    applyTtsConfig(cfg);
+    applyTtsConfig(cfg, opts);
     if (cfg.preview_enabled !== undefined) {
       el.chkPreview.checked = Boolean(cfg.preview_enabled);
       syncPreviewPolling();
@@ -1913,6 +2011,7 @@
       refreshAllAvatars(SELF_AVATAR_KEY);
     }
     syncSpeakerColors(cfg.speaker_colors);
+    applyPilotConfig(cfg, opts);
     if (Array.isArray(cfg.stickers)) {
       state.stickers = cfg.stickers;
       renderStickerPanel();
@@ -1933,10 +2032,10 @@
     syncRangeLabels();
   }
 
-  async function loadConfig() {
+  async function loadConfig(opts = {}) {
     try {
       const cfg = await apiFetch("/api/config");
-      applyConfig(cfg);
+      applyConfig(cfg, opts);
     } catch (err) {
       showToast(`설정 불러오기 실패: ${formatError(err)}`, "err");
     }
@@ -1981,6 +2080,14 @@
       memory_interval: clampMemoryInterval(el.memoryInterval ? el.memoryInterval.value : 20),
       ...buildTtsConfigBody(false),
       preview_enabled: Boolean(el.chkPreview.checked),
+      preview_shield: state.previewShield,
+      pilot_enabled: Boolean(state.pilotEnabled),
+      pilot_speaker: state.pilotSpeaker,
+      pilot_interval_sec: state.pilotIntervalSec,
+      pilot_max_actions: state.pilotMaxActions,
+      pilot_confirm_choices: Boolean(state.pilotConfirmChoices),
+      pilot_grid_overlay: Boolean(state.pilotGridOverlay),
+      pilot_pause_on_mouse: Boolean(state.pilotPauseOnMouse),
       theme: state.theme,
       font_size: state.fontSize,
       chat_density: state.chatDensity,
@@ -3628,8 +3735,9 @@
     renderTtsVoiceMap();
   }
 
-  function applyTtsConfig(cfg) {
+  function applyTtsConfig(cfg, opts = {}) {
     if (!cfg || typeof cfg !== "object") return;
+    const force = Boolean(opts.forceControls);
     if (cfg.tts_enabled !== undefined) state.ttsEnabled = Boolean(cfg.tts_enabled);
     if (cfg.tts_auto_play !== undefined) state.ttsAutoPlay = Boolean(cfg.tts_auto_play);
     if (cfg.tts_provider !== undefined && VALID_TTS_PROVIDERS.has(String(cfg.tts_provider))) {
@@ -3638,10 +3746,10 @@
     if (cfg.tts_lang !== undefined && VALID_TTS_LANGS.has(String(cfg.tts_lang))) {
       state.ttsLang = String(cfg.tts_lang);
     }
-    if (cfg.tts_volume !== undefined && document.activeElement !== el.ttsVolume) {
+    if (cfg.tts_volume !== undefined && (force || document.activeElement !== el.ttsVolume)) {
       state.ttsVolume = clampUnit(cfg.tts_volume, 0.85);
     }
-    if (cfg.tts_speed !== undefined && document.activeElement !== el.ttsSpeed) {
+    if (cfg.tts_speed !== undefined && (force || document.activeElement !== el.ttsSpeed)) {
       state.ttsSpeed = clampTtsSpeed(cfg.tts_speed);
     }
     if (cfg.tts_default_voice !== undefined) state.ttsDefaultVoice = String(cfg.tts_default_voice || "");
@@ -3653,12 +3761,12 @@
     if (cfg.has_openai_tts_key !== undefined) state.hasOpenaiTtsKey = Boolean(cfg.has_openai_tts_key);
     if (cfg.openai_tts_key_hint !== undefined) state.openaiTtsKeyHint = String(cfg.openai_tts_key_hint || "");
 
-    setCheckboxIfIdle(el.chkTtsEnabled, state.ttsEnabled);
-    setCheckboxIfIdle(el.chkTtsAutoPlay, state.ttsAutoPlay);
+    setCheckboxIfIdle(el.chkTtsEnabled, state.ttsEnabled, force);
+    setCheckboxIfIdle(el.chkTtsAutoPlay, state.ttsAutoPlay, force);
     setRadioValue("ttsProvider", state.ttsProvider);
-    setControlValueIfIdle(el.ttsLang, state.ttsLang);
-    setControlValueIfIdle(el.ttsVolume, Math.round(state.ttsVolume * 100));
-    setControlValueIfIdle(el.ttsSpeed, state.ttsSpeed);
+    setControlValueIfIdle(el.ttsLang, state.ttsLang, force);
+    setControlValueIfIdle(el.ttsVolume, Math.round(state.ttsVolume * 100), force);
+    setControlValueIfIdle(el.ttsSpeed, state.ttsSpeed, force);
 
     if (cfg.elevenlabs_model !== undefined) setControlValueIfIdle(el.elevenModel, String(cfg.elevenlabs_model || "eleven_v4"));
     if (cfg.elevenlabs_stability !== undefined) setControlValueIfIdle(el.elevenStability, clampUnit(cfg.elevenlabs_stability, 1.0));
@@ -4082,8 +4190,9 @@
   }
 
   function renderTtsVoiceMap(opts = {}) {
-    if (!el.ttsVoiceMapList) return;
     const speakers = collectTtsSpeakers();
+    renderPilotSpeakerSelect({ speakers });
+    if (!el.ttsVoiceMapList) return;
     const voices = getFilteredTtsVoices();
     const sig = computeVoiceMapSignature(speakers, voices);
     if (!opts.force && sig === state.voiceMapSig) {
@@ -4545,6 +4654,440 @@
     stopTts();
     state.ttsQueue.push({ key: "", speaker: normSpeaker, text: sample, voiceId, lang, provider: state.ttsProvider });
     drainTtsQueue();
+  }
+
+  /* ---------- Pilot Mode & Preview Shield ---------- */
+
+  function clampPilotInt(raw, min, max, fallback) {
+    const n = parseInt(String(raw ?? ""), 10);
+    if (Number.isNaN(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function applyPreviewShield(raw, opts = {}) {
+    const val = String(raw || "").trim();
+    if (!VALID_PREVIEW_SHIELDS.has(val)) return;
+    state.previewShield = val;
+    if (el.previewBox) el.previewBox.dataset.shield = val;
+    if (el.previewShieldSelect && opts.from !== "preview") {
+      if (opts.forceSync) {
+        if (el.previewShieldSelect.value !== val) el.previewShieldSelect.value = val;
+      } else {
+        setControlValueIfIdle(el.previewShieldSelect, val);
+      }
+    }
+    if (el.pilotShieldSelect && opts.from !== "pilot") {
+      if (opts.forceSync) {
+        if (el.pilotShieldSelect.value !== val) el.pilotShieldSelect.value = val;
+      } else {
+        setControlValueIfIdle(el.pilotShieldSelect, val);
+      }
+    }
+    if (opts.persistLocal !== false) {
+      writeStorage(LS_KEYS.previewShield, val);
+    }
+  }
+
+  function parsePilotActionTs(tsOrAction) {
+    let ts = tsOrAction;
+    if (tsOrAction && typeof tsOrAction === "object") {
+      if (tsOrAction.ts_ms !== null && tsOrAction.ts_ms !== undefined && tsOrAction.ts_ms !== "") {
+        const ms = Number(tsOrAction.ts_ms);
+        if (Number.isFinite(ms)) return ms;
+      }
+      ts = tsOrAction.ts;
+    }
+    if (typeof ts === "number" && Number.isFinite(ts)) {
+      return ts > 1e12 ? ts : ts * 1000;
+    }
+    if (typeof ts !== "string") return null;
+    const s = ts.trim();
+    if (!s) return null;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      return Number.isFinite(n) ? (n > 1e12 ? n : n * 1000) : null;
+    }
+    const hm = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    if (hm) {
+      const now = new Date();
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(hm[1]), Number(hm[2]), Number(hm[3] || 0));
+      let ms = d.getTime();
+      if (ms - now.getTime() > 60000) ms -= 24 * 60 * 60 * 1000;
+      return ms;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function getPilotClickCoords(action) {
+    if (!action || typeof action !== "object") return null;
+    if (!PILOT_CLICK_TYPES.has(String(action.type || "").toLowerCase())) return null;
+    if (action.x === null || action.x === undefined || action.x === "") return null;
+    if (action.y === null || action.y === undefined || action.y === "") return null;
+    const nx = Number(action.x);
+    const ny = Number(action.y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+    return {
+      x: Math.max(0, Math.min(1, nx)),
+      y: Math.max(0, Math.min(1, ny)),
+    };
+  }
+
+  function renderPilotTargetDot() {
+    if (state.pilotDotTimer) {
+      window.clearTimeout(state.pilotDotTimer);
+      state.pilotDotTimer = null;
+    }
+    const dot = el.pilotTargetDot;
+    if (!dot) return;
+    const pending = state.pilot && state.pilot.pending_action;
+    const pendingCoords = getPilotClickCoords(pending);
+    if (pendingCoords) {
+      dot.className = "pilot-target-dot is-pending";
+      dot.style.left = `${(pendingCoords.x * 100).toFixed(2)}%`;
+      dot.style.top = `${(pendingCoords.y * 100).toFixed(2)}%`;
+      dot.hidden = false;
+      return;
+    }
+    const last = state.pilot && state.pilot.last_action;
+    const lastDone = Boolean(last && typeof last === "object" && String(last.status || "").toLowerCase() === "done");
+    const lastCoords = lastDone ? getPilotClickCoords(last) : null;
+    if (lastCoords) {
+      const tsMs = parsePilotActionTs(last);
+      if (tsMs !== null) {
+        const age = Date.now() - tsMs;
+        if (age >= -30000 && age <= PILOT_DOT_TTL_MS) {
+          dot.className = "pilot-target-dot is-done";
+          dot.style.left = `${(lastCoords.x * 100).toFixed(2)}%`;
+          dot.style.top = `${(lastCoords.y * 100).toFixed(2)}%`;
+          dot.hidden = false;
+          const remain = Math.max(50, PILOT_DOT_TTL_MS - Math.max(0, age) + 50);
+          state.pilotDotTimer = window.setTimeout(() => {
+            state.pilotDotTimer = null;
+            renderPilotTargetDot();
+          }, remain);
+          return;
+        }
+      }
+    }
+    dot.hidden = true;
+    dot.className = "pilot-target-dot";
+  }
+
+  function renderPilotSpeakerSelect(opts = {}) {
+    const sel = el.pilotSpeakerSelect;
+    if (!sel) return;
+    const base = Array.isArray(opts.speakers) ? opts.speakers : collectTtsSpeakers();
+    const saved = normalizeSpeakerName(state.pilotSpeaker) || "";
+    const items = [];
+    const seen = new Set();
+    for (const sp of base) {
+      const clean = normalizeSpeakerName(sp);
+      if (!clean || clean === SELF_AVATAR_KEY || seen.has(clean)) continue;
+      seen.add(clean);
+      items.push(clean);
+    }
+    if (saved && saved !== SELF_AVATAR_KEY && !seen.has(saved)) {
+      items.push(saved);
+    }
+    const sig = JSON.stringify({ saved, items });
+    if (!opts.force && sig === state.pilotSpeakerSig) {
+      state.pendingPilotSpeakerRender = false;
+      return;
+    }
+    if (!opts.force && isFocusInside(sel)) {
+      state.pendingPilotSpeakerRender = true;
+      return;
+    }
+    clearChildren(sel);
+    const frag = document.createDocumentFragment();
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = "자동 (다 같이)";
+    frag.appendChild(autoOpt);
+    for (const sp of items) {
+      const opt = document.createElement("option");
+      opt.value = sp;
+      opt.textContent = sp;
+      frag.appendChild(opt);
+    }
+    sel.appendChild(frag);
+    sel.value = saved && saved !== SELF_AVATAR_KEY ? saved : "";
+    state.pilotSpeakerSig = sig;
+    state.pendingPilotSpeakerRender = false;
+  }
+
+  function formatPilotActionDetail(action) {
+    if (!action || typeof action !== "object") return "";
+    const t = String(action.type || "").toLowerCase();
+    const coords = getPilotClickCoords(action);
+    const parts = [];
+    if (coords) {
+      const verb = t === "right_click" ? "우클릭" : "클릭";
+      parts.push(`${verb} ${Math.round(coords.x * 100)}%, ${Math.round(coords.y * 100)}%`);
+    }
+    const key = String(action.key || "").trim();
+    if (key) parts.push(`키 ${key}`);
+    return parts.length > 0 ? `(${parts.join(" · ")})` : "";
+  }
+
+  function renderPilotUi() {
+    const enabled = Boolean(state.pilotEnabled);
+    const busy = Boolean(state.pilotBusy);
+    const p = state.pilot || {};
+    const autoRunning = Boolean(p.auto_running);
+    const count = Math.max(0, Number(p.action_count) || 0);
+    const maxAct = clampPilotInt(p.max_actions, 1, 200, state.pilotMaxActions || 30);
+    const pending = p.pending_action && typeof p.pending_action === "object" ? p.pending_action : null;
+    const last = p.last_action && typeof p.last_action === "object" ? p.last_action : null;
+    const lastErr = String(p.last_error || "").trim();
+
+    if (el.pilotCountBadge) {
+      el.pilotCountBadge.textContent = `${count} / ${maxAct}`;
+    }
+    const aiBusy = busy || Boolean(state.busy);
+    if (el.btnPilotStep) el.btnPilotStep.disabled = !enabled || aiBusy;
+    if (el.btnPilotAdvance) el.btnPilotAdvance.disabled = !enabled || busy;
+    if (el.btnPilotStart) el.btnPilotStart.disabled = !enabled || aiBusy || autoRunning;
+    if (el.btnPilotStop) {
+      el.btnPilotStop.disabled = !autoRunning;
+      el.btnPilotStop.classList.toggle("is-running", autoRunning);
+    }
+    if (el.btnPilotReset) el.btnPilotReset.disabled = busy;
+
+    if (el.pilotQuickActions) el.pilotQuickActions.hidden = !enabled && !autoRunning;
+    if (el.btnQuickPilotStep) {
+      el.btnQuickPilotStep.hidden = !enabled;
+      el.btnQuickPilotStep.disabled = !enabled || aiBusy;
+    }
+    if (el.btnQuickPilotStop) el.btnQuickPilotStop.hidden = !autoRunning;
+
+    if (el.pilotConfirmBanner && el.pilotConfirmText) {
+      if (pending) {
+        const who = normalizeSpeakerName(pending.speaker) || String(pending.speaker || "").trim() || "AI";
+        const desc = String(pending.reason || pending.type || "").trim() || "다음 동작";
+        const detail = formatPilotActionDetail(pending);
+        const isAskUser = String(pending.type || "").toLowerCase() === "ask_user";
+        el.pilotConfirmText.textContent = `${who}이(가) 이 동작을 진행할까요? — ${desc}${detail ? ` ${detail}` : ""}`;
+        if (el.btnPilotApprove) {
+          el.btnPilotApprove.hidden = isAskUser;
+          el.btnPilotApprove.disabled = busy;
+        }
+        if (el.btnPilotReject) {
+          el.btnPilotReject.textContent = isAskUser ? "확인 (직접 진행)" : "건너뛰기";
+          el.btnPilotReject.disabled = busy;
+        }
+        el.pilotConfirmBanner.hidden = false;
+      } else {
+        el.pilotConfirmBanner.hidden = true;
+      }
+    }
+
+    if (el.pilotStatusText) {
+      if (lastErr) {
+        el.pilotStatusText.className = "inline-result pilot-status is-err";
+        el.pilotStatusText.textContent = `오류: ${lastErr}`;
+      } else if (pending) {
+        el.pilotStatusText.className = "inline-result pilot-status is-warn";
+        const reason = String(pending.reason || pending.type || "").trim() || "동작 승인 필요";
+        el.pilotStatusText.textContent = `확인 대기: ${reason}`;
+      } else if (autoRunning) {
+        el.pilotStatusText.className = "inline-result pilot-status is-ok";
+        const nextSec = p.next_in_sec !== null && p.next_in_sec !== undefined ? Number(p.next_in_sec) : NaN;
+        el.pilotStatusText.textContent = Number.isFinite(nextSec)
+          ? `자동 진행 중 (약 ${Math.max(0, Math.ceil(nextSec))}초 뒤)`
+          : "자동 진행 중";
+      } else if (!enabled) {
+        el.pilotStatusText.className = "inline-result pilot-status";
+        el.pilotStatusText.textContent = "꺼짐";
+      } else if (last) {
+        el.pilotStatusText.className = "inline-result pilot-status";
+        const reason = String(last.reason || last.type || "").trim();
+        el.pilotStatusText.textContent = reason ? `대기 중 · 최근: ${reason}` : "대기 중";
+      } else {
+        el.pilotStatusText.className = "inline-result pilot-status";
+        el.pilotStatusText.textContent = "대기 중";
+      }
+    }
+
+    renderPilotTargetDot();
+  }
+
+  function applyPilotConfig(cfg, opts = {}) {
+    if (!cfg || typeof cfg !== "object") return;
+    const force = Boolean(opts.forceControls);
+    if (cfg.pilot_enabled !== undefined) state.pilotEnabled = Boolean(cfg.pilot_enabled);
+    if (cfg.pilot_speaker !== undefined) state.pilotSpeaker = normalizeSpeakerName(cfg.pilot_speaker) || "";
+    if (cfg.pilot_interval_sec !== undefined && (force || document.activeElement !== el.pilotInterval)) {
+      state.pilotIntervalSec = clampPilotInt(cfg.pilot_interval_sec, 3, 30, 5);
+    }
+    if (cfg.pilot_max_actions !== undefined && (force || document.activeElement !== el.pilotMaxActions)) {
+      state.pilotMaxActions = clampPilotInt(cfg.pilot_max_actions, 1, 200, 30);
+      if (state.pilot && !state.pilot.auto_running) {
+        state.pilot.max_actions = state.pilotMaxActions;
+      }
+    }
+    if (cfg.pilot_confirm_choices !== undefined) state.pilotConfirmChoices = Boolean(cfg.pilot_confirm_choices);
+    if (cfg.pilot_grid_overlay !== undefined) state.pilotGridOverlay = Boolean(cfg.pilot_grid_overlay);
+    if (cfg.pilot_pause_on_mouse !== undefined) state.pilotPauseOnMouse = Boolean(cfg.pilot_pause_on_mouse);
+    if (cfg.preview_shield !== undefined) applyPreviewShield(cfg.preview_shield, { persistLocal: true, forceSync: force });
+
+    setCheckboxIfIdle(el.chkPilotEnabled, state.pilotEnabled, force);
+    setControlValueIfIdle(el.pilotInterval, state.pilotIntervalSec, force);
+    setControlValueIfIdle(el.pilotMaxActions, state.pilotMaxActions, force);
+    setCheckboxIfIdle(el.chkPilotConfirmChoices, state.pilotConfirmChoices, force);
+    setCheckboxIfIdle(el.chkPilotGrid, state.pilotGridOverlay, force);
+    setCheckboxIfIdle(el.chkPilotPauseMouse, state.pilotPauseOnMouse, force);
+    renderPilotSpeakerSelect({ force });
+    renderPilotUi();
+    syncPreviewPolling();
+  }
+
+  function applyPilotState(pilot) {
+    if (!pilot || typeof pilot !== "object") return;
+    const autoRunning = Boolean(pilot.auto_running);
+    if (autoRunning) state.pilotStopUnloadSent = false;
+    state.pilot = {
+      auto_running: autoRunning,
+      action_count: Math.max(0, Number(pilot.action_count) || 0),
+      max_actions: clampPilotInt(pilot.max_actions, 1, 200, state.pilotMaxActions || 30),
+      pending_action: pilot.pending_action && typeof pilot.pending_action === "object" ? pilot.pending_action : null,
+      last_action: pilot.last_action && typeof pilot.last_action === "object" ? pilot.last_action : null,
+      last_error: String(pilot.last_error || ""),
+      next_in_sec: pilot.next_in_sec !== undefined ? pilot.next_in_sec : null,
+    };
+    renderPilotUi();
+    syncPreviewPolling();
+  }
+
+  function buildPilotHwndBody(extra = {}) {
+    const hwnd = getValidTargetHwnd();
+    return hwnd > 0 ? { hwnd, ...extra } : { ...extra };
+  }
+
+  async function postPilotAction(path, body, okMsg, opts = {}) {
+    if (state.pilotBusy && !opts.allowWhileBusy) return false;
+    const manageBusy = !opts.allowWhileBusy;
+    if (manageBusy) {
+      state.pilotBusy = true;
+      renderPilotUi();
+    }
+    try {
+      const res = await apiFetch(path, { method: "POST", body });
+      if (res && typeof res === "object" && res.ok === false) {
+        throw new Error(res.error || "대리 플레이 요청에 실패했어요.");
+      }
+      if (res && res.state && typeof res.state === "object") applyState(res.state);
+      if (res && res.pilot && typeof res.pilot === "object") applyPilotState(res.pilot);
+      if (res && typeof res === "object" && res.accepted === false) {
+        showToast(res.reason || res.error || "요청이 처리되지 않았어요.", "info");
+        return false;
+      }
+      if (path === "/api/pilot/start") state.pilotStopUnloadSent = false;
+      if (path === "/api/pilot/step" || path === "/api/pilot/advance" || path === "/api/pilot/confirm") {
+        if (el.chkPreview && el.chkPreview.checked) refreshPreviewOnce({ force: true });
+      }
+      syncPreviewPolling();
+      if (okMsg) showToast(okMsg, "ok");
+      return true;
+    } catch (err) {
+      showToast(`대리 플레이 오류: ${formatError(err)}`, "err");
+      return false;
+    } finally {
+      if (manageBusy) {
+        state.pilotBusy = false;
+        renderPilotUi();
+      }
+    }
+  }
+
+  function stopPilot() {
+    return postPilotAction("/api/pilot/stop", {}, "자동 진행을 멈췄어요.", { allowWhileBusy: true });
+  }
+
+  function bindPilotEvents() {
+    if (el.previewShieldSelect) {
+      el.previewShieldSelect.addEventListener("change", () => {
+        const val = el.previewShieldSelect.value;
+        if (!VALID_PREVIEW_SHIELDS.has(val)) return;
+        applyPreviewShield(val, { from: "preview", forceSync: true, persistLocal: true });
+        savePartialConfig({ preview_shield: val }, null);
+      });
+    }
+    if (el.pilotShieldSelect) {
+      el.pilotShieldSelect.addEventListener("change", () => {
+        const val = el.pilotShieldSelect.value;
+        if (!VALID_PREVIEW_SHIELDS.has(val)) return;
+        applyPreviewShield(val, { from: "pilot", forceSync: true, persistLocal: true });
+        savePartialConfig({ preview_shield: val }, null);
+      });
+    }
+    if (el.chkPilotEnabled) {
+      el.chkPilotEnabled.addEventListener("change", () => {
+        state.pilotEnabled = Boolean(el.chkPilotEnabled.checked);
+        if (!state.pilotEnabled && state.pilot && state.pilot.auto_running) {
+          stopPilot();
+        }
+        renderPilotUi();
+        syncPreviewPolling();
+        savePartialConfig({ pilot_enabled: state.pilotEnabled }, state.pilotEnabled ? "대리 플레이를 켰어요." : "대리 플레이를 껐어요.");
+      });
+    }
+    if (el.pilotSpeakerSelect) {
+      el.pilotSpeakerSelect.addEventListener("change", () => {
+        state.pilotSpeaker = normalizeSpeakerName(el.pilotSpeakerSelect.value) || "";
+        savePartialConfig({ pilot_speaker: state.pilotSpeaker }, null);
+      });
+    }
+    if (el.pilotInterval) {
+      el.pilotInterval.addEventListener("change", () => {
+        state.pilotIntervalSec = clampPilotInt(el.pilotInterval.value, 3, 30, 5);
+        el.pilotInterval.value = String(state.pilotIntervalSec);
+        savePartialConfig({ pilot_interval_sec: state.pilotIntervalSec }, null);
+      });
+    }
+    if (el.pilotMaxActions) {
+      el.pilotMaxActions.addEventListener("change", () => {
+        state.pilotMaxActions = clampPilotInt(el.pilotMaxActions.value, 1, 200, 30);
+        el.pilotMaxActions.value = String(state.pilotMaxActions);
+        if (state.pilot) state.pilot.max_actions = state.pilotMaxActions;
+        renderPilotUi();
+        savePartialConfig({ pilot_max_actions: state.pilotMaxActions }, null);
+      });
+    }
+    if (el.chkPilotConfirmChoices) {
+      el.chkPilotConfirmChoices.addEventListener("change", () => {
+        state.pilotConfirmChoices = Boolean(el.chkPilotConfirmChoices.checked);
+        savePartialConfig({ pilot_confirm_choices: state.pilotConfirmChoices }, null);
+      });
+    }
+    if (el.chkPilotGrid) {
+      el.chkPilotGrid.addEventListener("change", () => {
+        state.pilotGridOverlay = Boolean(el.chkPilotGrid.checked);
+        savePartialConfig({ pilot_grid_overlay: state.pilotGridOverlay }, null);
+      });
+    }
+    if (el.chkPilotPauseMouse) {
+      el.chkPilotPauseMouse.addEventListener("change", () => {
+        state.pilotPauseOnMouse = Boolean(el.chkPilotPauseMouse.checked);
+        savePartialConfig({ pilot_pause_on_mouse: state.pilotPauseOnMouse }, null);
+      });
+    }
+    if (el.btnPilotStep) el.btnPilotStep.addEventListener("click", () => postPilotAction("/api/pilot/step", buildPilotHwndBody(), null));
+    if (el.btnQuickPilotStep) {
+      el.btnQuickPilotStep.addEventListener("click", () => {
+        const txt = el.chatInput ? el.chatInput.value.trim() : "";
+        const body = txt ? buildPilotHwndBody({ user_text: txt }) : buildPilotHwndBody();
+        postPilotAction("/api/pilot/step", body, null);
+      });
+    }
+    if (el.btnPilotAdvance) el.btnPilotAdvance.addEventListener("click", () => postPilotAction("/api/pilot/advance", buildPilotHwndBody({ method: "click" }), null));
+    if (el.btnPilotStart) el.btnPilotStart.addEventListener("click", () => postPilotAction("/api/pilot/start", buildPilotHwndBody(), "자동 진행을 시작했어요."));
+    if (el.btnPilotStop) el.btnPilotStop.addEventListener("click", () => stopPilot());
+    if (el.btnQuickPilotStop) el.btnQuickPilotStop.addEventListener("click", () => stopPilot());
+    if (el.btnPilotReset) el.btnPilotReset.addEventListener("click", () => postPilotAction("/api/pilot/reset", {}, "누적 실행 횟수를 초기화했어요."));
+    if (el.btnPilotApprove) el.btnPilotApprove.addEventListener("click", () => postPilotAction("/api/pilot/confirm", { approve: true }, null));
+    if (el.btnPilotReject) el.btnPilotReject.addEventListener("click", () => postPilotAction("/api/pilot/confirm", { approve: false }, null));
   }
 
   /* ---------- Sessions, Memory, Notify & Generation ---------- */
@@ -5018,8 +5561,11 @@
     try {
       await apiFetch("/api/config", { method: "POST", body: patch });
       if (okMsg) showToast(okMsg, "ok");
+      return true;
     } catch (err) {
       showToast(`설정 저장 실패: ${formatError(err)}`, "err");
+      await Promise.all([loadConfig({ forceControls: true }), syncState()]).catch(() => {});
+      return false;
     }
   }
 
@@ -6290,6 +6836,8 @@
     bindDeferredFocusout(el.ttsDefaultVoice, () => state.pendingDefaultVoiceRender, () => renderTtsDefaultVoice());
     bindDeferredFocusout(el.avatarList, () => state.pendingAvatarListRender, () => renderAvatarPanel());
     bindDeferredFocusout(el.sessionSelect, () => state.pendingSessionsRender, () => renderSessions());
+    bindDeferredFocusout(el.pilotSpeakerSelect, () => state.pendingPilotSpeakerRender, () => renderPilotSpeakerSelect());
+    bindPilotEvents();
 
     if (el.dockAspectSelect) {
       el.dockAspectSelect.addEventListener("change", async () => {
@@ -6308,8 +6856,11 @@
     window.addEventListener("resize", () => scheduleDockUpdate(DOCK_UPDATE_DEBOUNCE_MS));
     window.addEventListener("pagehide", sendDockDisableKeepalive);
     window.addEventListener("beforeunload", sendDockDisableKeepalive);
+    window.addEventListener("pagehide", sendPilotStopKeepalive);
+    window.addEventListener("beforeunload", sendPilotStopKeepalive);
     window.addEventListener("pageshow", () => {
       state.dockUnloadSent = false;
+      state.pilotStopUnloadSent = false;
     });
 
     el.themeSelect.addEventListener("change", () => {
@@ -6405,6 +6956,7 @@
 
     if (el.windowSelect) {
       el.windowSelect.addEventListener("change", () => {
+        syncPreviewPolling();
         if (state.layoutMode !== "theater") return;
         const hwnd = Number(el.windowSelect.value);
         if (Number.isInteger(hwnd) && hwnd > 0) {
@@ -6690,12 +7242,15 @@
         captureNow();
       } else if (ev.key === "F9" && !state.hotkeys.f9) {
         ev.preventDefault();
+        if (state.pilot && state.pilot.auto_running) {
+          stopPilot();
+        }
         togglePause();
       }
     });
 
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && state.running && el.chkPreview.checked) {
+      if (!document.hidden && shouldPollPreview()) {
         refreshPreviewOnce();
       }
     });
@@ -6713,6 +7268,9 @@
     renderStickerPanel();
     renderStickerPopover();
     renderSessions();
+    applyPreviewShield(state.previewShield, { persistLocal: false });
+    renderPilotSpeakerSelect();
+    renderPilotUi();
     updateMemoryCount();
     syncMemoryButtons();
     applyNotifyPrefs(state.notifySound, state.notifyVolume);

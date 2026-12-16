@@ -146,7 +146,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _enable_dpi_awareness() -> None:
+    """Windows 고DPI 환경에서 창 좌표와 캡처 좌표가 어긋나지 않도록 조기 설정합니다."""
+    if os.name != "nt":
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _enable_dpi_awareness()
     args = parse_args(argv)
     store = ConfigStore()
     engine = WatcherEngine(store, port=args.port)

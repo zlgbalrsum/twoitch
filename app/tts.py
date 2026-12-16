@@ -17,6 +17,7 @@ from . import llm_client
 
 _MAX_TTS_TEXT_CHARS = 500
 _MAX_CACHE_FILES = 100
+_MAX_AUDIO_BYTES = 25 * 1024 * 1024
 _ELEVENLABS_BASE = "https://api.elevenlabs.io"
 _ELEVENLABS_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _VOICEVOX_SPEAKER_RE = re.compile(r"^\d{1,6}$")
@@ -72,6 +73,49 @@ def _check_http_url(raw: str, label: str = "base_url") -> str:
 def _is_local_host(url: str) -> bool:
     host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
     return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _close_resp(resp: Any) -> None:
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _read_bounded_audio(resp: requests.Response, label: str) -> bytes:
+    try:
+        hdrs = getattr(resp, "headers", None)
+        if hasattr(hdrs, "get"):
+            raw_cl = hdrs.get("content-length") or hdrs.get("Content-Length")
+            if raw_cl is not None:
+                try:
+                    if int(str(raw_cl).strip()) > _MAX_AUDIO_BYTES:
+                        raise TTSError(f"{label} 응답 크기가 25MB 제한을 초과했어요.", 502)
+                except ValueError:
+                    pass
+        iter_fn = getattr(resp, "iter_content", None)
+        if callable(iter_fn):
+            try:
+                it = iter(iter_fn(chunk_size=65536))
+            except TypeError:
+                it = None
+            if it is not None:
+                buf = bytearray()
+                for chunk in it:
+                    if not chunk:
+                        continue
+                    if len(buf) + len(chunk) > _MAX_AUDIO_BYTES:
+                        raise TTSError(f"{label} 응답 크기가 25MB 제한을 초과했어요.", 502)
+                    buf.extend(chunk)
+                return bytes(buf)
+        audio = bytes(resp.content or b"")
+        if len(audio) > _MAX_AUDIO_BYTES:
+            raise TTSError(f"{label} 응답 크기가 25MB 제한을 초과했어요.", 502)
+        return audio
+    finally:
+        _close_resp(resp)
 
 
 def _extract_http_error(resp: requests.Response, secrets: list[str]) -> str:
@@ -351,9 +395,11 @@ def list_tts_voices(
     if prov == "voicevox":
         base = _check_http_url(base_url or cfg.get("voicevox_base_url") or "http://127.0.0.1:50021")
         try:
-            resp = requests.get(f"{base}/speakers", timeout=timeout)
+            resp = requests.get(f"{base}/speakers", timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise TTSError(llm_client.redact(f"VOICEVOX 연결 실패: {exc}", secrets), 502) from exc
+        if 300 <= resp.status_code < 400:
+            raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
         if resp.status_code >= 400:
             raise TTSError(f"VOICEVOX 화자 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
         try:
@@ -529,10 +575,13 @@ def synthesize_speech(
                 headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
                 json=payload,
                 timeout=timeout,
+                stream=True,
             )
             if resp.status_code >= 400:
-                raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
-            audio = bytes(resp.content or b"")
+                err_txt = _extract_http_error(resp, secrets)
+                _close_resp(resp)
+                raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
+            audio = _read_bounded_audio(resp, "ElevenLabs")
         elif prov == "openai_tts":
             headers = {"Content-Type": "application/json"}
             if key:
@@ -544,16 +593,21 @@ def synthesize_speech(
                 "response_format": "mp3",
                 "speed": speed,
             }
-            resp = requests.post(f"{cache_spec['base']}/audio/speech", headers=headers, json=payload, timeout=timeout)
+            resp = requests.post(f"{cache_spec['base']}/audio/speech", headers=headers, json=payload, timeout=timeout, stream=True)
             if resp.status_code >= 400:
-                raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
-            audio = bytes(resp.content or b"")
+                err_txt = _extract_http_error(resp, secrets)
+                _close_resp(resp)
+                raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
+            audio = _read_bounded_audio(resp, "OpenAI TTS")
         else:
             q_resp = requests.post(
                 f"{cache_spec['base']}/audio_query",
                 params={"text": clean, "speaker": cache_spec["voice"]},
                 timeout=timeout,
+                allow_redirects=False,
             )
+            if 300 <= q_resp.status_code < 400:
+                raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
             if q_resp.status_code >= 400:
                 raise TTSError(f"VOICEVOX 쿼리 실패 ({q_resp.status_code}): {_extract_http_error(q_resp, secrets)}", q_resp.status_code)
             query_obj = q_resp.json()
@@ -565,10 +619,17 @@ def synthesize_speech(
                 params={"speaker": cache_spec["voice"]},
                 json=query_obj,
                 timeout=timeout,
+                allow_redirects=False,
+                stream=True,
             )
+            if 300 <= s_resp.status_code < 400:
+                _close_resp(s_resp)
+                raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
             if s_resp.status_code >= 400:
-                raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {_extract_http_error(s_resp, secrets)}", s_resp.status_code)
-            audio = bytes(s_resp.content or b"")
+                err_txt = _extract_http_error(s_resp, secrets)
+                _close_resp(s_resp)
+                raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {err_txt}", s_resp.status_code)
+            audio = _read_bounded_audio(s_resp, "VOICEVOX")
     except TTSError:
         raise
     except requests.Timeout as exc:
@@ -582,12 +643,18 @@ def synthesize_speech(
         raise TTSError("TTS 서버가 빈 오디오를 반환했어요.", 502)
 
     with _CACHE_LOCK:
+        tmp: Path | None = None
         try:
             tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_bytes(audio)
             os.replace(tmp, cache_file)
+            tmp = None
             _prune_cache_locked(cache_dir)
         except OSError:
-            pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     return audio, content_type, False

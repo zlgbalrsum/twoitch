@@ -14,6 +14,9 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
+import tempfile
+import time
 from typing import Any
 import urllib.parse
 
@@ -39,6 +42,7 @@ from .config import (
 )
 from .dock import WindowDocker
 from .engine import WatcherEngine
+from .pilot import PilotError
 
 DEFAULT_PORT = 18770
 MAX_PORT_SCAN = 20  # 18770 ~ 18790
@@ -157,6 +161,102 @@ _STATIC_FILES = {
 }
 
 
+_REQ_SECRET_FIELDS = (
+    "api_key",
+    "openai_api_key",
+    "gemini_api_key",
+    "proxy_key",
+    "vertex_proxy_key",
+    "elevenlabs_api_key",
+    "openai_tts_api_key",
+    "vertex_sa_json",
+    "service_account_json",
+    "sa_json",
+    "private_key",
+    "access_token",
+)
+_SA_SECRET_FIELDS = ("vertex_sa_json", "service_account_json", "sa_json")
+_DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
+_DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_DEFAULT_ELEVENLABS_BASE = "https://api.elevenlabs.io"
+_BLOCKED_CARD_FILENAMES = frozenset({"secrets.json", "config.json"})
+
+
+def _url_origin(raw: Any) -> tuple[str, str, int] | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    parsed = urllib.parse.urlsplit(s)
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, int(port)
+
+
+def _same_url_origin(a: Any, b: Any) -> bool:
+    oa = _url_origin(a)
+    ob = _url_origin(b)
+    return oa is not None and ob is not None and oa == ob
+
+
+def _official_vertex_base(region: str) -> str:
+    reg = str(region or "global").strip() or "global"
+    if reg == "global":
+        return "https://aiplatform.googleapis.com"
+    return f"https://{reg}-aiplatform.googleapis.com"
+
+
+def _collect_req_secrets(body: Any, out: list[str]) -> None:
+    if not isinstance(body, dict):
+        return
+    for field in _REQ_SECRET_FIELDS:
+        val = body.get(field)
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s not in out:
+                out.append(s)
+            if field in _SA_SECRET_FIELDS and s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    for sf in ("private_key", "client_email"):
+                        sv = str(parsed.get(sf) or "").strip()
+                        if sv and sv not in out:
+                            out.append(sv)
+        elif isinstance(val, dict) and field in _SA_SECRET_FIELDS:
+            for sf in ("private_key", "client_email"):
+                sv = str(val.get(sf) or "").strip()
+                if sv and sv not in out:
+                    out.append(sv)
+
+
+def _write_temp_file(dest_dir: Path, data: bytes, suffix: str = ".tmp") -> Path:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", delete=False, dir=dest_dir, prefix=".", suffix=suffix) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+        return tmp_path
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def _sanitize_upload_filename(raw_name: str) -> str:
     base = Path(str(raw_name or "").replace("\\", "/")).name.strip()
     base = _SAFE_FILENAME_RE.sub("_", base).strip(". ")
@@ -216,7 +316,7 @@ def _resolve_st_filename(st_filename: str, cfg: dict[str, Any]) -> Path:
         raise ValueError("올바르지 않은 카드 파일 이름입니다.")
     if Path(name).name != name:
         raise ValueError("올바르지 않은 카드 파일 이름입니다.")
-    if name.lower() == "secrets.json":
+    if name.lower() in _BLOCKED_CARD_FILENAMES:
         raise ValueError("보안상 해당 파일은 열 수 없습니다.")
     if Path(name).suffix.lower() not in card_loader.SUPPORTED_CARD_EXTS:
         raise ValueError("지원하지 않는 카드 파일 형식입니다.")
@@ -286,14 +386,74 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         return {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
+    def _allowed_hosts(self) -> set[str]:
+        port = self.server.server_address[1]
+        return {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost"}
+
+    def _check_host(self) -> bool:
+        host = str(self.headers.get("Host") or "").strip().lower()
+        if not host or host not in self._allowed_hosts():
+            self._send_json({"ok": False, "error": "허용되지 않은 Host 헤더입니다."}, status=HTTPStatus.FORBIDDEN)
+            return False
+        sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs == "cross-site":
+            self._send_json({"ok": False, "error": "교차 출처(cross-site) 요청은 허용되지 않습니다."}, status=HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
     def _check_origin_csrf(self) -> bool:
         origin = self.headers.get("Origin")
         if origin is None or not origin.strip():
-            return True
-        if origin.strip().rstrip("/") in self._allowed_origins():
+            self._send_json({"ok": False, "error": "허용되지 않은 Origin 요청입니다."}, status=HTTPStatus.FORBIDDEN)
+            return False
+        if origin.strip().rstrip("/").lower() in self._allowed_origins():
             return True
         self._send_json({"ok": False, "error": "허용되지 않은 Origin 요청입니다."}, status=HTTPStatus.FORBIDDEN)
         return False
+
+    def _graceful_close_after_early_error(self) -> None:
+        conn = getattr(self, "connection", None)
+        if conn is None or not hasattr(conn, "settimeout"):
+            return
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        cl_raw = self.headers.get("Content-Length")
+        has_te = bool(self.headers.get("Transfer-Encoding"))
+        malformed_cl = False
+        expected = 0
+        if cl_raw is not None:
+            try:
+                expected = int(str(cl_raw).strip())
+            except ValueError:
+                malformed_cl = True
+        if expected <= 0 and not has_te and not malformed_cl:
+            return
+        try:
+            known_small = 0 < expected <= 65536 and not has_te and not malformed_cl
+            limit = expected if known_small else 65536
+            drained = 0
+            deadline = time.monotonic() + (0.15 if known_small else 0.05)
+            rfile = getattr(self, "rfile", None)
+            while drained < limit:
+                rem_t = deadline - time.monotonic()
+                if rem_t <= 0:
+                    break
+                conn.settimeout(rem_t)
+                to_read = min(4096, limit - drained)
+                try:
+                    if rfile is not None and hasattr(rfile, "read1"):
+                        chunk = rfile.read1(to_read)
+                    else:
+                        chunk = conn.recv(to_read)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
 
     def _send_bytes(
         self,
@@ -308,12 +468,26 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
+        early_close = (
+            getattr(self, "command", "") == "POST"
+            and not getattr(self, "_body_consumed", False)
+            and int(status) in (400, 403, 413)
+        )
+        if early_close:
+            self.close_connection = True
+            self.send_header("Connection", "close")
         if extra_headers:
             for hk, hv in extra_headers.items():
                 self.send_header(str(hk), str(hv))
         self.end_headers()
         if data:
             self.wfile.write(data)
+        if early_close:
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            self._graceful_close_after_early_error()
 
     def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -322,6 +496,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
     def _read_body(self, max_bytes: int) -> bytes:
         cl_raw = self.headers.get("Content-Length")
         if cl_raw is None:
+            self._body_consumed = True
             return b""
         try:
             length = int(cl_raw.strip())
@@ -332,8 +507,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if length > max_bytes:
             raise OverflowError(f"요청 크기가 제한({max_bytes // (1024 * 1024)}MB)을 초과했습니다.")
         if length == 0:
+            self._body_consumed = True
             return b""
         data = self.rfile.read(length)
+        self._body_consumed = True
         return data
 
     def _read_json(self) -> dict[str, Any]:
@@ -346,6 +523,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             raise ValueError("요청 본문이 올바른 JSON이 아닙니다.") from exc
         if not isinstance(obj, dict):
             raise ValueError("JSON 객체 형식이 필요합니다.")
+        req_secrets = getattr(self, "_req_secrets", None)
+        if isinstance(req_secrets, list):
+            _collect_req_secrets(obj, req_secrets)
         return obj
 
     def _safe_error(self, exc: Exception, extra_secrets: list[str] | None = None) -> str:
@@ -356,12 +536,14 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     secrets.append(s)
         return llm_client.redact(str(exc), secrets)
 
-    def _resolve_tts_key(self, body: dict[str, Any], provider: str) -> str:
+    def _resolve_tts_key(self, body: dict[str, Any], provider: str, *, allow_saved_key: bool = True) -> str:
         raw_key = str(body.get("api_key") or "").strip()
         if not raw_key:
             field = "elevenlabs_api_key" if provider == "elevenlabs" else ("openai_tts_api_key" if provider == "openai_tts" else "")
             if field:
                 raw_key = str(body.get(field) or "").strip()
+        if not allow_saved_key:
+            return raw_key
         if not raw_key and provider == "openai_tts":
             reuse_override = body.get("reuse_key")
             if isinstance(reuse_override, bool):
@@ -376,6 +558,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
     # --- GET ---
     def do_GET(self) -> None:
+        if not self._check_host():
+            return
         path = urllib.parse.urlsplit(self.path).path
         try:
             if path in _STATIC_FILES:
@@ -399,10 +583,18 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/custom-theme.css":
-                data_css = (self.server.config_store.path.parent / "custom-theme.css").resolve()
-                local_css = (PROJECT_ROOT / "themes" / "custom.css").resolve()
-                for cand in (data_css, local_css):
-                    if cand.is_file():
+                data_root = self.server.config_store.path.parent.resolve()
+                raw_data_css = data_root / "custom-theme.css"
+                themes_root = (PROJECT_ROOT / "themes").resolve()
+                raw_local_css = themes_root / "custom.css"
+                for raw_cand, allowed_root in ((raw_data_css, data_root), (raw_local_css, themes_root)):
+                    if raw_cand.is_symlink():
+                        continue
+                    try:
+                        cand = raw_cand.resolve()
+                    except OSError:
+                        continue
+                    if cand.parent == allowed_root and cand.is_file():
                         self._send_bytes(
                             cand.read_bytes(),
                             "text/css; charset=utf-8",
@@ -501,6 +693,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_bytes(jpeg, "image/jpeg", status=HTTPStatus.OK, cache_control="no-store")
                 return
             if path == "/api/events":
+                origin = self.headers.get("Origin")
+                if origin is not None and (not origin.strip() or origin.strip().rstrip("/").lower() not in self._allowed_origins()):
+                    self._send_json({"ok": False, "error": "허용되지 않은 Origin 요청입니다."}, status=HTTPStatus.FORBIDDEN)
+                    return
                 self._handle_sse()
                 return
 
@@ -538,9 +734,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
     # --- POST ---
     def do_POST(self) -> None:
+        self._body_consumed = False
+        if not self._check_host():
+            return
         path = urllib.parse.urlsplit(self.path).path
         if not self._check_origin_csrf():
             return
+        self._req_secrets = []
         try:
             if path == "/api/config":
                 body = self._read_json()
@@ -558,6 +758,23 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 source = str(body.get("source") or "file").strip() or "file"
                 if st_filename:
                     resolved = _resolve_st_filename(st_filename, self.server.config_store.get_config())
+                    raw_path = str(resolved)
+                elif raw_path:
+                    if "\x00" in raw_path:
+                        raise ValueError("올바르지 않은 카드 파일 경로입니다.")
+                    cand = Path(raw_path)
+                    if cand.is_symlink():
+                        raise PermissionError("심볼릭 링크 카드 파일은 열 수 없습니다.")
+                    resolved = cand.resolve()
+                    if resolved.name.lower() in _BLOCKED_CARD_FILENAMES:
+                        raise PermissionError("보안상 해당 파일은 열 수 없습니다.")
+                    cur_cfg = self.server.config_store.get_config()
+                    allowed_roots = [self.server.cards_dir.resolve()]
+                    st_dir, _src = resolve_cards_dir(cur_cfg)
+                    if st_dir is not None:
+                        allowed_roots.append(st_dir.resolve())
+                    if not any(root in resolved.parents for root in allowed_roots):
+                        raise PermissionError("허용된 카드 폴더 밖의 파일은 열 수 없습니다.")
                     raw_path = str(resolved)
                 if not raw_path:
                     self.server.engine.unload_card()
@@ -636,7 +853,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
             if path == "/api/test-connection":
                 body = self._read_json()
-                cfg = self.server.config_store.get_config()
+                saved_cfg = self.server.config_store.get_config()
+                cfg = dict(saved_cfg)
                 prov = str(body.get("provider") or cfg["provider"]).strip()
                 if prov in ("openai_compat", "gemini_native", "vertex_sa"):
                     cfg["provider"] = prov
@@ -676,13 +894,23 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                         cfg["openai_model"] = md
 
                 if cfg["provider"] == "vertex_sa":
+                    saved_vbase = str(saved_cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
+                        str(saved_cfg.get("vertex_region") or "global")
+                    )
+                    req_vbase = str(cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
+                        str(cfg.get("vertex_region") or "global")
+                    )
+                    same_v_origin = _same_url_origin(req_vbase, saved_vbase)
                     raw_sa = body.get("vertex_sa_json")
-                    if raw_sa is not None and not (isinstance(raw_sa, str) and not raw_sa.strip()):
+                    has_explicit_sa = raw_sa is not None and not (isinstance(raw_sa, str) and not raw_sa.strip())
+                    if has_explicit_sa:
                         sa_obj = parse_vertex_sa_json(raw_sa)
+                    elif not same_v_origin:
+                        raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 서비스 계정 JSON을 직접 입력해 주세요.")
                     else:
                         sa_obj = self.server.config_store.get_vertex_sa()
                     vpk = str(body.get("vertex_proxy_key") or "").strip()
-                    if not vpk:
+                    if not vpk and same_v_origin:
                         vpk = self.server.config_store.get_vertex_proxy_key()
                     res = llm_client.test_connection(cfg, "", vertex_sa=sa_obj, vertex_proxy_key=vpk)
                 else:
@@ -690,7 +918,16 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     if not raw_key:
                         field = "gemini_api_key" if cfg["provider"] == "gemini_native" else "openai_api_key"
                         raw_key = str(body.get(field) or "").strip()
+                    if cfg["provider"] == "gemini_native":
+                        saved_base = str(saved_cfg.get("gemini_base_url") or _DEFAULT_GEMINI_BASE).strip()
+                        req_base = str(cfg.get("gemini_base_url") or saved_base).strip()
+                    else:
+                        saved_base = str(saved_cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
+                        req_base = str(cfg.get("openai_base_url") or saved_base).strip()
+                    same_origin = _same_url_origin(req_base, saved_base)
                     if not raw_key:
+                        if not same_origin:
+                            raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 API 키를 직접 입력해 주세요.")
                         raw_key = self.server.config_store.get_api_key(cfg["provider"])
                     res = llm_client.test_connection(cfg, raw_key)
                 self._send_json(res)
@@ -709,11 +946,26 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 if not raw_key:
                     field = "gemini_api_key" if prov == "gemini_native" else ("vertex_proxy_key" if prov == "vertex_sa" else "openai_api_key")
                     raw_key = str(body.get(field) or "").strip()
+                allow_saved = True
+                if base_url:
+                    if prov == "gemini_native":
+                        saved_base = str(cfg.get("gemini_base_url") or _DEFAULT_GEMINI_BASE).strip()
+                    elif prov == "vertex_sa":
+                        saved_base = str(cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
+                            str(cfg.get("vertex_region") or "global")
+                        )
+                    else:
+                        saved_base = str(cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
+                    allow_saved = _same_url_origin(base_url, saved_base)
                 if not raw_key and prov in ("openai_compat", "gemini_native"):
+                    if not allow_saved:
+                        raise ValueError("저장된 주소와 다른 base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
                     raw_key = self.server.config_store.get_api_key(prov)
-                vpk = str(body.get("vertex_proxy_key") or "").strip()
+                vpk = str(body.get("vertex_proxy_key") or "").strip() or (raw_key if prov == "vertex_sa" else "")
                 if not vpk and prov == "vertex_sa":
-                    vpk = raw_key or self.server.config_store.get_vertex_proxy_key()
+                    if not allow_saved:
+                        raise ValueError("저장된 주소와 다른 Vertex base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
+                    vpk = self.server.config_store.get_vertex_proxy_key()
                 res = llm_client.list_models(
                     cfg,
                     api_key=raw_key,
@@ -799,6 +1051,51 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     restore_app=restore_app,
                     client_id=client_id,
                 )
+                self._send_json(res)
+                return
+
+            if path == "/api/pilot/step":
+                body = self._read_json()
+                raw_ut = body.get("user_text")
+                if raw_ut is None:
+                    raw_ut = body.get("text")
+                user_text = str(raw_ut or "")
+                res = self.server.engine.pilot_step(user_text=user_text, hwnd=body.get("hwnd"))
+                self._send_json(res)
+                return
+
+            if path == "/api/pilot/start":
+                body = self._read_json()
+                res = self.server.engine.pilot_start_auto(hwnd=body.get("hwnd"))
+                self._send_json(res)
+                return
+
+            if path == "/api/pilot/stop":
+                body = self._read_json()
+                reason = str(body.get("reason") or "")
+                res = self.server.engine.pilot_stop_auto(reason=reason)
+                self._send_json(res)
+                return
+
+            if path == "/api/pilot/confirm":
+                body = self._read_json()
+                approve_raw = body.get("approve")
+                if not isinstance(approve_raw, bool):
+                    raise ValueError("approve(true/false) 값이 필요합니다.")
+                res = self.server.engine.pilot_confirm_pending(approve=approve_raw)
+                self._send_json(res)
+                return
+
+            if path == "/api/pilot/advance":
+                body = self._read_json()
+                method = body.get("method") if "method" in body else "click"
+                res = self.server.engine.pilot_advance_once(method=str(method) if method is not None else "", hwnd=body.get("hwnd"))
+                self._send_json(res)
+                return
+
+            if path == "/api/pilot/reset":
+                self._read_json()
+                res = self.server.engine.pilot_reset_count()
                 self._send_json(res)
                 return
 
@@ -918,12 +1215,24 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 cfg = self.server.config_store.get_config()
                 prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
                 base_url = str(body.get("base_url") or "").strip()
-                raw_key = self._resolve_tts_key(body, prov)
+                if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
+                    raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
+                allow_saved = True
+                if base_url and prov in ("openai_tts", "elevenlabs"):
+                    saved_base = (
+                        str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
+                        if prov == "openai_tts"
+                        else _DEFAULT_ELEVENLABS_BASE
+                    )
+                    allow_saved = _same_url_origin(base_url, saved_base)
+                raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
+                if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
+                    raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
                 try:
                     res = tts_mod.list_tts_models(cfg, provider=prov, api_key=raw_key, base_url=base_url)
                 except TTSError as exc:
                     st = max(400, min(599, exc.status_code))
-                    self._send_json({"ok": False, "error": self._safe_error(exc, [raw_key])}, status=st)
+                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=st)
                     return
                 self._send_json(res)
                 return
@@ -933,12 +1242,24 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 cfg = self.server.config_store.get_config()
                 prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
                 base_url = str(body.get("base_url") or "").strip()
-                raw_key = self._resolve_tts_key(body, prov)
+                if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
+                    raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
+                allow_saved = True
+                if base_url and prov in ("openai_tts", "elevenlabs"):
+                    saved_base = (
+                        str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
+                        if prov == "openai_tts"
+                        else _DEFAULT_ELEVENLABS_BASE
+                    )
+                    allow_saved = _same_url_origin(base_url, saved_base)
+                raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
+                if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
+                    raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
                 try:
                     res = tts_mod.list_tts_voices(cfg, provider=prov, api_key=raw_key, base_url=base_url)
                 except TTSError as exc:
                     st = max(400, min(599, exc.status_code))
-                    self._send_json({"ok": False, "error": self._safe_error(exc, [raw_key])}, status=st)
+                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=st)
                     return
                 self._send_json(res)
                 return
@@ -977,6 +1298,16 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 cfg = self.server.config_store.get_config()
                 prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
                 base_url = str(body.get("base_url") or "").strip()
+                if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
+                    raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
+                allow_saved = True
+                if base_url and prov in ("openai_tts", "elevenlabs"):
+                    saved_base = (
+                        str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
+                        if prov == "openai_tts"
+                        else _DEFAULT_ELEVENLABS_BASE
+                    )
+                    allow_saved = _same_url_origin(base_url, saved_base)
                 if base_url:
                     if prov == "openai_tts":
                         cfg["openai_tts_base_url"] = base_url
@@ -987,7 +1318,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                         cfg["elevenlabs_model"] = body["model"].strip()[:100]
                     elif prov == "openai_tts":
                         cfg["openai_tts_model"] = body["model"].strip()[:120]
-                raw_key = self._resolve_tts_key(body, prov)
+                raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
+                if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
+                    raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
                 req_speaker = str(body.get("speaker") or "").strip()
                 req_voice_id = str(body.get("voice_id") or "").strip()
                 req_lang = str(body.get("lang") or "").strip()
@@ -1013,7 +1346,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     )
                 except TTSError as exc:
                     st = max(400, min(599, exc.status_code))
-                    self._send_json({"ok": False, "error": self._safe_error(exc, [raw_key])}, status=st)
+                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=st)
                     return
                 self._send_bytes(
                     audio,
@@ -1026,13 +1359,17 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
             self._send_json({"ok": False, "error": "요청한 경로를 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
         except OverflowError as exc:
-            self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-        except (ValueError, FileNotFoundError) as exc:
-            self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.BAD_REQUEST)
+            self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except PermissionError as exc:
+            self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.FORBIDDEN)
+        except (ValueError, FileNotFoundError, PilotError) as exc:
+            self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.BAD_REQUEST)
         except RuntimeError as exc:
-            self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.CONFLICT)
+            self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.CONFLICT)
         except Exception as exc:
-            self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+        finally:
+            self._req_secrets = []
 
     def _handle_card_upload(self) -> None:
         ctype = self.headers.get("Content-Type", "")
@@ -1065,9 +1402,17 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         dest = (dest_dir / safe_name).resolve()
         if dest_dir not in dest.parents:
             raise ValueError("잘못된 파일 이름입니다.")
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        tmp.write_bytes(file_bytes)
-        tmp.replace(dest)
+        tmp = _write_temp_file(dest_dir, file_bytes, suffix=f".tmp{dest.suffix.lower()}")
+        try:
+            card_loader.load_card(tmp, source="upload")
+            os.replace(tmp, dest)
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         detail = self.server.engine.load_card(dest, source="upload")
         self._send_json({"ok": True, "card": detail})
@@ -1123,9 +1468,16 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         avatars_dir.mkdir(parents=True, exist_ok=True)
         dest = avatars_dir / fname
         if not dest.is_file():
-            tmp = avatars_dir / f".{fname}.tmp"
-            tmp.write_bytes(png_bytes)
-            tmp.replace(dest)
+            tmp = _write_temp_file(avatars_dir, png_bytes, suffix=".tmp")
+            try:
+                os.replace(tmp, dest)
+                tmp = None
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         avatars = self.server.config_store.set_speaker_avatar(speaker, fname)
         self.server.engine.broadcast_state()
         self._send_json(
@@ -1214,9 +1566,16 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             fname = f"{hashlib.sha256(out_bytes).hexdigest()[:16]}{ext}"
             dest = stickers_dir / fname
             if not dest.is_file():
-                tmp = stickers_dir / f".{fname}.tmp"
-                tmp.write_bytes(out_bytes)
-                tmp.replace(dest)
+                tmp = _write_temp_file(stickers_dir, out_bytes, suffix=".tmp")
+                try:
+                    os.replace(tmp, dest)
+                    tmp = None
+                finally:
+                    if tmp is not None:
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
             try:
                 entry = self.server.config_store.add_sticker(

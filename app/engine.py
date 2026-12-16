@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime
 import hashlib
 import json
@@ -17,6 +18,14 @@ from . import capture as default_capture
 from . import card_loader
 from . import llm_client as default_llm
 from .config import ConfigStore
+from .pilot import (
+    GamePilot,
+    PilotError,
+    has_destructive_keyword,
+    is_destructive_action,
+    overlay_coord_grid,
+    validate_action,
+)
 from .sessions import MAX_MEMORY_CHARS, SessionStore
 
 _PASTEL_PALETTE = [
@@ -193,12 +202,14 @@ class WatcherEngine:
         capture_mod: Any = default_capture,
         llm_mod: Any = default_llm,
         poll_interval: float = 1.0,
+        pilot: GamePilot | None = None,
     ) -> None:
         self._store = config_store
         self._port = int(port)
         self._capture = capture_mod
         self._llm = llm_mod
         self._poll_interval = max(0.1, float(poll_interval))
+        self._pilot = pilot if pilot is not None else GamePilot()
 
         self._lock = threading.RLock()
         self._running = False
@@ -232,9 +243,19 @@ class WatcherEngine:
         self._session_game_title: str = ""
         self._memory_summary: str = ""
         self._summarized_count: int = 0
+        self._dropped_ua_total: int = 0
         self._memory_summarizing: bool = False
         self._session_epoch: int = 0
         self._summarize_thread: threading.Thread | None = None
+
+        self._pilot_auto_running: bool = False
+        self._pilot_action_count: int = 0
+        self._pilot_pending_action: dict[str, Any] | None = None
+        self._pilot_last_action: dict[str, Any] | None = None
+        self._pilot_last_error: str = ""
+        self._pilot_next_ts: float = 0.0
+        self._pilot_hwnd: int = 0
+        self._pilot_epoch: int = 0
 
         self._subscribers: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
         self._sub_lock = threading.Lock()
@@ -247,8 +268,10 @@ class WatcherEngine:
 
         self._poll_thread = threading.Thread(target=self._poll_loop, name="watcher-poll", daemon=True)
         self._worker_thread = threading.Thread(target=self._worker_loop, name="llm-worker", daemon=True)
+        self._pilot_thread = threading.Thread(target=self._pilot_loop, name="pilot-loop", daemon=True)
         self._poll_thread.start()
         self._worker_thread.start()
+        self._pilot_thread.start()
 
     def _autoload_saved_card(self) -> None:
         cfg = self._store.get_config()
@@ -286,7 +309,12 @@ class WatcherEngine:
         except (TypeError, ValueError):
             sum_cnt = 0
         self._summarized_count = min(sum_cnt, ua_total)
+        self._dropped_ua_total = 0
         self._session_epoch += 1
+        self._pilot_epoch += 1
+        self._pilot_auto_running = False
+        self._pilot_next_ts = 0.0
+        self._pilot_pending_action = None
 
     def _save_active_session_locked(self) -> None:
         if not self._active_session_id:
@@ -342,6 +370,11 @@ class WatcherEngine:
                 self._warned_limit = False
             if not cfg.get("preview_enabled", True):
                 self._latest_preview = None
+            if not cfg.get("pilot_enabled", False):
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_pending_action = None
             self._refresh_status_locked(cfg)
         self.broadcast_state()
 
@@ -426,7 +459,14 @@ class WatcherEngine:
                     memory_summary=self._memory_summary,
                     tts_enabled=bool(cfg.get("tts_enabled", False)),
                     tts_lang=str(cfg.get("tts_lang") or "same"),
+                    pilot_enabled=bool(cfg.get("pilot_enabled", False)),
+                    pilot_speaker=str(cfg.get("pilot_speaker") or ""),
                 )
+            pilot_next_in = (
+                round(max(0.0, self._pilot_next_ts - now), 1)
+                if (self._pilot_auto_running and self._pilot_next_ts > 0.0)
+                else 0.0
+            )
             return {
                 "running": self._running,
                 "paused": self._paused,
@@ -446,6 +486,15 @@ class WatcherEngine:
                 "sessions": self._sessions.list_sessions(),
                 "memory_summary": self._memory_summary,
                 "memory_summarizing": self._memory_summarizing,
+                "pilot": {
+                    "auto_running": self._pilot_auto_running,
+                    "action_count": self._pilot_action_count,
+                    "max_actions": int(cfg.get("pilot_max_actions", 30)),
+                    "pending_action": dict(self._pilot_pending_action) if isinstance(self._pilot_pending_action, dict) else None,
+                    "last_action": dict(self._pilot_last_action) if isinstance(self._pilot_last_action, dict) else None,
+                    "last_error": self._pilot_last_error,
+                    "next_in_sec": pilot_next_in,
+                },
             }
 
     def get_preview_jpeg(self) -> bytes | None:
@@ -472,6 +521,8 @@ class WatcherEngine:
                 memory_summary=self._memory_summary,
                 tts_enabled=bool(cfg.get("tts_enabled", False)),
                 tts_lang=str(cfg.get("tts_lang") or "same"),
+                pilot_enabled=bool(cfg.get("pilot_enabled", False)),
+                pilot_speaker=str(cfg.get("pilot_speaker") or ""),
             )
 
     def load_card(self, path: Path | str, source: str = "file") -> dict[str, Any]:
@@ -516,8 +567,9 @@ class WatcherEngine:
         self.broadcast_state()
         return {"selected_entries": cleaned, "prompt_chars": p_chars}
 
-    def _build_prompt_locked(self) -> str:
+    def _build_prompt_locked(self, pilot_mode: bool | None = None) -> str:
         cfg = self._store.get_config()
+        use_pilot = bool(cfg.get("pilot_enabled", False)) if pilot_mode is None else bool(pilot_mode)
         return card_loader.build_system_prompt(
             card=self._card,
             selected_entries=self._selected_entries,
@@ -533,9 +585,15 @@ class WatcherEngine:
             memory_summary=self._memory_summary,
             tts_enabled=bool(cfg.get("tts_enabled", False)),
             tts_lang=str(cfg.get("tts_lang") or "same"),
+            pilot_enabled=use_pilot,
+            pilot_speaker=str(cfg.get("pilot_speaker") or ""),
         )
 
-    def _default_speaker_locked(self) -> str:
+    def _default_speaker_locked(self, pilot_mode: bool = False) -> str:
+        if pilot_mode:
+            pspk = str(self._store.get_config().get("pilot_speaker") or "").strip()
+            if pspk:
+                return card_loader.clean_speaker_label(pspk)
         if not self._card:
             return "동행"
         entries = self._card.get("entries") or []
@@ -556,6 +614,14 @@ class WatcherEngine:
         resolved_title = self._capture.get_window_title(h_int) or (title or "").strip()
         cfg = self._store.get_config()
         with self._lock:
+            if (self._target_hwnd and self._target_hwnd != h_int) or (self._pilot_hwnd and self._pilot_hwnd != h_int):
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_pending_action = None
+                self._pilot_hwnd = 0
+            if self._target_hwnd != h_int:
+                self._latest_preview = None
             self._target_hwnd = h_int
             self._target_title = resolved_title or f"창 #{h_int}"
             self._running = True
@@ -580,19 +646,44 @@ class WatcherEngine:
             self._pending = False
             self._prev_sig = None
             self._stable_since = None
+            self._pilot_epoch += 1
+            self._pilot_auto_running = False
+            self._pilot_next_ts = 0.0
+            self._pilot_pending_action = None
             self._refresh_status_locked(cfg)
         self.broadcast_state()
         return self.get_state()
 
+    def stop_watcher(self) -> dict[str, Any]:
+        """stop()의 호환 별칭입니다."""
+        return self.stop()
+
     def set_paused(self, val: bool | None = None) -> dict[str, Any]:
         cfg = self._store.get_config()
+        stopped_pilot = False
         with self._lock:
-            self._paused = (not self._paused) if val is None else bool(val)
-            if self._paused:
+            was_pilot = self._pilot_auto_running
+            if val is None and was_pilot:
+                self._paused = True
+            else:
+                self._paused = (not self._paused) if val is None else bool(val)
+            if self._paused or (val is None and was_pilot):
                 self._pending = False
+                self._pilot_epoch += 1
+                self._pilot_pending_action = None
+                if was_pilot:
+                    self._pilot_auto_running = False
+                    self._pilot_next_ts = 0.0
+                    stopped_pilot = True
             self._refresh_status_locked(cfg)
+        if stopped_pilot:
+            self.emit_notice("일시정지(F9)로 대리 플레이를 즉시 멈췄어요.", "info")
         self.broadcast_state()
         return self.get_state()
+
+    def toggle_pause(self) -> dict[str, Any]:
+        """set_paused(None)의 호환 별칭입니다."""
+        return self.set_paused(None)
 
     def reset_count(self) -> dict[str, Any]:
         cfg = self._store.get_config()
@@ -633,6 +724,7 @@ class WatcherEngine:
             overflow = len(self._messages) - _MAX_STORED_MESSAGES
             dropped = self._messages[:overflow]
             dropped_ua = sum(1 for m in dropped if m.get("role") in ("user", "assistant"))
+            self._dropped_ua_total += dropped_ua
             self._summarized_count = max(0, self._summarized_count - dropped_ua)
             self._messages = self._messages[overflow:]
         return msg
@@ -645,7 +737,12 @@ class WatcherEngine:
         with self._lock:
             self._messages = []
             self._summarized_count = 0
+            self._dropped_ua_total = 0
             self._session_epoch += 1
+            self._pilot_epoch += 1
+            self._pilot_auto_running = False
+            self._pilot_next_ts = 0.0
+            self._pilot_pending_action = None
             self._save_active_session_locked()
         self._broadcast("messages_cleared", {})
         self.broadcast_state()
@@ -779,6 +876,7 @@ class WatcherEngine:
                 if target_sid != self._active_session_id or target_epoch != self._session_epoch:
                     return
                 max_hist = int(cfg.get("max_history", 10))
+                start_dropped = self._dropped_ua_total
                 ua_msgs = [m for m in self._messages if m.get("role") in ("user", "assistant")]
                 end_idx = len(ua_msgs) if manual else max(0, len(ua_msgs) - max_hist)
                 start_idx = min(self._summarized_count, end_idx)
@@ -835,8 +933,11 @@ class WatcherEngine:
             applied = False
             with self._lock:
                 if self._active_session_id == target_sid and self._session_epoch == target_epoch:
+                    delta_dropped = max(0, self._dropped_ua_total - start_dropped)
+                    adjusted_end = max(0, end_idx - delta_dropped)
+                    ua_now = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
                     self._memory_summary = summary
-                    self._summarized_count = max(self._summarized_count, end_idx)
+                    self._summarized_count = min(ua_now, max(self._summarized_count, adjusted_end))
                     self._save_active_session_locked()
                     applied = True
             if applied and manual:
@@ -866,21 +967,24 @@ class WatcherEngine:
             fname = f"chat-{stamp}-{seq}.md"
             target = logs_dir / fname
             seq += 1
+        secrets = self._store.get_all_secrets()
+        safe_title = default_llm.redact(str(title), secrets).replace("\r\n", " ").replace("\n", " ")
+        safe_card_name = default_llm.redact(str(card_name), secrets).replace("\r\n", " ").replace("\n", " ")
         lines = [
             f"# 투위치 대화 기록 ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
             "",
-            f"- 대상 창: {title}",
-            f"- 캐릭터 카드: {card_name}",
+            f"- 대상 창: {safe_title}",
+            f"- 캐릭터 카드: {safe_card_name}",
             f"- 메시지 수: {len(msgs)}",
             "",
             "---",
             "",
         ]
-        secrets = self._store.get_all_secrets()
         for m in msgs:
             img_tag = " [화면 첨부]" if m.get("has_image") else ""
             body = default_llm.redact(str(m.get("text") or ""), secrets).replace("\r\n", "\n")
-            lines.append(f"**[{m.get('ts', '')}] {m.get('speaker', '')}**{img_tag}")
+            safe_spk = default_llm.redact(str(m.get("speaker") or ""), secrets)
+            lines.append(f"**[{m.get('ts', '')}] {safe_spk}**{img_tag}")
             lines.append(body)
             lines.append("")
         tmp = target.with_suffix(f".md.{os.getpid()}.tmp")
@@ -927,6 +1031,10 @@ class WatcherEngine:
         sig = self._capture.frame_signature(img)
         jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
         with self._lock:
+            if self._busy:
+                return {"ok": True, "accepted": False, "reason": "이전 응답을 생성 중이에요.", "state": self.get_state()}
+            if self._target_hwnd != hwnd:
+                return {"ok": True, "accepted": False, "reason": "대상 창이 변경되어 요청을 취소했어요.", "state": self.get_state()}
             if cfg.get("preview_enabled", True):
                 self._latest_preview = jpeg
             self._last_sent_sig = sig
@@ -938,6 +1046,8 @@ class WatcherEngine:
                 "user_text": "The player pressed the instant reaction hotkey. React right now to the current game screen!",
                 "image_jpeg": jpeg,
                 "cfg": cfg,
+                "session_id": self._active_session_id,
+                "session_epoch": self._session_epoch,
             }
         if not self._enqueue_job(job):
             with self._lock:
@@ -963,9 +1073,10 @@ class WatcherEngine:
                     sig = self._capture.frame_signature(img)
                     jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
                     with self._lock:
-                        if cfg.get("preview_enabled", True):
-                            self._latest_preview = jpeg
-                        self._last_sent_sig = sig
+                        if self._target_hwnd == hwnd:
+                            if cfg.get("preview_enabled", True):
+                                self._latest_preview = jpeg
+                            self._last_sent_sig = sig
             if jpeg is None and cached_preview is not None:
                 jpeg = cached_preview
 
@@ -979,6 +1090,8 @@ class WatcherEngine:
                 trigger="user",
             )
             self._pending = False
+            job_sid = self._active_session_id
+            job_session_epoch = self._session_epoch
             self._save_active_session_locked()
         self._broadcast("message", user_msg)
 
@@ -999,12 +1112,594 @@ class WatcherEngine:
                 "image_jpeg": jpeg,
                 "cfg": cfg,
                 "exclude_msg_id": user_msg["id"],
+                "session_id": job_sid,
+                "session_epoch": job_session_epoch,
             }
         )
         if not ok:
             self.emit_notice("요청 대기열이 가득 차 잠시 후 다시 시도해 주세요.", "warn")
             return {"ok": True, "accepted": False, "reason": "대기열 가득 참", "message": user_msg}
         return {"ok": True, "accepted": True, "reason": "", "message": user_msg}
+
+    # --- AI 대리 플레이 (Pilot Mode) ---
+    def _resolve_pilot_hwnd(self, hwnd: int | None) -> int:
+        if hwnd is not None and not isinstance(hwnd, bool) and str(hwnd).strip() != "":
+            try:
+                return int(hwnd)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("대상 창 핸들(hwnd)이 올바르지 않습니다.") from exc
+        with self._lock:
+            return int(self._target_hwnd or self._pilot_hwnd or 0)
+
+    def _require_pilot_enabled(self, cfg: dict[str, Any]) -> None:
+        if not cfg.get("pilot_enabled", False):
+            raise ValueError("대리 플레이 기능이 꺼져 있습니다. 설정에서 먼저 활성화해 주세요.")
+
+    def _require_pilot_credentials(self, cfg: dict[str, Any]) -> None:
+        if not self._store.has_credentials(cfg["provider"]):
+            msg = (
+                "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요."
+                if cfg["provider"] == "vertex_sa"
+                else "설정에서 API 키를 먼저 저장해 주세요."
+            )
+            raise ValueError(msg)
+
+    def _validate_pilot_window(self, hwnd: int) -> None:
+        try:
+            self._pilot.validate_target_window(hwnd)
+        except PilotError as exc:
+            with self._lock:
+                self._pilot_last_error = str(exc)
+            self.broadcast_state()
+            raise
+
+    def pilot_step(
+        self,
+        user_text: str = "",
+        hwnd: int | None = None,
+        *,
+        _from_auto: bool = False,
+    ) -> dict[str, Any]:
+        """현재 게임 화면을 보고 안전한 단일 행동을 1회 요청·실행합니다."""
+        cfg = self._store.get_config()
+        self._require_pilot_enabled(cfg)
+        h = self._resolve_pilot_hwnd(hwnd)
+        if h <= 0:
+            raise ValueError("대상 게임 창을 먼저 선택해 주세요.")
+        self._validate_pilot_window(h)
+        self._require_pilot_credentials(cfg)
+
+        max_actions = int(cfg.get("pilot_max_actions", 30))
+        max_calls = int(cfg.get("max_calls", 60))
+        with self._lock:
+            start_epoch = self._pilot_epoch
+            start_sid = self._active_session_id
+            start_session_epoch = self._session_epoch
+            if self._sent_count >= max_calls:
+                was_auto = self._pilot_auto_running
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                msg = "설정한 최대 호출 횟수에 도달해 대리 플레이를 정지했어요. 초기화 버튼으로 계속할 수 있어요."
+                notice = msg if (was_auto or not _from_auto) else ""
+                return_early = msg
+            elif self._pilot_action_count >= max_actions:
+                was_auto = self._pilot_auto_running
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                msg = "설정한 대리 플레이 최대 행동 횟수에 도달해 정지했어요."
+                notice = msg if (was_auto or not _from_auto) else ""
+                return_early = msg
+            elif self._busy:
+                notice = "" if _from_auto else "이전 응답을 생성 중이에요."
+                return_early = "이전 응답을 생성 중이에요."
+            elif self._pilot_pending_action is not None:
+                notice = "" if _from_auto else "확인 대기 중인 대리 플레이 동작이 있어요. 먼저 승인하거나 취소해 주세요."
+                return_early = "확인 대기 중인 대리 플레이 동작이 있어요."
+            elif _from_auto and not self._pilot_auto_running:
+                notice = ""
+                return_early = "대리 플레이 자동 모드가 중지되었어요."
+            else:
+                notice = ""
+                return_early = ""
+        if return_early:
+            if notice:
+                self.emit_notice(notice, "warn" if "최대" in notice else "info")
+            self.broadcast_state()
+            return {"ok": True, "accepted": False, "reason": return_early, "state": self.get_state()}
+
+        img = self._capture.capture_client_rgb(h, cfg["max_width"])
+        if img is None:
+            err = "화면 캡처에 실패했어요. 게임 창이 화면에 보이고 최소화되어 있지 않은지 확인해 주세요."
+            with self._lock:
+                self._pilot_last_error = err
+            self.emit_notice(err, "warn")
+            self.broadcast_state()
+            raise PilotError(err)
+
+        sig = self._capture.frame_signature(img)
+        raw_jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
+        send_jpeg = overlay_coord_grid(raw_jpeg) if cfg.get("pilot_grid_overlay", True) else raw_jpeg
+
+        cleaned_user = str(user_text or "").strip()
+        if not _from_auto:
+            self._pilot.reset_mouse_anchor()
+
+        cur_cfg = self._store.get_config()
+        cur_max_actions = int(cur_cfg.get("pilot_max_actions", 30))
+        cur_max_calls = int(cur_cfg.get("max_calls", 60))
+        user_msg: dict[str, Any] | None = None
+        abort_reason = ""
+        abort_notice = ""
+        with self._lock:
+            if self._shutdown_event.is_set() or not cur_cfg.get("pilot_enabled", False):
+                abort_reason = "대리 플레이 기능이 비활성화되어 요청을 취소했어요."
+            elif (
+                self._pilot_epoch != start_epoch
+                or self._active_session_id != start_sid
+                or self._session_epoch != start_session_epoch
+            ):
+                abort_reason = "요청 처리 중 상태가 바뀌어 취소했어요."
+            elif _from_auto and not self._pilot_auto_running:
+                abort_reason = "대리 플레이 자동 모드가 중지되었어요."
+            elif self._busy:
+                abort_reason = "이전 응답을 생성 중이에요."
+            elif self._pilot_pending_action is not None:
+                abort_reason = "확인 대기 중인 대리 플레이 동작이 있어요."
+            elif self._sent_count >= cur_max_calls:
+                was_auto = self._pilot_auto_running
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                abort_reason = "설정한 최대 호출 횟수에 도달해 대리 플레이를 정지했어요. 초기화 버튼으로 계속할 수 있어요."
+                if was_auto or not _from_auto:
+                    abort_notice = abort_reason
+            elif self._pilot_action_count >= cur_max_actions:
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                abort_reason = "설정한 대리 플레이 최대 행동 횟수에 도달해 정지했어요."
+            else:
+                if cleaned_user:
+                    spk = str(cur_cfg.get("persona_name") or "").strip() or "나"
+                    user_msg = self._append_message_locked(
+                        role="user",
+                        speaker=spk,
+                        text=cleaned_user,
+                        has_image=True,
+                        trigger="pilot",
+                    )
+                    self._save_active_session_locked()
+                if cur_cfg.get("preview_enabled", True) and (not self._target_hwnd or self._target_hwnd == h):
+                    self._latest_preview = raw_jpeg
+                self._last_sent_sig = sig
+                self._pending = False
+                self._busy = True
+                self._pilot_last_error = ""
+                self._refresh_status_locked(cur_cfg)
+                if cleaned_user:
+                    llm_text = render_stickers_for_llm(cleaned_user, _sticker_name_map(cur_cfg))
+                    prompt_text = (
+                        f"Pilot mode instruction from the player: {llm_text}\n"
+                        "Inspect the current game screenshot and decide the single safest next action while replying briefly in character."
+                    )
+                else:
+                    prompt_text = (
+                        "Pilot mode step: inspect the current game screenshot and choose the single safest next action "
+                        "while reacting briefly in character."
+                    )
+                job: dict[str, Any] = {
+                    "trigger": "pilot_auto" if _from_auto else "pilot",
+                    "pilot": True,
+                    "pilot_hwnd": h,
+                    "pilot_from_auto": bool(_from_auto),
+                    "pilot_epoch": start_epoch,
+                    "pilot_speaker": self._default_speaker_locked(pilot_mode=True),
+                    "user_text": prompt_text,
+                    "image_jpeg": send_jpeg,
+                    "cfg": cur_cfg,
+                    "session_id": start_sid,
+                    "session_epoch": start_session_epoch,
+                }
+                if user_msg is not None:
+                    job["exclude_msg_id"] = user_msg["id"]
+
+        if abort_reason:
+            if abort_notice:
+                self.emit_notice(abort_notice, "warn")
+            self.broadcast_state()
+            return {"ok": True, "accepted": False, "reason": abort_reason, "state": self.get_state()}
+
+        if user_msg is not None:
+            self._broadcast("message", user_msg)
+
+        if not self._enqueue_job(job):
+            with self._lock:
+                self._busy = False
+                self._refresh_status_locked(cfg)
+            return {"ok": True, "accepted": False, "reason": "요청 대기열이 가득 찼어요.", "state": self.get_state()}
+        self.broadcast_state()
+        return {"ok": True, "accepted": True, "reason": "", "state": self.get_state()}
+
+    def pilot_start_auto(self, hwnd: int | None = None) -> dict[str, Any]:
+        """AI 대리 플레이 자동 반복 모드를 시작합니다."""
+        cfg = self._store.get_config()
+        self._require_pilot_enabled(cfg)
+        h = self._resolve_pilot_hwnd(hwnd)
+        if h <= 0:
+            raise ValueError("대상 게임 창을 먼저 선택해 주세요.")
+        self._validate_pilot_window(h)
+        self._require_pilot_credentials(cfg)
+        max_actions = int(cfg.get("pilot_max_actions", 30))
+        max_calls = int(cfg.get("max_calls", 60))
+        with self._lock:
+            if self._sent_count >= max_calls:
+                raise ValueError("설정한 최대 호출 횟수에 도달했어요. 초기화 버튼으로 계속할 수 있어요.")
+            if self._pilot_action_count >= max_actions:
+                raise ValueError("설정한 대리 플레이 최대 행동 횟수에 도달했어요. 횟수를 초기화해 주세요.")
+        self._pilot.reset_mouse_anchor()
+        with self._lock:
+            self._pilot_epoch += 1
+            self._pilot_hwnd = h
+            self._pilot_auto_running = True
+            self._pilot_pending_action = None
+            self._pilot_last_error = ""
+            self._pending = False
+            self._pilot_next_ts = time.monotonic()
+        self.emit_notice("AI 대리 플레이 자동 모드를 시작했어요. F9 또는 마우스 이동으로 즉시 멈출 수 있어요.", "info")
+        self.broadcast_state()
+        return {"ok": True, "state": self.get_state()}
+
+    def pilot_stop_auto(self, reason: str = "") -> dict[str, Any]:
+        """AI 대리 플레이 자동 반복 모드를 즉시 중지합니다."""
+        with self._lock:
+            was_running = self._pilot_auto_running
+            self._pilot_epoch += 1
+            self._pilot_auto_running = False
+            self._pilot_next_ts = 0.0
+            self._pilot_pending_action = None
+        note = str(reason or "").strip()
+        if was_running and note:
+            self.emit_notice(note, "info")
+        self.broadcast_state()
+        return {"ok": True, "stopped": was_running, "state": self.get_state()}
+
+    def pilot_confirm_pending(self, approve: bool) -> dict[str, Any]:
+        """확인 대기 중인 대리 플레이 동작을 승인 실행하거나 취소합니다."""
+        cfg = self._store.get_config()
+        self._require_pilot_enabled(cfg)
+        over_limit = False
+        stale_pending = False
+        reserved = False
+        fallback_hwnd = 0
+        spk = "동행"
+        with self._lock:
+            pend = self._pilot_pending_action
+            if pend is None:
+                raise ValueError("확인 대기 중인 대리 플레이 동작이 없습니다.")
+            pend_epoch = pend.get("epoch")
+            if pend_epoch is not None and pend_epoch != self._pilot_epoch:
+                self._pilot_pending_action = None
+                stale_pending = True
+            else:
+                max_actions = int(cfg.get("pilot_max_actions", 30))
+                cur_count = self._pilot_action_count
+                fallback_hwnd = int(self._pilot_hwnd or self._target_hwnd or 0)
+                spk = str(pend.get("speaker") or self._default_speaker_locked(pilot_mode=True))
+                if approve and cur_count >= max_actions:
+                    over_limit = True
+                else:
+                    self._pilot_pending_action = None
+                    if approve and pend.get("type") not in ("wait", "ask_user"):
+                        self._pilot_action_count += 1
+                        reserved = True
+
+        if stale_pending:
+            self.broadcast_state()
+            raise ValueError("만료된 대리 플레이 확인 요청이에요. 다시 시도해 주세요.")
+
+        if over_limit:
+            self.broadcast_state()
+            raise ValueError("설정한 대리 플레이 최대 행동 횟수에 도달했어요. 횟수를 초기화해 주세요.")
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        ts_ms = int(time.time() * 1000)
+        if not approve:
+            cancelled = {**pend, "speaker": spk, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
+            with self._lock:
+                self._pilot_last_action = cancelled
+            self.emit_notice("대리 플레이 동작을 취소했어요.", "info")
+            self.broadcast_state()
+            return {"ok": True, "approved": False, "executed": False, "action": cancelled, "state": self.get_state()}
+
+        h = int(pend.get("hwnd") or fallback_hwnd or 0)
+        try:
+            exec_res = self._pilot.execute_action(h, pend)
+        except PilotError as exc:
+            err = str(exc)
+            blocked_act = {**pend, "speaker": spk, "status": "blocked", "error": err, "ts": ts, "ts_ms": ts_ms}
+            with self._lock:
+                if reserved:
+                    self._pilot_action_count = max(0, self._pilot_action_count - 1)
+                self._pilot_last_error = err
+                self._pilot_last_action = blocked_act
+            self.emit_notice(f"대리 플레이 입력이 차단되었어요: {err}", "warn")
+            self.broadcast_state()
+            raise
+        except Exception:
+            if reserved:
+                with self._lock:
+                    self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            raise
+
+        executed = bool(exec_res.get("executed"))
+        done = {**exec_res["action"], "speaker": spk, "status": "done" if executed else "wait", "ts": ts, "ts_ms": ts_ms}
+        with self._lock:
+            if executed and not reserved:
+                self._pilot_action_count += 1
+            elif (not executed) and reserved:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            self._pilot_last_action = done
+            self._pilot_last_error = ""
+        self.broadcast_state()
+        return {"ok": True, "approved": True, "executed": executed, "action": done, "state": self.get_state()}
+
+    def pilot_advance_once(self, method: str = "click", hwnd: int | None = None) -> dict[str, Any]:
+        """AI API 호출 없이 대사 넘기기 입력(클릭 또는 Space)을 1회 실행합니다."""
+        cfg = self._store.get_config()
+        self._require_pilot_enabled(cfg)
+        h = self._resolve_pilot_hwnd(hwnd)
+        if h <= 0:
+            raise ValueError("대상 게임 창을 먼저 선택해 주세요.")
+        max_actions = int(cfg.get("pilot_max_actions", 30))
+        with self._lock:
+            if self._pilot_action_count >= max_actions:
+                raise ValueError("설정한 대리 플레이 최대 행동 횟수에 도달했어요. 횟수를 초기화해 주세요.")
+            self._pilot_action_count += 1
+            spk = self._default_speaker_locked(pilot_mode=True)
+        ts = datetime.now().strftime("%H:%M:%S")
+        ts_ms = int(time.time() * 1000)
+        try:
+            exec_res = self._pilot.advance_dialogue(h, method=method)
+        except PilotError as exc:
+            err = str(exc)
+            with self._lock:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+                self._pilot_last_error = err
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_last_action = {"type": "advance", "speaker": spk, "status": "blocked", "error": err, "ts": ts, "ts_ms": ts_ms}
+            self.broadcast_state()
+            raise
+        except Exception:
+            with self._lock:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            raise
+        executed = bool(exec_res.get("executed", True))
+        done = {**exec_res["action"], "speaker": spk, "status": "done" if executed else "wait", "ts": ts, "ts_ms": ts_ms}
+        with self._lock:
+            if not executed:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            self._pilot_last_action = done
+            self._pilot_last_error = ""
+        self.broadcast_state()
+        return {"ok": True, "executed": executed, "action": done, "state": self.get_state()}
+
+    def pilot_reset_count(self) -> dict[str, Any]:
+        """대리 플레이 누적 행동 횟수를 초기화합니다."""
+        with self._lock:
+            self._pilot_action_count = 0
+            self._pilot_last_error = ""
+        self.broadcast_state()
+        return {"ok": True, "state": self.get_state()}
+
+    def _pilot_loop(self) -> None:
+        while not self._shutdown_event.is_set():
+            self._shutdown_event.wait(0.25)
+            if self._shutdown_event.is_set():
+                break
+            try:
+                self._pilot_tick()
+            except Exception as exc:
+                self.emit_notice(f"대리 플레이 루프 오류가 발생했어요: {exc}", "error")
+
+    def _pilot_tick(self) -> None:
+        cfg = self._store.get_config()
+        with self._lock:
+            if not self._pilot_auto_running:
+                return
+            if not cfg.get("pilot_enabled", False):
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_pending_action = None
+                disabled = True
+            else:
+                disabled = False
+            busy = self._busy
+            has_pending = self._pilot_pending_action is not None
+            next_ts = self._pilot_next_ts
+            h = int(self._pilot_hwnd or self._target_hwnd or 0)
+            action_count = self._pilot_action_count
+            sent_count = self._sent_count
+        if disabled:
+            self.broadcast_state()
+            return
+        if cfg.get("pilot_pause_on_mouse", True) and self._pilot.check_mouse_interrupt():
+            self.pilot_stop_auto("마우스 움직임을 감지해 대리 플레이를 즉시 멈췄어요.")
+            return
+        if busy or has_pending:
+            return
+        if sent_count >= int(cfg.get("max_calls", 60)):
+            self.pilot_stop_auto("설정한 최대 호출 횟수에 도달해 대리 플레이를 정지했어요.")
+            return
+        if action_count >= int(cfg.get("pilot_max_actions", 30)):
+            self.pilot_stop_auto("설정한 대리 플레이 최대 행동 횟수에 도달해 정지했어요.")
+            return
+        if time.monotonic() < next_ts:
+            return
+        try:
+            self.pilot_step(hwnd=h, _from_auto=True)
+            with self._lock:
+                if self._pilot_auto_running:
+                    self._pilot_next_ts = time.monotonic() + int(cfg.get("pilot_interval_sec", 5))
+        except (PilotError, ValueError) as exc:
+            err = str(exc)
+            with self._lock:
+                self._pilot_last_error = err
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+            self.emit_notice(f"대리 플레이를 멈췄어요: {err}", "warn")
+            self.broadcast_state()
+
+    def _is_pilot_job_stale_locked(self, job: dict[str, Any], cur_cfg: dict[str, Any]) -> bool:
+        if self._shutdown_event.is_set() or not cur_cfg.get("pilot_enabled", False):
+            return True
+        if job.get("pilot_epoch") != self._pilot_epoch:
+            return True
+        if bool(job.get("pilot_from_auto")) and not self._pilot_auto_running:
+            return True
+        h = int(job.get("pilot_hwnd") or 0)
+        if self._running and self._target_hwnd and self._target_hwnd != h:
+            return True
+        return False
+
+    def _handle_pilot_action(
+        self,
+        raw_action: Any,
+        job: dict[str, Any],
+        secrets: list[str],
+    ) -> None:
+        cur_cfg = self._store.get_config()
+        ts = datetime.now().strftime("%H:%M:%S")
+        ts_ms = int(time.time() * 1000)
+        with self._lock:
+            spk = str(job.get("pilot_speaker") or self._default_speaker_locked(pilot_mode=True))
+            stale_early = self._is_pilot_job_stale_locked(job, cur_cfg)
+        if stale_early:
+            with self._lock:
+                self._pilot_last_action = {"type": "wait", "speaker": spk, "reason": "중단되어 취소됨", "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
+            return
+
+        action = validate_action(raw_action)
+        if action is None:
+            with self._lock:
+                self._pilot_last_action = {"type": "wait", "speaker": spk, "reason": "유효한 행동 없음", "status": "skipped", "ts": ts, "ts_ms": ts_ms}
+                if self._pilot_auto_running:
+                    self._pilot_next_ts = time.monotonic() + int(cur_cfg.get("pilot_interval_sec", 5))
+            if raw_action is not None:
+                self.emit_notice("허용되지 않은 대리 플레이 동작을 건너뛰었어요.", "warn")
+            return
+
+        action["reason"] = default_llm.redact(str(action.get("reason") or ""), secrets)[:160]
+        if action["type"] == "wait":
+            with self._lock:
+                self._pilot_last_action = {**action, "speaker": spk, "status": "wait", "ts": ts, "ts_ms": ts_ms}
+                if self._pilot_auto_running:
+                    self._pilot_next_ts = time.monotonic() + int(cur_cfg.get("pilot_interval_sec", 5))
+            return
+
+        max_actions = int(cur_cfg.get("pilot_max_actions", 30))
+        with self._lock:
+            if self._is_pilot_job_stale_locked(job, cur_cfg):
+                self._pilot_last_action = {**action, "speaker": spk, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
+                return
+            over_limit = self._pilot_action_count >= max_actions
+        if over_limit:
+            with self._lock:
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_last_action = {**action, "speaker": spk, "status": "limit", "ts": ts, "ts_ms": ts_ms}
+            self.emit_notice("설정한 대리 플레이 최대 행동 횟수에 도달해 정지했어요.", "warn")
+            return
+
+        h = int(job.get("pilot_hwnd") or 0)
+        needs_gate = (
+            action["type"] == "ask_user"
+            or has_destructive_keyword(action)
+            or (bool(cur_cfg.get("pilot_confirm_choices", True)) and is_destructive_action(action))
+        )
+        if needs_gate:
+            with self._lock:
+                if self._is_pilot_job_stale_locked(job, self._store.get_config()):
+                    self._pilot_last_action = {**action, "speaker": spk, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
+                    return
+                self._pilot_epoch += 1
+                pend = {
+                    **action,
+                    "hwnd": h,
+                    "speaker": spk,
+                    "status": "pending",
+                    "epoch": self._pilot_epoch,
+                    "ts": ts,
+                    "ts_ms": ts_ms,
+                }
+                self._pilot_pending_action = pend
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_last_action = dict(pend)
+            desc = action.get("reason") or action["type"]
+            self.emit_notice(f"확인이 필요한 동작이 있어 잠시 멈췄어요: {desc}", "warn")
+            return
+
+        with self._lock:
+            if self._is_pilot_job_stale_locked(job, self._store.get_config()):
+                self._pilot_last_action = {**action, "speaker": spk, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
+                return
+            auto_now = self._pilot_auto_running
+        if auto_now and cur_cfg.get("pilot_pause_on_mouse", True) and self._pilot.check_mouse_interrupt():
+            with self._lock:
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_last_action = {**action, "speaker": spk, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
+            self.emit_notice("마우스 움직임을 감지해 실행 직전에 대리 플레이를 멈췄어요.", "info")
+            return
+
+        cur_cfg_exec = self._store.get_config()
+        exec_max_actions = int(cur_cfg_exec.get("pilot_max_actions", max_actions))
+        over_limit_exec = False
+        with self._lock:
+            if self._is_pilot_job_stale_locked(job, cur_cfg_exec):
+                self._pilot_last_action = {**action, "speaker": spk, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
+                return
+            if self._pilot_action_count >= exec_max_actions:
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_last_action = {**action, "speaker": spk, "status": "limit", "ts": ts, "ts_ms": ts_ms}
+                over_limit_exec = True
+            else:
+                self._pilot_action_count += 1
+        if over_limit_exec:
+            self.emit_notice("설정한 대리 플레이 최대 행동 횟수에 도달해 정지했어요.", "warn")
+            return
+
+        try:
+            exec_res = self._pilot.execute_action(h, action)
+        except PilotError as exc:
+            pmsg = default_llm.redact(str(exc), secrets)
+            with self._lock:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_last_error = pmsg
+                self._pilot_last_action = {**action, "speaker": spk, "status": "blocked", "error": pmsg, "ts": ts, "ts_ms": ts_ms}
+            self.emit_notice(f"대리 플레이 입력이 차단되었어요: {pmsg}", "warn")
+            return
+        except Exception:
+            with self._lock:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            raise
+
+        executed = bool(exec_res.get("executed"))
+        with self._lock:
+            if not executed:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            self._pilot_last_action = {**exec_res["action"], "speaker": spk, "status": "done" if executed else "wait", "ts": ts, "ts_ms": ts_ms}
+            self._pilot_last_error = ""
+            if self._pilot_auto_running:
+                self._pilot_next_ts = time.monotonic() + int(cur_cfg_exec.get("pilot_interval_sec", 5))
 
     # --- 백그라운드 루프 ---
     def _poll_loop(self) -> None:
@@ -1033,6 +1728,10 @@ class WatcherEngine:
             with self._lock:
                 self._running = False
                 self._pending = False
+                self._pilot_epoch += 1
+                self._pilot_auto_running = False
+                self._pilot_next_ts = 0.0
+                self._pilot_pending_action = None
                 self._refresh_status_locked(cfg, override=("error", "대상 창이 닫혔어요"))
             self.emit_notice("감시하던 게임 창이 닫혀 감시를 멈췄어요.", "warn")
             self.broadcast_state()
@@ -1063,6 +1762,8 @@ class WatcherEngine:
         notice_to_emit: tuple[str, str] | None = None
 
         with self._lock:
+            if not self._running or self._target_hwnd != hwnd:
+                return
             if new_title:
                 self._target_title = new_title
             if preview_jpeg is not None:
@@ -1072,7 +1773,10 @@ class WatcherEngine:
             diff_vs_last_sent = 100.0 if self._last_sent_sig is None else self._capture.mean_diff(sig, self._last_sent_sig)
             self._last_diff = round(diff_vs_last_sent, 2)
 
-            if not paused and diff_vs_last_sent >= float(cfg["threshold"]):
+            pilot_auto = self._pilot_auto_running
+            if pilot_auto:
+                self._pending = False
+            elif not paused and diff_vs_last_sent >= float(cfg["threshold"]):
                 self._pending = True
 
             if diff_vs_prev < _STABILITY_DIFF_LIMIT:
@@ -1084,7 +1788,7 @@ class WatcherEngine:
             stable_elapsed = (now - self._stable_since) if self._stable_since is not None else 0.0
             cooldown_left = max(0.0, self._cooldown_until - now)
 
-            if self._pending and stable_elapsed >= float(cfg["stability_sec"]) and cooldown_left == 0.0 and not self._busy and not paused:
+            if self._pending and stable_elapsed >= float(cfg["stability_sec"]) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
                 if self._sent_count >= int(cfg["max_calls"]):
                     self._pending = False
                     if not self._warned_limit:
@@ -1108,6 +1812,8 @@ class WatcherEngine:
                             "user_text": "The game screen just changed and settled. React naturally to what is currently on screen!",
                             "image_jpeg": send_jpeg,
                             "cfg": cfg,
+                            "session_id": self._active_session_id,
+                            "session_epoch": self._session_epoch,
                         }
 
             self._prev_sig = sig
@@ -1131,7 +1837,11 @@ class WatcherEngine:
                 continue
             if job is None:
                 break
-            self._process_job(job)
+            try:
+                self._process_job(job)
+            except Exception:
+                with self._lock:
+                    self._busy = (not self._shutdown_event.is_set()) and (not self._job_queue.empty())
 
     def _repair_missing_tts(
         self,
@@ -1189,37 +1899,50 @@ class WatcherEngine:
         return out
 
     def _process_job(self, job: dict[str, Any]) -> None:
-        cfg = job.get("cfg") or self._store.get_config()
-        exclude_id = job.get("exclude_msg_id")
-        with self._lock:
-            self._busy = True
-            self._refresh_status_locked(cfg)
-            system_prompt = self._build_prompt_locked()
-            default_speaker = self._default_speaker_locked()
-            max_hist = int(cfg.get("max_history", 10))
-            hist_src = [m for m in self._messages if m.get("role") in ("user", "assistant") and m.get("id") != exclude_id]
-            smap = _sticker_name_map(cfg)
-            raw_hist = hist_src[-max_hist:] if max_hist > 0 else []
-            history = [
-                {**m, "text": render_stickers_for_llm(str(m.get("text") or ""), smap)}
-                for m in raw_hist
-            ]
-        self.broadcast_state()
-
-        provider = cfg["provider"]
-        api_key = self._store.get_api_key(provider)
-        vertex_sa = self._store.get_vertex_sa() if provider == "vertex_sa" else None
-        vertex_proxy_key = self._store.get_vertex_proxy_key() if provider == "vertex_sa" else ""
-        secrets = self._store.get_all_secrets()
-        if api_key and api_key not in secrets:
-            secrets.append(api_key)
-
-        tts_enabled = bool(cfg.get("tts_enabled", False))
-        tts_lang = str(cfg.get("tts_lang") or "same").strip().lower()
-        output_lang = str(cfg.get("output_lang") or "ko").strip().lower()
-        tts_required = tts_enabled and tts_lang in ("ja", "ko", "en") and output_lang != tts_lang
-
+        cfg: dict[str, Any] = {}
+        secrets: list[str] = []
+        is_pilot = bool(job.get("pilot"))
         try:
+            exclude_id = job.get("exclude_msg_id")
+            job_sid = job.get("session_id")
+            job_session_epoch = job.get("session_epoch")
+            store_lock = getattr(self._store, "_lock", None)
+            with (store_lock if store_lock is not None else contextlib.nullcontext()):
+                cfg = self._store.get_config()
+                provider = cfg["provider"]
+                api_key = self._store.get_api_key(provider)
+                vertex_sa = self._store.get_vertex_sa() if provider == "vertex_sa" else None
+                vertex_proxy_key = self._store.get_vertex_proxy_key() if provider == "vertex_sa" else ""
+                secrets = list(self._store.get_all_secrets())
+            if api_key and api_key not in secrets:
+                secrets.append(api_key)
+
+            with self._lock:
+                if (job_sid is not None and job_sid != self._active_session_id) or (
+                    job_session_epoch is not None and job_session_epoch != self._session_epoch
+                ):
+                    return
+                self._busy = True
+                start_sid = self._active_session_id
+                start_session_epoch = self._session_epoch
+                self._refresh_status_locked(cfg)
+                system_prompt = self._build_prompt_locked(pilot_mode=is_pilot)
+                default_speaker = self._default_speaker_locked(pilot_mode=is_pilot)
+                max_hist = int(cfg.get("max_history", 10))
+                hist_src = [m for m in self._messages if m.get("role") in ("user", "assistant") and m.get("id") != exclude_id]
+                smap = _sticker_name_map(cfg)
+                raw_hist = hist_src[-max_hist:] if max_hist > 0 else []
+                history = [
+                    {**m, "text": render_stickers_for_llm(str(m.get("text") or ""), smap)}
+                    for m in raw_hist
+                ]
+            self.broadcast_state()
+
+            tts_enabled = bool(cfg.get("tts_enabled", False))
+            tts_lang = str(cfg.get("tts_lang") or "same").strip().lower()
+            output_lang = str(cfg.get("output_lang") or "ko").strip().lower()
+            tts_required = tts_enabled and tts_lang in ("ja", "ko", "en") and output_lang != tts_lang
+
             call_kwargs: dict[str, Any] = {
                 "cfg": cfg,
                 "api_key": api_key,
@@ -1234,6 +1957,8 @@ class WatcherEngine:
                 call_kwargs["tts_required"] = True
                 call_kwargs["tts_lang"] = tts_lang
                 call_kwargs["output_lang"] = output_lang
+            if is_pilot:
+                call_kwargs["pilot_enabled"] = True
             if provider == "vertex_sa":
                 call_kwargs["vertex_sa"] = vertex_sa
                 call_kwargs["vertex_proxy_key"] = vertex_proxy_key
@@ -1251,11 +1976,14 @@ class WatcherEngine:
                     self.emit_notice("AI가 이번 장면에는 할 말이 없다고 응답했어요(빈 목록).", "info")
                 else:
                     self.emit_notice("AI가 빈 응답을 반환했어요 (응답 형식을 해석하지 못함).", "warn")
+                with self._lock:
+                    self._sent_count += 1
+                    self._cooldown_until = time.monotonic() + float(cfg.get("cooldown_sec", 20))
             else:
                 prepared: list[tuple[str, str, str]] = []
                 for item in parsed:
                     raw_spk = str(item.get("speaker") or default_speaker).strip() or default_speaker
-                    spk = card_loader.clean_speaker_label(raw_spk)
+                    spk = default_llm.redact(card_loader.clean_speaker_label(raw_spk), secrets)
                     txt = default_llm.redact(str(item.get("text") or "").strip(), secrets)
                     if not txt:
                         continue
@@ -1285,17 +2013,22 @@ class WatcherEngine:
 
                 new_msgs: list[dict[str, Any]] = []
                 with self._lock:
-                    for spk, txt, tts_txt in prepared:
-                        new_msgs.append(
-                            self._append_message_locked(
-                                role="assistant",
-                                speaker=spk,
-                                text=txt,
-                                has_image=False,
-                                trigger=str(job.get("trigger") or ""),
-                                tts=tts_txt,
+                    same_session = (
+                        self._active_session_id == start_sid
+                        and self._session_epoch == start_session_epoch
+                    )
+                    if same_session:
+                        for spk, txt, tts_txt in prepared:
+                            new_msgs.append(
+                                self._append_message_locked(
+                                    role="assistant",
+                                    speaker=spk,
+                                    text=txt,
+                                    has_image=False,
+                                    trigger=str(job.get("trigger") or ""),
+                                    tts=tts_txt,
+                                )
                             )
-                        )
                     self._sent_count += 1
                     self._cooldown_until = time.monotonic() + float(cfg.get("cooldown_sec", 20))
                     if new_msgs:
@@ -1323,22 +2056,50 @@ class WatcherEngine:
                                 self._summarize_thread = t_sum
                         if t_sum is not None:
                             t_sum.start()
+            if is_pilot and not self._shutdown_event.is_set():
+                parse_action_fn = getattr(self._llm, "parse_llm_pilot_action", default_llm.parse_llm_pilot_action)
+                raw_action = parse_action_fn(raw)
+                self._handle_pilot_action(raw_action, job, secrets)
         except Exception as exc:
+            if not secrets:
+                try:
+                    secrets = list(self._store.get_all_secrets())
+                except Exception:
+                    secrets = []
             err_text = default_llm.redact(str(exc), secrets)
             with self._lock:
                 self._cooldown_until = max(
                     self._cooldown_until,
                     time.monotonic() + min(5.0, float(cfg.get("cooldown_sec", 20))),
                 )
-            self.emit_notice(f"AI 호출에 실패했어요: {err_text}", "error")
+                if is_pilot:
+                    self._pilot_last_error = err_text
+                    if job.get("pilot_from_auto"):
+                        self._pilot_auto_running = False
+                        self._pilot_next_ts = 0.0
+            try:
+                self.emit_notice(f"AI 호출에 실패했어요: {err_text}", "error")
+            except Exception:
+                pass
         finally:
-            cur_cfg = self._store.get_config()
+            try:
+                cur_cfg = self._store.get_config()
+            except Exception:
+                cur_cfg = cfg
             with self._lock:
-                self._busy = False
+                self._busy = (not self._shutdown_event.is_set()) and (not self._job_queue.empty())
                 self._refresh_status_locked(cur_cfg)
-            self.broadcast_state()
+            try:
+                self.broadcast_state()
+            except Exception:
+                pass
 
     def shutdown(self) -> None:
+        with self._lock:
+            self._pilot_epoch += 1
+            self._pilot_auto_running = False
+            self._pilot_next_ts = 0.0
+            self._pilot_pending_action = None
         self._shutdown_event.set()
         try:
             self._job_queue.put_nowait(None)
@@ -1348,6 +2109,8 @@ class WatcherEngine:
             self._poll_thread.join(timeout=2.0)
         if self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
+        if self._pilot_thread.is_alive():
+            self._pilot_thread.join(timeout=2.0)
         t_sum = self._summarize_thread
         if t_sum is not None and t_sum.is_alive():
             t_sum.join(timeout=2.0)
