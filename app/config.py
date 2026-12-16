@@ -63,6 +63,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "chat_density": "normal",  # "compact" | "normal"
     "emoji_mode": "auto",  # "off" | "auto" | "on"
     "speaker_avatars": {},
+    "speaker_colors": {},
     "sticker_mode": "auto",  # "off" | "auto" | "on"
     "stickers": [],
     "layout_mode": "split",  # "split" | "theater"
@@ -114,9 +115,12 @@ VALID_TTS_LANGS = {"same", "ja", "ko", "en"}
 VALID_TTS_VOICE_LANGS = {"", "ja", "ko", "en"}
 VALID_ELEVENLABS_TEXT_NORMS = {"auto", "on", "off"}
 MAX_SPEAKER_AVATARS = 120
+MAX_SPEAKER_COLORS = 120
 MAX_STICKERS = 120
 MAX_TTS_VOICES = 120
 _AVATAR_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp)$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-f]{6}$")
+_SHORT_HEX_RE = re.compile(r"^#[0-9a-f]{3}$")
 _STICKER_ID_RE = re.compile(r"^st_[a-f0-9]{8}$")
 _STICKER_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp|gif|jpg|jpeg)$")
 _SESSION_ID_RE = re.compile(r"^s_[a-f0-9]{10}$")
@@ -172,6 +176,32 @@ def _sanitize_speaker_avatars(raw: Any) -> dict[str, str]:
         fn = str(v or "").strip().lower()
         if 1 <= len(spk) <= 60 and _AVATAR_FILENAME_RE.fullmatch(fn):
             out[spk] = fn
+    return out
+
+
+def normalize_hex_color(raw: Any) -> str:
+    """색상 문자열을 소문자 #rrggbb로 정규화합니다 (#rgb 확장, 유효하지 않으면 빈 문자열)."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().lower()
+    if _HEX_COLOR_RE.fullmatch(s):
+        return s
+    if _SHORT_HEX_RE.fullmatch(s):
+        return f"#{s[1] * 2}{s[2] * 2}{s[3] * 2}"
+    return ""
+
+
+def _sanitize_speaker_colors(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if len(out) >= MAX_SPEAKER_COLORS:
+            break
+        spk = str(k or "").strip()
+        color = normalize_hex_color(v)
+        if 1 <= len(spk) <= 60 and color:
+            out[spk] = color
     return out
 
 
@@ -667,6 +697,7 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     if emoji_mode in VALID_EMOJI_MODES:
         cfg["emoji_mode"] = emoji_mode
     cfg["speaker_avatars"] = _sanitize_speaker_avatars(raw.get("speaker_avatars"))
+    cfg["speaker_colors"] = _sanitize_speaker_colors(raw.get("speaker_colors"))
     sticker_mode = str(raw.get("sticker_mode", cfg["sticker_mode"])).strip()
     if sticker_mode in VALID_STICKER_MODES:
         cfg["sticker_mode"] = sticker_mode
@@ -1040,13 +1071,14 @@ class ConfigStore:
         with self._lock:
             merged = copy.deepcopy(self._config)
             for k in DEFAULT_CONFIG:
-                if k in ("api_profiles", "active_profile_id", "speaker_avatars", "stickers", "active_session_id", "tts_voice_map"):
+                if k in ("api_profiles", "active_profile_id", "speaker_avatars", "speaker_colors", "stickers", "active_session_id", "tts_voice_map"):
                     continue
                 if k in patch:
                     merged[k] = patch[k]
             new_cfg = _sanitize_config(merged)
             new_cfg["active_profile_id"] = self._config.get("active_profile_id", "")
             new_cfg["speaker_avatars"] = dict(self._config.get("speaker_avatars") or {})
+            new_cfg["speaker_colors"] = dict(self._config.get("speaker_colors") or {})
             new_cfg["stickers"] = copy.deepcopy(self._config.get("stickers") or [])
             new_cfg["active_session_id"] = self._config.get("active_session_id", "")
             new_cfg["tts_voice_map"] = copy.deepcopy(self._config.get("tts_voice_map") or {})
@@ -1339,6 +1371,34 @@ class ConfigStore:
                 self._save_locked()
             return dict(avatars)
 
+    def set_speaker_color(self, speaker: str, color: str) -> dict[str, str]:
+        """화자별 이름표 색상 매핑을 저장합니다 (최대 120명)."""
+        spk = str(speaker or "").strip()
+        if not (1 <= len(spk) <= 60):
+            raise ValueError("화자 이름은 1~60자여야 합니다.")
+        norm_color = normalize_hex_color(color)
+        if not norm_color:
+            raise ValueError("색상은 #rrggbb 또는 #rgb 형식의 16진수 값이어야 합니다.")
+        with self._lock:
+            colors = dict(self._config.get("speaker_colors") or {})
+            if spk not in colors and len(colors) >= MAX_SPEAKER_COLORS:
+                raise ValueError(f"이름표 색상은 최대 {MAX_SPEAKER_COLORS}명까지 등록할 수 있습니다.")
+            colors[spk] = norm_color
+            self._config["speaker_colors"] = colors
+            self._save_locked()
+            return dict(colors)
+
+    def delete_speaker_color(self, speaker: str) -> dict[str, str]:
+        """화자별 이름표 색상 매핑을 해제합니다."""
+        spk = str(speaker or "").strip()
+        with self._lock:
+            colors = dict(self._config.get("speaker_colors") or {})
+            if spk and spk in colors:
+                colors.pop(spk, None)
+                self._config["speaker_colors"] = colors
+                self._save_locked()
+            return dict(colors)
+
     def add_sticker(self, item: dict[str, Any]) -> dict[str, Any]:
         """커스텀 스티커 메타데이터를 추가합니다 (최대 120개)."""
         if not isinstance(item, dict):
@@ -1452,6 +1512,12 @@ class ConfigStore:
         """화자명(대괄호/이모지 태그 포함 시 정규화 폴백)으로 프로필 사진 파일명을 조회합니다."""
         with self._lock:
             val = resolve_speaker_mapping(self._config.get("speaker_avatars"), speaker)
+            return str(val or "")
+
+    def get_speaker_color(self, speaker: str) -> str:
+        """화자명(대괄호/이모지 태그 포함 시 정규화 폴백)으로 이름표 색상을 조회합니다."""
+        with self._lock:
+            val = resolve_speaker_mapping(self._config.get("speaker_colors"), speaker)
             return str(val or "")
 
     def get_tts_voice(self, speaker: str) -> dict[str, Any] | None:

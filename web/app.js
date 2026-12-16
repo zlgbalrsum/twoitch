@@ -96,6 +96,7 @@
   const MEMORY_CLEAR_CONFIRM_MS = 2000;
   const MEMORY_SUMMARY_MAX = 6000;
   const NOTIFY_DEBOUNCE_MS = 1500;
+  const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
   const SELF_AVATAR_KEY = "__user__";
   const LS_KEYS = {
     theme: "gb_theme",
@@ -404,6 +405,7 @@
     theaterRatio: 64,
     dockAspect: "native",
     speakerAvatars: {},
+    speakerColors: {},
     avatarVersion: 0,
     pendingAvatarSpeaker: "",
     avatarUploading: false,
@@ -605,8 +607,170 @@
     return theme === "light" || theme === "halo_light";
   }
 
+  function normalizeHexColor(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return HEX_COLOR_RE.test(s) ? s : "";
+  }
+
+  function serializeStringMap(map) {
+    if (!map || typeof map !== "object") return "{}";
+    const out = {};
+    for (const k of Object.keys(map).sort()) out[k] = String(map[k] ?? "");
+    return JSON.stringify(out);
+  }
+
+  function hexToRgb(hex) {
+    const clean = normalizeHexColor(hex);
+    if (!clean) return null;
+    return [
+      parseInt(clean.slice(1, 3), 16),
+      parseInt(clean.slice(3, 5), 16),
+      parseInt(clean.slice(5, 7), 16),
+    ];
+  }
+
+  function rgbToHex(r, g, b) {
+    const ch = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+    return `#${ch(r)}${ch(g)}${ch(b)}`;
+  }
+
+  function srgbToLinear(v255) {
+    const v = Math.max(0, Math.min(255, v255)) / 255;
+    return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  }
+
+  function relativeLuminance(rgb) {
+    return 0.2126 * srgbToLinear(rgb[0]) + 0.7152 * srgbToLinear(rgb[1]) + 0.0722 * srgbToLinear(rgb[2]);
+  }
+
+  function contrastRatioRgb(a, b) {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+
+  function rgbToHsl(r255, g255, b255) {
+    const r = r255 / 255;
+    const g = g255 / 255;
+    const b = b255 / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const l = (max + min) / 2;
+    const d = max - min;
+    if (d === 0) return [0, 0, l];
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    let h = 0;
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    return [h / 6, s, l];
+  }
+
+  function hslToRgb(h, s, l) {
+    if (s === 0) {
+      const v = Math.round(Math.max(0, Math.min(1, l)) * 255);
+      return [v, v, v];
+    }
+    const hue2rgb = (p, q, t) => {
+      let nt = t;
+      if (nt < 0) nt += 1;
+      if (nt > 1) nt -= 1;
+      if (nt < 1 / 6) return p + (q - p) * 6 * nt;
+      if (nt < 1 / 2) return q;
+      if (nt < 2 / 3) return p + (q - p) * (2 / 3 - nt) * 6;
+      return p;
+    };
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    return [
+      Math.round(hue2rgb(p, q, h + 1 / 3) * 255),
+      Math.round(hue2rgb(p, q, h) * 255),
+      Math.round(hue2rgb(p, q, h - 1 / 3) * 255),
+    ];
+  }
+
+  function ensureReadableColor(hex, isLight) {
+    const clean = normalizeHexColor(hex);
+    if (!clean) return null;
+    const bg = isLight ? [255, 255, 255] : [24, 24, 27];
+    const alpha = isLight ? 0.11 : 0.17;
+    const minRatio = 4.5;
+    const orig = hexToRgb(clean);
+    if (contrastRatioRgb(orig, bg) >= minRatio) {
+      return { color: clean, soft: `rgba(${orig[0]}, ${orig[1]}, ${orig[2]}, ${alpha})` };
+    }
+    const [h, s, l] = rgbToHsl(orig[0], orig[1], orig[2]);
+    let lo = isLight ? 0 : l;
+    let hi = isLight ? l : 1;
+    for (let i = 0; i < 28; i += 1) {
+      const mid = (lo + hi) / 2;
+      const cand = hslToRgb(h, s, mid);
+      if (contrastRatioRgb(cand, bg) >= minRatio) {
+        if (isLight) lo = mid;
+        else hi = mid;
+      } else if (isLight) {
+        hi = mid;
+      } else {
+        lo = mid;
+      }
+    }
+    let chosenL = isLight ? lo : hi;
+    let best = hslToRgb(h, s, chosenL);
+    for (let step = 0; step < 8 && contrastRatioRgb(best, bg) < minRatio; step += 1) {
+      chosenL = isLight ? Math.max(0, chosenL - 0.004) : Math.min(1, chosenL + 0.004);
+      best = hslToRgb(h, s, chosenL);
+    }
+    return {
+      color: rgbToHex(best[0], best[1], best[2]),
+      soft: `rgba(${best[0]}, ${best[1]}, ${best[2]}, ${alpha})`,
+    };
+  }
+
+  function findSpeakerColorKey(speaker) {
+    const map = state.speakerColors;
+    if (!map || typeof map !== "object") return "";
+    const raw = String(speaker || "").trim();
+    if (!raw || raw === SELF_AVATAR_KEY) return "";
+    if (normalizeHexColor(map[raw])) return raw;
+    const norm = normalizeSpeakerName(raw);
+    if (!norm || norm === SELF_AVATAR_KEY) return "";
+    if (normalizeHexColor(map[norm])) return norm;
+    for (const k of Object.keys(map)) {
+      if (normalizeHexColor(map[k]) && normalizeSpeakerName(k) === norm) return k;
+    }
+    return "";
+  }
+
+  function findSpeakerColor(speaker) {
+    const key = findSpeakerColorKey(speaker);
+    return key ? normalizeHexColor(state.speakerColors[key]) : "";
+  }
+
+  function syncSpeakerColors(rawMap) {
+    if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return false;
+    const prevSig = serializeStringMap(state.speakerColors);
+    const nextMap = {};
+    for (const k of Object.keys(rawMap)) {
+      const hex = normalizeHexColor(rawMap[k]);
+      if (hex) nextMap[k] = hex;
+    }
+    state.speakerColors = nextMap;
+    if (serializeStringMap(nextMap) !== prevSig) {
+      refreshAllSpeakerColors();
+      renderAvatarPanel();
+      return true;
+    }
+    return false;
+  }
+
   function pickSpeakerTheme(speaker) {
-    const palette = isLightTheme(state.theme) ? SPEAKER_PALETTE_LIGHT : SPEAKER_PALETTE_DARK;
+    const light = isLightTheme(state.theme);
+    const custom = findSpeakerColor(speaker);
+    if (custom) {
+      const readable = ensureReadableColor(custom, light);
+      if (readable) return readable;
+    }
+    const palette = light ? SPEAKER_PALETTE_LIGHT : SPEAKER_PALETTE_DARK;
     const key = normalizeSpeakerName(speaker) || String(speaker || "");
     return palette[hashString(key) % palette.length];
   }
@@ -618,10 +782,17 @@
   }
 
   function refreshAllSpeakerColors() {
-    if (!el.chatList) return;
-    el.chatList.querySelectorAll(".msg-ai").forEach((row) => {
-      applySpeakerColorVars(row, row.dataset.speaker || "동행");
-    });
+    if (el.chatList) {
+      el.chatList.querySelectorAll(".msg-ai").forEach((row) => {
+        applySpeakerColorVars(row, row.dataset.speaker || "동행");
+      });
+    }
+    if (el.avatarList) {
+      el.avatarList.querySelectorAll(".avatar-thumb").forEach((thumb) => {
+        const sp = thumb.dataset.avatarSpeaker || "";
+        if (sp && sp !== SELF_AVATAR_KEY) applySpeakerColorVars(thumb, sp);
+      });
+    }
   }
 
   function buildCustomFontStack(raw) {
@@ -1383,15 +1554,16 @@
       setRadioValue("emojiMode", state.emojiMode);
     }
     if (data.speaker_avatars && typeof data.speaker_avatars === "object" && !Array.isArray(data.speaker_avatars)) {
-      const prevSig = JSON.stringify(state.speakerAvatars || {});
+      const prevSig = serializeStringMap(state.speakerAvatars);
       const nextMap = { ...data.speaker_avatars };
       state.speakerAvatars = nextMap;
-      if (JSON.stringify(nextMap) !== prevSig) {
+      if (serializeStringMap(nextMap) !== prevSig) {
         refreshAllAvatars();
       } else {
         renderAvatarPanel();
       }
     }
+    syncSpeakerColors(data.speaker_colors);
     if (data.sticker_mode !== undefined && VALID_STICKER_MODES.has(String(data.sticker_mode))) {
       state.stickerMode = String(data.sticker_mode);
       setRadioValue("stickerMode", state.stickerMode);
@@ -1729,10 +1901,10 @@
       renderProfiles({ syncName: Boolean(opts.syncProfileName) });
     }
     if (cfg.speaker_avatars && typeof cfg.speaker_avatars === "object" && !Array.isArray(cfg.speaker_avatars)) {
-      const prevSig = JSON.stringify(state.speakerAvatars || {});
+      const prevSig = serializeStringMap(state.speakerAvatars);
       const nextMap = { ...cfg.speaker_avatars };
       state.speakerAvatars = nextMap;
-      if (JSON.stringify(nextMap) !== prevSig) {
+      if (serializeStringMap(nextMap) !== prevSig) {
         refreshAllAvatars();
       } else {
         renderAvatarPanel();
@@ -1740,6 +1912,7 @@
     } else if (cfg.persona_name !== undefined) {
       refreshAllAvatars(SELF_AVATAR_KEY);
     }
+    syncSpeakerColors(cfg.speaker_colors);
     if (Array.isArray(cfg.stickers)) {
       state.stickers = cfg.stickers;
       renderStickerPanel();
@@ -2598,7 +2771,86 @@
         }
       }
     }
+
+    if (state.speakerColors && typeof state.speakerColors === "object") {
+      for (const key of Object.keys(state.speakerColors)) {
+        if (key !== SELF_AVATAR_KEY && normalizeHexColor(state.speakerColors[key])) {
+          const clean = normalizeSpeakerName(key);
+          if (clean) add(clean, clean, clean);
+        }
+      }
+    }
     return out;
+  }
+
+  async function setSpeakerColor(speaker, rawColor) {
+    const norm = normalizeSpeakerName(speaker);
+    const color = normalizeHexColor(rawColor);
+    if (!norm || norm === SELF_AVATAR_KEY || !color) return false;
+    try {
+      const res = await apiFetch("/api/colors/set", {
+        method: "POST",
+        body: { speaker: norm, color },
+      });
+      if (!res || typeof res !== "object" || res.ok === false) {
+        throw new Error((res && res.error) || "이름표 색상을 저장하지 못했어요.");
+      }
+      if (res.speaker_colors && typeof res.speaker_colors === "object" && !Array.isArray(res.speaker_colors)) {
+        syncSpeakerColors(res.speaker_colors);
+      } else {
+        state.speakerColors = { ...state.speakerColors, [norm]: color };
+        refreshAllSpeakerColors();
+        renderAvatarPanel();
+      }
+      showToast(`이름표 색상을 저장했어요: ${norm}`, "ok");
+      return true;
+    } catch (err) {
+      showToast(`이름표 색상 저장 실패: ${formatError(err)}`, "err");
+      renderAvatarPanel();
+      return false;
+    }
+  }
+
+  async function deleteSpeakerColor(speaker) {
+    const norm = normalizeSpeakerName(speaker);
+    if (!norm || norm === SELF_AVATAR_KEY || !findSpeakerColorKey(norm)) return false;
+    const keysToDelete = [];
+    if (state.speakerColors && typeof state.speakerColors === "object") {
+      for (const k of Object.keys(state.speakerColors)) {
+        if ((k === speaker || normalizeSpeakerName(k) === norm) && normalizeHexColor(state.speakerColors[k])) {
+          keysToDelete.push(k);
+        }
+      }
+    }
+    try {
+      for (const key of keysToDelete) {
+        const res = await apiFetch("/api/colors/delete", {
+          method: "POST",
+          body: { speaker: key },
+        });
+        if (!res || typeof res !== "object" || res.ok === false) {
+          throw new Error((res && res.error) || "이름표 색상을 초기화하지 못했어요.");
+        }
+        if (res.speaker_colors && typeof res.speaker_colors === "object" && !Array.isArray(res.speaker_colors)) {
+          const nextMap = {};
+          for (const k of Object.keys(res.speaker_colors)) {
+            const hex = normalizeHexColor(res.speaker_colors[k]);
+            if (hex) nextMap[k] = hex;
+          }
+          state.speakerColors = nextMap;
+        } else {
+          delete state.speakerColors[key];
+        }
+      }
+      refreshAllSpeakerColors();
+      renderAvatarPanel({ force: true });
+      showToast(`이름표 색상을 기본값으로 되돌렸어요: ${norm}`, "ok");
+      return true;
+    } catch (err) {
+      showToast(`이름표 색상 초기화 실패: ${formatError(err)}`, "err");
+      renderAvatarPanel({ force: true });
+      return false;
+    }
   }
 
   function renderAvatarPanel(opts = {}) {
@@ -2611,7 +2863,8 @@
       uploading: state.avatarUploading,
       light: isLightTheme(state.theme),
       ver: state.avatarVersion,
-      items: list.map((it) => [it.key, it.label, it.initialLabel, getAvatarUrl(it.key)]),
+      colors: serializeStringMap(state.speakerColors),
+      items: list.map((it) => [it.key, it.label, it.initialLabel, getAvatarUrl(it.key), findSpeakerColor(it.key)]),
     });
     if (!opts.force && sig === state.avatarListSig) {
       state.pendingAvatarListRender = false;
@@ -2646,6 +2899,46 @@
 
       const actions = document.createElement("div");
       actions.className = "avatar-row-actions";
+
+      if (!isUser) {
+        const customColor = findSpeakerColor(item.key);
+        const colorInput = document.createElement("input");
+        colorInput.type = "color";
+        colorInput.className = customColor ? "speaker-color-input is-custom" : "speaker-color-input";
+        colorInput.value = customColor || pickSpeakerTheme(item.key).color;
+        colorInput.setAttribute("aria-label", `${item.label} 이름표 색상`);
+        colorInput.title = customColor ? `이름표 색상 (${customColor})` : "이름표 색상";
+        applySpeakerColorVars(colorInput, item.key);
+
+        const btnResetColor = document.createElement("button");
+        btnResetColor.type = "button";
+        btnResetColor.className = "btn btn-xs speaker-color-reset";
+        btnResetColor.textContent = "기본";
+        btnResetColor.title = "이름표 색상 초기화";
+        btnResetColor.setAttribute("aria-label", `${item.label} 이름표 색상 초기화`);
+        btnResetColor.disabled = !customColor;
+
+        colorInput.addEventListener("change", async () => {
+          const ok = await setSpeakerColor(item.key, colorInput.value);
+          if (ok) {
+            const saved = findSpeakerColor(item.key);
+            colorInput.classList.toggle("is-custom", Boolean(saved));
+            applySpeakerColorVars(colorInput, item.key);
+            colorInput.title = saved ? `이름표 색상 (${saved})` : "이름표 색상";
+            btnResetColor.disabled = !saved;
+          } else {
+            colorInput.value = findSpeakerColor(item.key) || pickSpeakerTheme(item.key).color;
+          }
+        });
+        btnResetColor.addEventListener("click", async () => {
+          btnResetColor.disabled = true;
+          const ok = await deleteSpeakerColor(item.key);
+          if (!ok && findSpeakerColor(item.key)) btnResetColor.disabled = false;
+        });
+
+        actions.appendChild(colorInput);
+        actions.appendChild(btnResetColor);
+      }
 
       const btnPick = document.createElement("button");
       btnPick.type = "button";

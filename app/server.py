@@ -816,6 +816,29 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "speaker_avatars": avatars})
                 return
 
+            if path == "/api/colors/set":
+                body = self._read_json()
+                speaker = str(body.get("speaker") or "").strip()
+                if not speaker:
+                    raise ValueError("화자 이름(speaker)이 필요합니다.")
+                raw_color = body.get("color")
+                if not isinstance(raw_color, str):
+                    raise ValueError("색상(color) 값이 필요합니다.")
+                colors = self.server.config_store.set_speaker_color(speaker, raw_color)
+                self.server.engine.broadcast_state()
+                self._send_json({"ok": True, "speaker_colors": colors})
+                return
+
+            if path == "/api/colors/delete":
+                body = self._read_json()
+                speaker = str(body.get("speaker") or "").strip()
+                if not speaker:
+                    raise ValueError("화자 이름(speaker)이 필요합니다.")
+                colors = self.server.config_store.delete_speaker_color(speaker)
+                self.server.engine.broadcast_state()
+                self._send_json({"ok": True, "speaker_colors": colors})
+                return
+
             if path == "/api/stickers/upload":
                 self._handle_stickers_upload()
                 return
