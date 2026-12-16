@@ -1,0 +1,50 @@
+/*
+ * 투위치 커스텀 테마 예시 파일
+ *
+ * 사용 방법:
+ * 1. 이 파일을 아래 두 경로 중 하나에 복사한 뒤, 바꾸고 싶은 줄의 주석을 해제하세요.
+ *    - 우선 적용: %LOCALAPPDATA%\game-buddy\custom-theme.css (업데이트 시에도 유지돼요)
+ *    - 보조 적용: themes/custom.css (이 프로젝트 폴더 안)
+ * 2. 저장 후 브라우저를 새로고침하면 바로 반영돼요.
+ *
+ * 참고: 5종 기본 테마(folklore, halo_light, halo_dark, default, light) 중 어느 것을 선택해도
+ * 덮어써지도록 :root, [data-theme] 선택자를 함께 쓰는 것을 권장해요.
+ */
+
+:root,
+[data-theme] {
+  /* 배경 및 카드 */
+  /* --bg: #0f1117; */
+  /* --bg-elev: #141720; */
+  /* --card: #171a23; */
+  /* --card-glass: rgba(23, 26, 35, 0.86); */
+  /* --surface: #202432; */
+  /* --surface-hover: #272c3d; */
+
+  /* 테두리 */
+  /* --border: #2a3042; */
+  /* --border-strong: #374058; */
+
+  /* 글자 */
+  /* --text: #e9ecf2; */
+  /* --text-sub: #9aa3b5; */
+  /* --text-muted: #7b8498; */
+
+  /* 강조 및 상태 색상 */
+  /* --accent: #5b7cfa; */
+  /* --accent-hover: #6d8bfb; */
+  /* --accent-soft: rgba(91, 124, 250, 0.16); */
+  /* --success: #38b27b; */
+  /* --warn: #e59f3c; */
+  /* --danger: #d95353; */
+
+  /* 레이아웃 및 모서리 */
+  /* --topbar-h: 52px; */
+  /* --sidebar-w: 320px; */
+  /* --radius: 10px; */
+  /* --radius-sm: 7px; */
+
+  /* 글꼴 */
+  /* --font: 'Pretendard', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; */
+  /* --mono: ui-monospace, 'Cascadia Code', Consolas, 'Courier New', monospace; */
+}

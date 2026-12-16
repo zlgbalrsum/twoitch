@@ -1,0 +1,10 @@
+# 필수 패키지 (Python 3.10 이상)
+mss>=9.0.0
+Pillow>=10.0.0
+requests>=2.31.0
+
+# 선택 항목 (직접 설치하지 않아도 정상 동작해요)
+# - numpy: 화면 변화량 계산 속도를 높여 줘요. 없어도 Pillow로 자동 동작해요.
+#   예: pip install numpy>=1.26.0
+# - Node.js: Vertex (서비스 계정) 직접 서명 모드에서만 필요해요.
+#   OpenAI 호환·Gemini 공식 탭이나 Cloudflare 중계서버는 Node.js 없이 동작해요.

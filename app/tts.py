@@ -1,0 +1,593 @@
+"""다국어 TTS 4종(browser / elevenlabs / openai_tts / voicevox) 클라이언트 및 디스크 캐시."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import threading
+from typing import Any
+import urllib.parse
+
+import requests
+
+from . import llm_client
+
+_MAX_TTS_TEXT_CHARS = 500
+_MAX_CACHE_FILES = 100
+_ELEVENLABS_BASE = "https://api.elevenlabs.io"
+_ELEVENLABS_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_VOICEVOX_SPEAKER_RE = re.compile(r"^\d{1,6}$")
+_STICKER_RE = re.compile(r"\[sticker:[^\]]*\]", re.IGNORECASE)
+_EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D]")
+_PAREN_ASCII_RE = re.compile(r"\([^()]*\)")
+_PAREN_WIDE_RE = re.compile(r"（[^（）]*）")
+_MARKDOWN_RE = re.compile(r"[*`#~]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_ELEVENLABS_MODEL_PRIORITY = (
+    "eleven_v4",
+    "eleven_multilingual_v2",
+    "eleven_flash_v2_5",
+)
+_OPENAI_TTS_PRESET_MODELS: tuple[dict[str, str], ...] = (
+    {"id": "gpt-4o-mini-tts", "name": "gpt-4o-mini-tts"},
+    {"id": "tts-1", "name": "tts-1"},
+    {"id": "tts-1-hd", "name": "tts-1-hd"},
+)
+_OPENAI_TTS_PRESET_VOICES: tuple[str, ...] = (
+    "alloy",
+    "ash",
+    "ballad",
+    "coral",
+    "echo",
+    "fable",
+    "nova",
+    "onyx",
+    "sage",
+    "shimmer",
+)
+
+_CACHE_LOCK = threading.Lock()
+
+
+class TTSError(RuntimeError):
+    """TTS 조회·합성 실패 시 사용하는 예외."""
+
+    def __init__(self, message: str, status_code: int = 500) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
+def _check_http_url(raw: str, label: str = "base_url") -> str:
+    val = str(raw or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(val)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise TTSError(f"{label}은 http:// 또는 https:// 주소여야 해요.", 400)
+    return val
+
+
+def _is_local_host(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _extract_http_error(resp: requests.Response, secrets: list[str]) -> str:
+    detail = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("detail") or data.get("error") or data.get("message")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("status") or err)
+            elif err:
+                detail = str(err)
+        elif isinstance(data, list) and data and isinstance(data[0], dict):
+            detail = str(data[0].get("message") or data[0].get("error") or data[0])
+    except Exception:
+        txt = getattr(resp, "text", "")
+        if isinstance(txt, str):
+            detail = txt.strip()[:240]
+    detail = llm_client.redact(detail or f"HTTP {resp.status_code}", secrets)
+    return detail[:280]
+
+
+def strip_text_for_tts(text: str) -> str:
+    """TTS 낭독 전에 스티커 토큰, 이모지, 괄호 지문, 마크다운 기호를 제거합니다."""
+    out = str(text if text is not None else "")
+    if not out:
+        return ""
+    out = _STICKER_RE.sub(" ", out)
+    out = _EMOJI_RE.sub(" ", out)
+    for _ in range(3):
+        prev = out
+        out = _PAREN_ASCII_RE.sub(" ", out)
+        out = _PAREN_WIDE_RE.sub(" ", out)
+        if out == prev:
+            break
+    out = _MARKDOWN_RE.sub("", out)
+    out = _WHITESPACE_RE.sub(" ", out).strip()
+    return out[:_MAX_TTS_TEXT_CHARS]
+
+
+def _elevenlabs_model_rank(model_id: str) -> tuple[int, str]:
+    low = model_id.strip().lower()
+    for idx, pref in enumerate(_ELEVENLABS_MODEL_PRIORITY):
+        if low == pref or low.startswith(pref + "_"):
+            return (idx, low)
+    return (len(_ELEVENLABS_MODEL_PRIORITY), low)
+
+
+def _openai_preset_voices() -> list[dict[str, str]]:
+    return [
+        {"id": v, "name": v, "category": "preset", "preview_url": "", "lang": ""}
+        for v in _OPENAI_TTS_PRESET_VOICES
+    ]
+
+
+def list_tts_models(
+    cfg: dict[str, Any],
+    provider: str = "",
+    api_key: str = "",
+    base_url: str = "",
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """선택한 TTS 공급자의 모델 목록을 조회합니다."""
+    prov = str(provider or cfg.get("tts_provider") or "browser").strip().lower()
+    key = str(api_key or "").strip()
+    secrets = [key] if key else []
+
+    if prov == "browser":
+        return {"ok": True, "provider": "browser", "source": "preset", "models": [], "warning": ""}
+    if prov == "voicevox":
+        return {
+            "ok": True,
+            "provider": "voicevox",
+            "source": "preset",
+            "models": [{"id": "default", "name": "VOICEVOX 기본"}],
+            "warning": "",
+        }
+    if prov == "elevenlabs":
+        if not key:
+            raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
+        url = f"{_ELEVENLABS_BASE}/v1/models"
+        try:
+            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout)
+        except requests.RequestException as exc:
+            raise TTSError(llm_client.redact(f"ElevenLabs 모델 조회 실패: {exc}", secrets), 502) from exc
+        if resp.status_code >= 400:
+            raise TTSError(f"ElevenLabs 모델 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
+        try:
+            raw = resp.json()
+        except Exception as exc:
+            raise TTSError("ElevenLabs 모델 응답을 JSON으로 해석하지 못했어요.", 502) from exc
+        items = raw if isinstance(raw, list) else (raw.get("models") if isinstance(raw, dict) else [])
+        models: list[dict[str, Any]] = []
+        for m in items or []:
+            if not isinstance(m, dict):
+                continue
+            if "can_do_text_to_speech" in m and not bool(m.get("can_do_text_to_speech")):
+                continue
+            mid = str(m.get("model_id") or m.get("id") or "").strip()
+            if not mid:
+                continue
+            name = str(m.get("name") or mid).strip()
+            langs: list[str] = []
+            for lg in m.get("languages") or []:
+                if isinstance(lg, dict) and lg.get("language_id"):
+                    langs.append(str(lg["language_id"]).strip())
+                elif isinstance(lg, str) and lg.strip():
+                    langs.append(lg.strip())
+            models.append({"id": mid, "name": name, "languages": langs})
+        models.sort(key=lambda x: _elevenlabs_model_rank(x["id"]))
+        return {"ok": True, "provider": "elevenlabs", "source": "remote", "models": models, "warning": ""}
+
+    if prov == "openai_tts":
+        presets = [dict(x) for x in _OPENAI_TTS_PRESET_MODELS]
+        base = _check_http_url(base_url or cfg.get("openai_tts_base_url") or "https://api.openai.com/v1")
+        if not key and not _is_local_host(base):
+            return {
+                "ok": True,
+                "provider": "openai_tts",
+                "source": "preset",
+                "models": presets,
+                "warning": "API 키가 없어 기본 모델 목록을 표시해요.",
+            }
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        try:
+            resp = requests.get(f"{base}/models", headers=headers, timeout=timeout)
+            if resp.status_code >= 400:
+                return {
+                    "ok": True,
+                    "provider": "openai_tts",
+                    "source": "preset",
+                    "models": presets,
+                    "warning": f"원격 모델 조회 실패({resp.status_code})로 기본 목록을 표시해요: {_extract_http_error(resp, secrets)}",
+                }
+            data = resp.json()
+            raw_list = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            seen: set[str] = set()
+            tts_first: list[dict[str, str]] = []
+            others: list[dict[str, str]] = []
+            for item in raw_list or []:
+                mid = str(item.get("id") if isinstance(item, dict) else item or "").strip()
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                entry = {"id": mid, "name": mid}
+                if "tts" in mid.lower():
+                    tts_first.append(entry)
+                else:
+                    others.append(entry)
+            tts_first.sort(key=lambda x: x["id"].lower())
+            others.sort(key=lambda x: x["id"].lower())
+            combined = tts_first + others
+            if not combined:
+                return {
+                    "ok": True,
+                    "provider": "openai_tts",
+                    "source": "preset",
+                    "models": presets,
+                    "warning": "조회된 모델이 없어 기본 목록을 표시해요.",
+                }
+            return {"ok": True, "provider": "openai_tts", "source": "remote", "models": combined, "warning": ""}
+        except Exception as exc:
+            return {
+                "ok": True,
+                "provider": "openai_tts",
+                "source": "preset",
+                "models": presets,
+                "warning": llm_client.redact(f"원격 모델 조회 실패로 기본 목록을 표시해요: {exc}", secrets),
+            }
+
+    raise TTSError("지원하지 않는 TTS 공급자예요.", 400)
+
+
+def list_tts_voices(
+    cfg: dict[str, Any],
+    provider: str = "",
+    api_key: str = "",
+    base_url: str = "",
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """선택한 TTS 공급자의 보이스(화자) 목록을 조회합니다."""
+    prov = str(provider or cfg.get("tts_provider") or "browser").strip().lower()
+    key = str(api_key or "").strip()
+    secrets = [key] if key else []
+
+    if prov == "browser":
+        return {"ok": True, "provider": "browser", "source": "preset", "voices": [], "warning": ""}
+
+    if prov == "elevenlabs":
+        if not key:
+            raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
+        url = f"{_ELEVENLABS_BASE}/v1/voices"
+        try:
+            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout)
+        except requests.RequestException as exc:
+            raise TTSError(llm_client.redact(f"ElevenLabs 보이스 조회 실패: {exc}", secrets), 502) from exc
+        if resp.status_code >= 400:
+            raise TTSError(f"ElevenLabs 보이스 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
+        try:
+            raw = resp.json()
+        except Exception as exc:
+            raise TTSError("ElevenLabs 보이스 응답을 JSON으로 해석하지 못했어요.", 502) from exc
+        items = raw.get("voices") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        voices: list[dict[str, str]] = []
+        for v in items or []:
+            if not isinstance(v, dict):
+                continue
+            vid = str(v.get("voice_id") or v.get("id") or "").strip()
+            if not vid:
+                continue
+            name = str(v.get("name") or vid).strip()
+            cat = str(v.get("category") or "").strip().lower()
+            prev = str(v.get("preview_url") or "").strip()
+            labels = v.get("labels") if isinstance(v.get("labels"), dict) else {}
+            lang = str(labels.get("language") or v.get("language") or "").strip()
+            voices.append({"id": vid, "name": name, "category": cat, "preview_url": prev, "lang": lang})
+
+        def _vrank(item: dict[str, str]) -> tuple[int, str]:
+            cat = item["category"]
+            if cat == "cloned":
+                return (0, item["name"].lower())
+            if cat == "generated":
+                return (1, item["name"].lower())
+            return (2, item["name"].lower())
+
+        voices.sort(key=_vrank)
+        return {"ok": True, "provider": "elevenlabs", "source": "remote", "voices": voices, "warning": ""}
+
+    if prov == "openai_tts":
+        presets = _openai_preset_voices()
+        base = _check_http_url(base_url or cfg.get("openai_tts_base_url") or "https://api.openai.com/v1")
+        host = (urllib.parse.urlsplit(base).hostname or "").strip().lower()
+        if host == "api.openai.com":
+            return {"ok": True, "provider": "openai_tts", "source": "preset", "voices": presets, "warning": ""}
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        try:
+            resp = requests.get(f"{base}/audio/voices", headers=headers, timeout=timeout)
+            if resp.status_code >= 400:
+                return {
+                    "ok": True,
+                    "provider": "openai_tts",
+                    "source": "preset",
+                    "voices": presets,
+                    "warning": f"커스텀 보이스 조회 실패({resp.status_code})로 기본 10종을 표시해요.",
+                }
+            data = resp.json()
+            raw_list = data if isinstance(data, list) else (data.get("voices") or data.get("data") or [] if isinstance(data, dict) else [])
+            voices: list[dict[str, str]] = []
+            for item in raw_list:
+                if isinstance(item, str) and item.strip():
+                    vid = item.strip()
+                    voices.append({"id": vid, "name": vid, "category": "custom", "preview_url": "", "lang": ""})
+                elif isinstance(item, dict):
+                    vid = str(item.get("id") or item.get("voice_id") or item.get("name") or "").strip()
+                    if vid:
+                        voices.append(
+                            {
+                                "id": vid,
+                                "name": str(item.get("name") or vid).strip(),
+                                "category": str(item.get("category") or "custom").strip(),
+                                "preview_url": str(item.get("preview_url") or "").strip(),
+                                "lang": str(item.get("lang") or item.get("language") or "").strip(),
+                            }
+                        )
+            if voices:
+                return {"ok": True, "provider": "openai_tts", "source": "remote", "voices": voices, "warning": ""}
+            return {"ok": True, "provider": "openai_tts", "source": "preset", "voices": presets, "warning": "보이스가 없어 기본 10종을 표시해요."}
+        except Exception as exc:
+            return {
+                "ok": True,
+                "provider": "openai_tts",
+                "source": "preset",
+                "voices": presets,
+                "warning": llm_client.redact(f"커스텀 보이스 조회 실패로 기본 10종을 표시해요: {exc}", secrets),
+            }
+
+    if prov == "voicevox":
+        base = _check_http_url(base_url or cfg.get("voicevox_base_url") or "http://127.0.0.1:50021")
+        try:
+            resp = requests.get(f"{base}/speakers", timeout=timeout)
+        except requests.RequestException as exc:
+            raise TTSError(llm_client.redact(f"VOICEVOX 연결 실패: {exc}", secrets), 502) from exc
+        if resp.status_code >= 400:
+            raise TTSError(f"VOICEVOX 화자 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
+        try:
+            raw = resp.json()
+        except Exception as exc:
+            raise TTSError("VOICEVOX 화자 응답을 JSON으로 해석하지 못했어요.", 502) from exc
+        voices: list[dict[str, str]] = []
+        for sp in raw if isinstance(raw, list) else []:
+            if not isinstance(sp, dict):
+                continue
+            sp_name = str(sp.get("name") or "").strip()
+            for st in sp.get("styles") or []:
+                if not isinstance(st, dict) or st.get("id") is None:
+                    continue
+                st_id = str(st["id"]).strip()
+                st_name = str(st.get("name") or "").strip()
+                label = f"{sp_name} ({st_name})" if (sp_name and st_name) else (sp_name or st_name or st_id)
+                voices.append({"id": st_id, "name": label, "category": "local", "preview_url": "", "lang": "ja"})
+        return {"ok": True, "provider": "voicevox", "source": "remote", "voices": voices, "warning": ""}
+
+    raise TTSError("지원하지 않는 TTS 공급자예요.", 400)
+
+
+def _prune_cache_locked(cache_dir: Path) -> None:
+    base = cache_dir.resolve()
+    files: list[tuple[float, Path]] = []
+    for p in base.iterdir():
+        if p.is_file() and p.suffix.lower() in (".mp3", ".wav") and p.resolve().parent == base:
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                pass
+    if len(files) <= _MAX_CACHE_FILES:
+        return
+    files.sort(key=lambda x: x[0])
+    for _, old_p in files[: len(files) - _MAX_CACHE_FILES]:
+        try:
+            if old_p.resolve().parent == base:
+                old_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def synthesize_speech(
+    cfg: dict[str, Any],
+    data_dir: Path | str,
+    text: str,
+    speaker: str = "",
+    voice_id: str = "",
+    lang: str = "",
+    provider: str = "",
+    api_key: str = "",
+    timeout: int = 30,
+) -> tuple[bytes, str, bool]:
+    """텍스트를 음성 바이트로 합성하고 (bytes, content_type, cache_hit)를 반환합니다."""
+    clean = strip_text_for_tts(text)
+    if not clean:
+        raise TTSError("낭독할 텍스트가 없어요.", 400)
+
+    prov = str(provider or cfg.get("tts_provider") or "browser").strip().lower()
+    if prov == "browser":
+        raise TTSError("브라우저 내장 음성은 서버 합성을 사용하지 않아요.", 400)
+    if prov not in ("elevenlabs", "openai_tts", "voicevox"):
+        raise TTSError("지원하지 않는 TTS 공급자예요.", 400)
+
+    vmap = cfg.get("tts_voice_map") or {}
+    sp_entry = vmap.get(str(speaker or "").strip()) if isinstance(vmap, dict) else None
+    if not isinstance(sp_entry, dict):
+        sp_entry = {}
+
+    vid = (
+        str(voice_id or "").strip()
+        or str(sp_entry.get("voice_id") or "").strip()
+        or str(cfg.get("tts_default_voice") or "").strip()
+    )
+    resolved_lang = (
+        str(lang or "").strip().lower()
+        or str(sp_entry.get("lang") or "").strip().lower()
+        or str(cfg.get("tts_lang") or "").strip().lower()
+    )
+    if resolved_lang == "same" or resolved_lang not in ("ja", "ko", "en"):
+        resolved_lang = ""
+
+    speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
+    key = str(api_key or "").strip()
+    secrets = [key] if key else []
+
+    ext = "wav" if prov == "voicevox" else "mp3"
+    content_type = "audio/wav" if prov == "voicevox" else "audio/mpeg"
+
+    cache_spec: dict[str, Any] = {
+        "provider": prov,
+        "text": clean,
+        "speed": speed,
+        "lang": resolved_lang,
+    }
+
+    if prov == "elevenlabs":
+        if not key:
+            raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
+        if not _ELEVENLABS_VOICE_ID_RE.fullmatch(vid):
+            raise TTSError("올바른 ElevenLabs 보이스 ID가 필요해요.", 400)
+        model_id = str(cfg.get("elevenlabs_model") or "eleven_v4").strip() or "eleven_v4"
+        stability = round(max(0.0, min(1.0, float(cfg.get("elevenlabs_stability", 1.0)))), 3)
+        similarity = round(max(0.0, min(1.0, float(cfg.get("elevenlabs_similarity", 1.0)))), 3)
+        style = round(max(0.0, min(1.0, float(cfg.get("elevenlabs_style", 0.0)))), 3)
+        speaker_boost = bool(cfg.get("elevenlabs_speaker_boost", True))
+        text_norm = str(cfg.get("elevenlabs_text_norm") or "auto").strip().lower()
+        if text_norm not in ("auto", "on", "off"):
+            text_norm = "auto"
+        cache_spec.update(
+            {
+                "voice": vid,
+                "model": model_id,
+                "stability": stability,
+                "similarity": similarity,
+                "style": style,
+                "boost": speaker_boost,
+                "norm": text_norm,
+            }
+        )
+    elif prov == "openai_tts":
+        base = _check_http_url(cfg.get("openai_tts_base_url") or "https://api.openai.com/v1")
+        if not key and not _is_local_host(base):
+            raise TTSError("OpenAI TTS API 키를 먼저 입력하거나 저장해 주세요.", 400)
+        model_id = str(cfg.get("openai_tts_model") or "gpt-4o-mini-tts").strip() or "gpt-4o-mini-tts"
+        eff_voice = vid or "alloy"
+        cache_spec.update({"base": base, "voice": eff_voice, "model": model_id})
+    else:
+        base = _check_http_url(cfg.get("voicevox_base_url") or "http://127.0.0.1:50021")
+        speaker_id = vid or "1"
+        if not _VOICEVOX_SPEAKER_RE.fullmatch(speaker_id):
+            raise TTSError("VOICEVOX 화자 ID는 숫자여야 해요.", 400)
+        cache_spec.update({"base": base, "voice": speaker_id})
+
+    digest = hashlib.sha256(json.dumps(cache_spec, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    cache_dir = Path(data_dir) / "tts-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_base = cache_dir.resolve()
+    cache_file = (cache_base / f"{digest}.{ext}").resolve()
+    if cache_file.parent != cache_base:
+        raise TTSError("올바르지 않은 캐시 경로예요.", 500)
+
+    with _CACHE_LOCK:
+        if cache_file.is_file():
+            try:
+                data = cache_file.read_bytes()
+                if data:
+                    os.utime(cache_file, None)
+                    return data, content_type, True
+            except OSError:
+                pass
+
+    try:
+        if prov == "elevenlabs":
+            url = f"{_ELEVENLABS_BASE}/v1/text-to-speech/{urllib.parse.quote(vid, safe='')}?output_format=mp3_44100_128"
+            payload: dict[str, Any] = {
+                "text": clean,
+                "model_id": cache_spec["model"],
+                "voice_settings": {
+                    "stability": cache_spec["stability"],
+                    "similarity_boost": cache_spec["similarity"],
+                    "style": cache_spec["style"],
+                    "use_speaker_boost": cache_spec["boost"],
+                    "speed": speed,
+                },
+                "apply_text_normalization": cache_spec["norm"],
+            }
+            if resolved_lang in ("ja", "ko", "en"):
+                payload["language_code"] = resolved_lang
+            resp = requests.post(
+                url,
+                headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                json=payload,
+                timeout=timeout,
+            )
+            if resp.status_code >= 400:
+                raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
+            audio = bytes(resp.content or b"")
+        elif prov == "openai_tts":
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            payload = {
+                "model": cache_spec["model"],
+                "input": clean,
+                "voice": cache_spec["voice"],
+                "response_format": "mp3",
+                "speed": speed,
+            }
+            resp = requests.post(f"{cache_spec['base']}/audio/speech", headers=headers, json=payload, timeout=timeout)
+            if resp.status_code >= 400:
+                raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
+            audio = bytes(resp.content or b"")
+        else:
+            q_resp = requests.post(
+                f"{cache_spec['base']}/audio_query",
+                params={"text": clean, "speaker": cache_spec["voice"]},
+                timeout=timeout,
+            )
+            if q_resp.status_code >= 400:
+                raise TTSError(f"VOICEVOX 쿼리 실패 ({q_resp.status_code}): {_extract_http_error(q_resp, secrets)}", q_resp.status_code)
+            query_obj = q_resp.json()
+            if not isinstance(query_obj, dict):
+                raise TTSError("VOICEVOX 쿼리 응답 형식이 올바르지 않아요.", 502)
+            query_obj["speedScale"] = speed
+            s_resp = requests.post(
+                f"{cache_spec['base']}/synthesis",
+                params={"speaker": cache_spec["voice"]},
+                json=query_obj,
+                timeout=timeout,
+            )
+            if s_resp.status_code >= 400:
+                raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {_extract_http_error(s_resp, secrets)}", s_resp.status_code)
+            audio = bytes(s_resp.content or b"")
+    except TTSError:
+        raise
+    except requests.Timeout as exc:
+        raise TTSError(llm_client.redact(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", secrets), 504) from exc
+    except requests.RequestException as exc:
+        raise TTSError(llm_client.redact(f"TTS 네트워크 오류: {exc}", secrets), 502) from exc
+    except Exception as exc:
+        raise TTSError(llm_client.redact(f"TTS 처리 중 오류가 발생했어요: {exc}", secrets), 502) from exc
+
+    if not audio:
+        raise TTSError("TTS 서버가 빈 오디오를 반환했어요.", 502)
+
+    with _CACHE_LOCK:
+        try:
+            tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_bytes(audio)
+            os.replace(tmp, cache_file)
+            _prune_cache_locked(cache_dir)
+        except OSError:
+            pass
+
+    return audio, content_type, False

@@ -1,0 +1,794 @@
+"""Windows 전용 스마트 창 도킹 (SetParent 없이 지정 프레임에 게임 창 배치)."""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+from ctypes import wintypes
+import os
+import threading
+import time
+from typing import Any
+import weakref
+
+HWND_TOP = 0
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+GA_ROOT = 2
+GA_ROOTOWNER = 3
+GW_OWNER = 4
+SW_MAXIMIZE = 3
+SW_RESTORE = 9
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+
+_BROWSER_CLASSES = ("Chrome_WidgetWin", "MozillaWindowClass")
+_VALID_ASPECTS = ("native", "16:9", "fill")
+_ZORDER_INTERVAL_SEC = 0.1
+_FIXED_SIZE_TOLERANCE_PX = 16
+_NON_WIN_ERR = {"ok": False, "error": "Windows에서만 지원해요."}
+
+
+def _atexit_shutdown(ref: weakref.ReferenceType[WindowDocker]) -> None:
+    docker = ref()
+    if docker is not None:
+        docker.shutdown()
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", wintypes.LONG),
+        ("top", wintypes.LONG),
+        ("right", wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+_ENUM_CALLBACK = (
+    ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM) if os.name == "nt" else None
+)
+
+
+class _Win32Api:
+    """user32 / dwmapi 64비트 안전 래퍼."""
+
+    def __init__(self) -> None:
+        self._user32: Any = None
+        self._dwmapi: Any = None
+
+    def _u(self) -> Any:
+        if self._user32 is not None:
+            return self._user32
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            u.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            u.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+            u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+        u.EnumWindows.argtypes = [_ENUM_CALLBACK, wintypes.LPARAM]
+        u.EnumWindows.restype = wintypes.BOOL
+        u.IsWindow.argtypes = [wintypes.HWND]
+        u.IsWindow.restype = wintypes.BOOL
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.IsIconic.restype = wintypes.BOOL
+        u.IsZoomed.argtypes = [wintypes.HWND]
+        u.IsZoomed.restype = wintypes.BOOL
+        u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u.GetWindowTextLengthW.restype = ctypes.c_int
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowTextW.restype = ctypes.c_int
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetClassNameW.restype = ctypes.c_int
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+        u.GetWindowRect.restype = wintypes.BOOL
+        u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+        u.GetClientRect.restype = wintypes.BOOL
+        u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(_POINT)]
+        u.ClientToScreen.restype = wintypes.BOOL
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        u.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u.SetWindowPos.restype = wintypes.BOOL
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetAncestor.restype = wintypes.HWND
+        u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetWindow.restype = wintypes.HWND
+        self._user32 = u
+        return u
+
+    def _d(self) -> Any:
+        if self._dwmapi is not None:
+            return self._dwmapi
+        try:
+            d = ctypes.WinDLL("dwmapi", use_last_error=True)
+            d.DwmGetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            d.DwmGetWindowAttribute.restype = ctypes.c_long
+            self._dwmapi = d
+            return d
+        except Exception:
+            return None
+
+    def is_window(self, hwnd: int) -> bool:
+        return bool(hwnd and self._u().IsWindow(int(hwnd)))
+
+    def is_iconic(self, hwnd: int) -> bool:
+        return bool(hwnd and self._u().IsIconic(int(hwnd)))
+
+    def is_zoomed(self, hwnd: int) -> bool:
+        return bool(hwnd and self._u().IsZoomed(int(hwnd)))
+
+    def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        r = _RECT()
+        if not self._u().GetWindowRect(int(hwnd), ctypes.byref(r)):
+            return None
+        return int(r.left), int(r.top), int(r.right), int(r.bottom)
+
+    def get_client_size(self, hwnd: int) -> tuple[int, int] | None:
+        r = _RECT()
+        if not self._u().GetClientRect(int(hwnd), ctypes.byref(r)):
+            return None
+        return max(0, int(r.right - r.left)), max(0, int(r.bottom - r.top))
+
+    def client_to_screen(self, hwnd: int) -> tuple[int, int] | None:
+        pt = _POINT(0, 0)
+        if not self._u().ClientToScreen(int(hwnd), ctypes.byref(pt)):
+            return None
+        return int(pt.x), int(pt.y)
+
+    def get_extended_frame_bounds(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        d = self._d()
+        if d is None:
+            return None
+        r = _RECT()
+        hr = d.DwmGetWindowAttribute(int(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(r), ctypes.sizeof(r))
+        if hr != 0:
+            return None
+        return int(r.left), int(r.top), int(r.right), int(r.bottom)
+
+    def show_window(self, hwnd: int, cmd: int) -> bool:
+        return bool(self._u().ShowWindow(int(hwnd), int(cmd)))
+
+    def set_window_pos(self, hwnd: int, insert_after: int, x: int, y: int, w: int, h: int, flags: int) -> bool:
+        return bool(self._u().SetWindowPos(int(hwnd), ctypes.c_void_p(int(insert_after)), int(x), int(y), int(w), int(h), int(flags)))
+
+    def get_foreground_window(self) -> int:
+        val = self._u().GetForegroundWindow()
+        return int(val or 0)
+
+    def get_ancestor(self, hwnd: int, flags: int = GA_ROOT) -> int:
+        if not hwnd:
+            return 0
+        val = self._u().GetAncestor(int(hwnd), int(flags))
+        return int(val or 0)
+
+    def get_owner(self, hwnd: int) -> int:
+        if not hwnd:
+            return 0
+        val = self._u().GetWindow(int(hwnd), GW_OWNER)
+        return int(val or 0)
+
+    def enum_visible_windows(self) -> list[tuple[int, str, str]]:
+        u = self._u()
+        items: list[tuple[int, str, str]] = []
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            try:
+                if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+                    return True
+                ln = u.GetWindowTextLengthW(hwnd)
+                if ln <= 0:
+                    return True
+                tbuf = ctypes.create_unicode_buffer(ln + 1)
+                u.GetWindowTextW(hwnd, tbuf, ln + 1)
+                title = tbuf.value.strip()
+                if not title:
+                    return True
+                cbuf = ctypes.create_unicode_buffer(128)
+                cln = u.GetClassNameW(hwnd, cbuf, 128)
+                cls = cbuf.value[:cln] if cln > 0 else ""
+                items.append((int(hwnd), title, cls))
+            except Exception:
+                pass
+            return True
+
+        u.EnumWindows(_ENUM_CALLBACK(_cb), 0)
+        return items
+
+
+def _normalize_aspect(aspect: Any) -> str:
+    val = str(aspect or "").strip().lower()
+    if val in _VALID_ASPECTS:
+        return val
+    return "native"
+
+
+def _parse_rect_css(rect_css: Any) -> tuple[float, float, float, float] | None:
+    if not isinstance(rect_css, dict):
+        return None
+    try:
+        left = float(rect_css.get("left", 0.0))
+        top = float(rect_css.get("top", 0.0))
+        width = float(rect_css.get("width", 0.0))
+        height = float(rect_css.get("height", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if any(v != v for v in (left, top, width, height)):
+        return None
+    if width < 64 or height < 64:
+        return None
+    return left, top, width, height
+
+
+class WindowDocker:
+    """앱 창 빈 프레임 위에 외부 게임 창을 1px 정확도로 겹쳐 올리는 관리자."""
+
+    def __init__(self, api: Any | None = None, platform_name: str | None = None) -> None:
+        self._platform = platform_name if platform_name is not None else os.name
+        self._api = api if api is not None else (_Win32Api() if self._platform == "nt" else None)
+        self._lock = threading.RLock()
+        self._active = False
+        self._is_topmost = False
+        self._game_hwnd = 0
+        self._app_hwnd = 0
+        self._aspect = "native"
+        self._last_rect: dict[str, int] | None = None
+        self._orig_game: dict[str, Any] | None = None
+        self._orig_app: dict[str, Any] | None = None
+        self._stop_event = threading.Event()
+        self._z_thread: threading.Thread | None = None
+        self._last_error: str = ""
+        self._last_reason: str = "never_enabled"
+        self._owner_client_id: str = ""
+        self._atexit_registered = False
+        if self._is_windows():
+            self._atexit_registered = True
+            atexit.register(_atexit_shutdown, weakref.ref(self))
+
+    def _is_windows(self) -> bool:
+        return self._platform == "nt" and self._api is not None
+
+    def _set_topmost_locked(self, game_hwnd: int, want: bool, *, force: bool = False) -> bool:
+        """게임 창의 TOPMOST 상태를 변경합니다. 상태가 같으면 호출을 건너뜁니다."""
+        want_bool = bool(want)
+        if not force and want_bool == self._is_topmost:
+            return False
+        if not game_hwnd or not self._is_windows() or not self._api.is_window(game_hwnd):
+            self._is_topmost = False
+            return False
+        insert_after = HWND_TOPMOST if want_bool else HWND_NOTOPMOST
+        flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+        try:
+            ok = bool(self._api.set_window_pos(game_hwnd, insert_after, 0, 0, 0, 0, flags))
+            if ok or not want_bool:
+                self._is_topmost = want_bool
+            return ok
+        except Exception:
+            if not want_bool:
+                self._is_topmost = False
+            return False
+
+    def _is_related_foreground(self, fg: int, app_hwnd: int, game_hwnd: int) -> bool:
+        """포그라운드 창이 앱/게임 창 자신이거나 그 소유 팝업·하위 창인지 판별합니다."""
+        if not fg or not self._is_windows():
+            return False
+        targets = {int(app_hwnd), int(game_hwnd)}
+        targets.discard(0)
+        if not targets:
+            return False
+        if int(fg) in targets:
+            return True
+        get_ancestor = getattr(self._api, "get_ancestor", None)
+        get_owner = getattr(self._api, "get_owner", None)
+        queue: list[int] = [int(fg)]
+        seen: set[int] = {int(fg)}
+        for _ in range(8):
+            if not queue:
+                break
+            cur = queue.pop(0)
+            candidates: list[int] = []
+            if callable(get_ancestor):
+                for flag in (GA_ROOT, GA_ROOTOWNER):
+                    try:
+                        candidates.append(int(get_ancestor(cur, flag) or 0))
+                    except Exception:
+                        pass
+            if callable(get_owner):
+                try:
+                    candidates.append(int(get_owner(cur) or 0))
+                except Exception:
+                    pass
+            for nxt in candidates:
+                if nxt in targets:
+                    return True
+                if nxt and nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        return False
+
+    def _should_be_topmost(self, app_hwnd: int, game_hwnd: int) -> bool:
+        if not self._is_windows() or not app_hwnd or not game_hwnd:
+            return False
+        try:
+            if self._api.is_iconic(app_hwnd) or self._api.is_iconic(game_hwnd):
+                return False
+            fg = int(self._api.get_foreground_window() or 0)
+        except Exception:
+            return False
+        return self._is_related_foreground(fg, app_hwnd, game_hwnd)
+
+    def find_app_window(self, title_hint: str = "투위치", exclude_hwnd: int = 0) -> int | None:
+        """제목에 title_hint가 포함된 가시·비최소화 앱(브라우저) 창을 찾습니다."""
+        if not self._is_windows():
+            return None
+        hint = str(title_hint or "투위치").strip().lower()
+        if not hint:
+            hint = "투위치"
+        excl = int(exclude_hwnd or 0)
+        try:
+            fg = int(self._api.get_foreground_window() or 0)
+        except Exception:
+            fg = 0
+        browser_match: int | None = None
+        fallback: int | None = None
+        for hwnd, title, cls in self._api.enum_visible_windows():
+            if hwnd == excl:
+                continue
+            if hint not in title.lower():
+                continue
+            if any(cls.startswith(pref) for pref in _BROWSER_CLASSES):
+                if fg and hwnd == fg:
+                    return hwnd
+                if browser_match is None:
+                    browser_match = hwnd
+            elif fallback is None:
+                fallback = hwnd
+        return browser_match if browser_match is not None else fallback
+
+    def _get_dwm_padding(self, hwnd: int, win_rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        try:
+            ext = self._api.get_extended_frame_bounds(hwnd)
+        except Exception:
+            ext = None
+        if ext is None:
+            return (0, 0, 0, 0)
+        wl, wt, wr, wb = win_rect
+        el, et, er, eb = ext
+        pad_l = max(0, el - wl)
+        pad_t = max(0, et - wt)
+        pad_r = max(0, wr - er)
+        pad_b = max(0, wb - eb)
+        # 비정상적으로 큰 값 방어 (고DPI 400% 환경까지 허용)
+        if pad_l + pad_r > 100 or pad_t + pad_b > 100:
+            return (0, 0, 0, 0)
+        return pad_l, pad_t, pad_r, pad_b
+
+    def _orig_game_size_locked(self, game_hwnd: int) -> tuple[int, int] | None:
+        saved = self._orig_game
+        if not saved or int(saved.get("hwnd") or 0) != int(game_hwnd):
+            return None
+        if saved.get("zoomed"):
+            return None
+        rect = saved.get("rect")
+        if rect is None:
+            return None
+        l, t, r, b = rect
+        return max(100, int(r - l)), max(80, int(b - t))
+
+    def _compute_placement(
+        self,
+        app_hwnd: int,
+        game_hwnd: int,
+        rect_css: tuple[float, float, float, float],
+        dpr: float,
+        aspect: str,
+        size_override: tuple[int, int] | None = None,
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]] | None:
+        origin = self._api.client_to_screen(app_hwnd)
+        if origin is None:
+            return None
+        cx, cy = origin
+        left_c, top_c, width_c, height_c = rect_css
+        scale = max(0.5, min(4.0, float(dpr or 1.0)))
+        tx = round(cx + left_c * scale)
+        ty = round(cy + top_c * scale)
+        tw = max(64, round(width_c * scale))
+        th = max(64, round(height_c * scale))
+
+        win_rect = self._api.get_window_rect(game_hwnd)
+        cli_size = self._api.get_client_size(game_hwnd)
+        if win_rect is not None:
+            pads = self._get_dwm_padding(game_hwnd, win_rect)
+            win_w = max(0, win_rect[2] - win_rect[0])
+            win_h = max(0, win_rect[3] - win_rect[1])
+        else:
+            pads = (0, 0, 0, 0)
+            win_w, win_h = 0, 0
+        pad_l, pad_t, pad_r, pad_b = pads
+
+        if cli_size is not None and win_w > 0 and win_h > 0:
+            chrome_w = max(0, win_w - cli_size[0])
+            chrome_h = max(0, win_h - cli_size[1])
+        else:
+            chrome_w, chrome_h = 0, 0
+        vis_chrome_w = max(0, chrome_w - pad_l - pad_r)
+        vis_chrome_h = max(0, chrome_h - pad_t - pad_b)
+
+        if aspect == "native":
+            if size_override is not None:
+                gw, gh = max(1, int(size_override[0])), max(1, int(size_override[1]))
+            else:
+                if win_rect is None or win_w <= 0 or win_h <= 0:
+                    return None
+                gw, gh = win_w, win_h
+            vis_w = max(1, gw - pad_l - pad_r)
+            vis_h = max(1, gh - pad_t - pad_b)
+            vis_x = tx + (tw - vis_w) // 2
+            vis_y = ty + (th - vis_h) // 2
+            x = vis_x - pad_l
+            y = vis_y - pad_t
+            w = gw
+            h = gh
+        elif aspect == "fill":
+            x = tx - pad_l
+            y = ty - pad_t
+            w = tw + pad_l + pad_r
+            h = th + pad_t + pad_b
+        else:
+            avail_cw = max(160, tw - vis_chrome_w)
+            avail_ch = max(90, th - vis_chrome_h)
+            if avail_cw * 9 <= avail_ch * 16:
+                fit_cw = avail_cw
+                fit_ch = max(1, round(avail_cw * 9.0 / 16.0))
+            else:
+                fit_ch = avail_ch
+                fit_cw = max(1, round(avail_ch * 16.0 / 9.0))
+            vis_w = fit_cw + vis_chrome_w
+            vis_h = fit_ch + vis_chrome_h
+            vis_x = tx + (tw - vis_w) // 2
+            vis_y = ty + (th - vis_h) // 2
+            x = vis_x - pad_l
+            y = vis_y - pad_t
+            w = vis_w + pad_l + pad_r
+            h = vis_h + pad_t + pad_b
+
+        return (x, y, w, h), (tx, ty, tw, th), pads
+
+    def _apply_placement(
+        self,
+        game_hwnd: int,
+        place: tuple[int, int, int, int],
+        target: tuple[int, int, int, int],
+        pads: tuple[int, int, int, int],
+        *,
+        keep_size: bool = False,
+        allow_fixed_recenter: bool = True,
+    ) -> dict[str, int]:
+        x, y, w, h = place
+        tx, ty, tw, th = target
+        pad_l, pad_t, pad_r, pad_b = pads
+        insert_after = HWND_TOPMOST if self._is_topmost else HWND_TOP
+        flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (SWP_NOSIZE if keep_size else 0)
+        self._api.set_window_pos(game_hwnd, insert_after, x, y, w, h, flags)
+
+        if keep_size or not allow_fixed_recenter:
+            return {"x": x, "y": y, "w": w, "h": h}
+
+        # 크기 고정 게임 보정: 실제 크기가 목표와 16px 초과 차이 나면 target 정중앙에 재배치
+        actual = self._api.get_window_rect(game_hwnd)
+        if actual is not None:
+            aw = actual[2] - actual[0]
+            ah = actual[3] - actual[1]
+            if abs(aw - w) > _FIXED_SIZE_TOLERANCE_PX or abs(ah - h) > _FIXED_SIZE_TOLERANCE_PX:
+                vis_aw = max(1, aw - pad_l - pad_r)
+                vis_ah = max(1, ah - pad_t - pad_b)
+                cx = tx + (tw - vis_aw) // 2 - pad_l
+                cy = ty + (th - vis_ah) // 2 - pad_t
+                self._api.set_window_pos(game_hwnd, insert_after, cx, cy, aw, ah, flags)
+                return {"x": cx, "y": cy, "w": aw, "h": ah}
+        return {"x": x, "y": y, "w": w, "h": h}
+
+    def enable(
+        self,
+        game_hwnd: int,
+        rect_css: dict[str, Any],
+        dpr: float = 1.0,
+        aspect: str = "native",
+        maximize_app: bool = True,
+        app_title: str = "투위치",
+        client_id: str = "",
+    ) -> dict[str, Any]:
+        """극장(도킹) 모드를 활성화합니다."""
+        if not self._is_windows():
+            return dict(_NON_WIN_ERR)
+        try:
+            g_hwnd = int(game_hwnd or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "올바른 게임 창 핸들이 아닙니다."}
+        if not self._api.is_window(g_hwnd):
+            self._last_error = "선택한 게임 창을 찾을 수 없어요."
+            self._last_reason = "enable_failed"
+            return {"ok": False, "error": self._last_error}
+        parsed_rect = _parse_rect_css(rect_css)
+        if parsed_rect is None:
+            self._last_error = "올바른 프레임 좌표(rect_css)가 필요해요."
+            self._last_reason = "enable_failed"
+            return {"ok": False, "error": self._last_error}
+        norm_aspect = _normalize_aspect(aspect)
+
+        a_hwnd = self.find_app_window(title_hint=app_title, exclude_hwnd=g_hwnd)
+        if not a_hwnd or a_hwnd == g_hwnd:
+            self._last_error = "투위치 앱 창을 찾지 못했어요. 창이 최소화되어 있지 않은지 확인해 주세요."
+            self._last_reason = "enable_failed"
+            return {"ok": False, "error": self._last_error}
+
+        with self._lock:
+            same_active_game = self._active and self._game_hwnd == g_hwnd
+            prev_aspect = self._aspect
+            # 처음 활성화 시 1회 원래 위치·최대화 상태 저장
+            if not self._active:
+                gr = self._api.get_window_rect(g_hwnd)
+                ar = self._api.get_window_rect(a_hwnd)
+                self._orig_game = {"hwnd": g_hwnd, "rect": gr, "zoomed": self._api.is_zoomed(g_hwnd)}
+                self._orig_app = {"hwnd": a_hwnd, "rect": ar, "zoomed": self._api.is_zoomed(a_hwnd)}
+            elif self._game_hwnd and self._game_hwnd != g_hwnd:
+                # 다른 게임 창으로 교체 시 이전 게임 창은 최상위 해제 후 복원
+                self._set_topmost_locked(self._game_hwnd, False, force=True)
+                self._restore_saved_locked(self._orig_game)
+                gr = self._api.get_window_rect(g_hwnd)
+                self._orig_game = {"hwnd": g_hwnd, "rect": gr, "zoomed": self._api.is_zoomed(g_hwnd)}
+
+            if maximize_app and not self._api.is_zoomed(a_hwnd):
+                self._api.show_window(a_hwnd, SW_MAXIMIZE)
+                time.sleep(0.08)
+
+            if self._api.is_iconic(g_hwnd) or self._api.is_zoomed(g_hwnd):
+                self._api.show_window(g_hwnd, SW_RESTORE)
+
+            size_override: tuple[int, int] | None = None
+            keep_size = norm_aspect == "native"
+            if same_active_game and prev_aspect != "native" and norm_aspect == "native":
+                orig_sz = self._orig_game_size_locked(g_hwnd)
+                cur_rect = self._api.get_window_rect(g_hwnd)
+                cur_sz = (cur_rect[2] - cur_rect[0], cur_rect[3] - cur_rect[1]) if cur_rect is not None else None
+                if orig_sz is not None and cur_sz != orig_sz:
+                    size_override = orig_sz
+                    keep_size = False
+
+            calc = self._compute_placement(a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override)
+            if calc is None:
+                self._last_error = "앱 창 좌표를 계산하지 못했어요."
+                self._last_reason = "enable_failed"
+                return {"ok": False, "error": self._last_error}
+            place, target, pads = calc
+            final_rect = self._apply_placement(
+                g_hwnd,
+                place,
+                target,
+                pads,
+                keep_size=keep_size,
+                allow_fixed_recenter=(norm_aspect != "native"),
+            )
+
+            self._active = True
+            self._game_hwnd = g_hwnd
+            self._app_hwnd = a_hwnd
+            self._aspect = norm_aspect
+            self._last_rect = final_rect
+            self._owner_client_id = str(client_id or "").strip()[:80]
+            self._last_error = ""
+            self._last_reason = "enabled"
+            if self._should_be_topmost(a_hwnd, g_hwnd):
+                self._set_topmost_locked(g_hwnd, True)
+            elif self._is_topmost:
+                self._set_topmost_locked(g_hwnd, False)
+            self._ensure_z_thread_locked()
+            return {"ok": True, **self.status()}
+
+    def update(self, rect_css: dict[str, Any], dpr: float = 1.0, aspect: str = "native") -> dict[str, Any]:
+        """활성 상태일 때 프레임 좌표에 맞춰 게임 창 위치를 갱신합니다."""
+        if not self._is_windows():
+            return dict(_NON_WIN_ERR)
+        parsed_rect = _parse_rect_css(rect_css)
+        if parsed_rect is None:
+            return {"ok": False, "error": "올바른 프레임 좌표(rect_css)가 필요해요."}
+        norm_aspect = _normalize_aspect(aspect)
+
+        with self._lock:
+            if not self._active:
+                return {"ok": True, "skipped": True, **self.status()}
+            g_hwnd = self._game_hwnd
+            a_hwnd = self._app_hwnd
+            if not self._api.is_window(g_hwnd):
+                self._last_reason = "game_closed"
+                self.disable(restore_game=False, restore_app=True, reason="game_closed")
+                return {"ok": False, "error": "게임 창이 닫혀 도킹을 해제했어요."}
+            if not self._api.is_window(a_hwnd):
+                self._last_reason = "app_closed"
+                self.disable(restore_game=True, restore_app=False, reason="app_closed")
+                return {"ok": False, "error": "앱 창이 닫혀 도킹을 해제했어요."}
+            if self._api.is_iconic(g_hwnd):
+                return {"ok": True, "skipped": True, **self.status()}
+
+            size_override: tuple[int, int] | None = None
+            keep_size = norm_aspect == "native"
+            if self._aspect != "native" and norm_aspect == "native":
+                orig_sz = self._orig_game_size_locked(g_hwnd)
+                cur_rect = self._api.get_window_rect(g_hwnd)
+                cur_sz = (cur_rect[2] - cur_rect[0], cur_rect[3] - cur_rect[1]) if cur_rect is not None else None
+                if orig_sz is not None and cur_sz != orig_sz:
+                    size_override = orig_sz
+                    keep_size = False
+
+            calc = self._compute_placement(a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override)
+            if calc is None:
+                self._last_error = "앱 창 좌표를 계산하지 못했어요."
+                self._last_reason = "enable_failed"
+                return {"ok": False, "error": self._last_error}
+            place, target, pads = calc
+            x, y, w, h = place
+            prev = self._last_rect
+            if (
+                prev is not None
+                and self._aspect == norm_aspect
+                and abs(prev["x"] - x) <= 1
+                and abs(prev["y"] - y) <= 1
+                and abs(prev["w"] - w) <= 1
+                and abs(prev["h"] - h) <= 1
+            ):
+                return {"ok": True, "skipped": True, **self.status()}
+
+            final_rect = self._apply_placement(
+                g_hwnd,
+                place,
+                target,
+                pads,
+                keep_size=keep_size,
+                allow_fixed_recenter=(norm_aspect != "native"),
+            )
+            self._aspect = norm_aspect
+            self._last_rect = final_rect
+            self._last_error = ""
+            self._last_reason = "enabled"
+            return {"ok": True, "skipped": False, **self.status()}
+
+    def _restore_saved_locked(self, saved: dict[str, Any] | None) -> None:
+        if not saved or not self._is_windows():
+            return
+        hwnd = int(saved.get("hwnd") or 0)
+        if not self._api.is_window(hwnd):
+            return
+        try:
+            if saved.get("zoomed"):
+                self._api.show_window(hwnd, SW_MAXIMIZE)
+            else:
+                if self._api.is_zoomed(hwnd) or self._api.is_iconic(hwnd):
+                    self._api.show_window(hwnd, SW_RESTORE)
+                rect = saved.get("rect")
+                if rect is not None:
+                    l, t, r, b = rect
+                    w = max(100, r - l)
+                    h = max(80, b - t)
+                    self._api.set_window_pos(hwnd, 0, l, t, w, h, SWP_NOACTIVATE | SWP_NOZORDER)
+        except Exception:
+            pass
+
+    def disable(
+        self,
+        restore_game: bool = True,
+        restore_app: bool = True,
+        reason: str = "disable",
+        client_id: str = "",
+    ) -> dict[str, Any]:
+        """도킹을 해제하고 저장된 원래 창 위치·상태를 복원합니다."""
+        if not self._is_windows():
+            return dict(_NON_WIN_ERR)
+        with self._lock:
+            cid = str(client_id or "").strip()[:80]
+            if cid and self._owner_client_id and cid != self._owner_client_id:
+                return {"ok": True, "ignored": True, "reason": "stale_client"}
+            was_active = self._active
+            prev_game = self._game_hwnd
+            had_topmost = self._is_topmost
+            self._active = False
+            self._owner_client_id = ""
+            if was_active:
+                self._last_reason = str(reason or "disable")
+            self._stop_event.set()
+            z_thread = self._z_thread
+            self._z_thread = None
+            orig_game = self._orig_game
+            orig_app = self._orig_app
+            self._orig_game = None
+            self._orig_app = None
+            self._game_hwnd = 0
+            self._app_hwnd = 0
+            self._last_rect = None
+
+        if z_thread is not None and z_thread.is_alive() and z_thread is not threading.current_thread():
+            z_thread.join(timeout=1.5)
+
+        with self._lock:
+            if not self._active:
+                if prev_game and (was_active or had_topmost or self._is_topmost):
+                    self._set_topmost_locked(prev_game, False, force=True)
+                else:
+                    self._is_topmost = False
+                if was_active:
+                    if restore_app:
+                        self._restore_saved_locked(orig_app)
+                    if restore_game:
+                        self._restore_saved_locked(orig_game)
+        return {"ok": True, **self.status()}
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active": self._active,
+                "game_hwnd": self._game_hwnd,
+                "app_hwnd": self._app_hwnd,
+                "aspect": self._aspect,
+                "last_rect": dict(self._last_rect) if self._last_rect is not None else None,
+                "last_reason": self._last_reason,
+                "last_error": self._last_error,
+            }
+
+    def _ensure_z_thread_locked(self) -> None:
+        if self._z_thread is not None and self._z_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._z_thread = threading.Thread(target=self._zorder_loop, name="dock-zorder", daemon=True)
+        self._z_thread.start()
+
+    def _zorder_loop(self) -> None:
+        while not self._stop_event.wait(_ZORDER_INTERVAL_SEC):
+            with self._lock:
+                if not self._active:
+                    break
+                g_hwnd = self._game_hwnd
+                a_hwnd = self._app_hwnd
+            try:
+                if not self._api.is_window(g_hwnd):
+                    self.disable(restore_game=False, restore_app=True, reason="game_closed")
+                    break
+                if not self._api.is_window(a_hwnd):
+                    self.disable(restore_game=True, restore_app=False, reason="app_closed")
+                    break
+                want_top = self._should_be_topmost(a_hwnd, g_hwnd)
+                with self._lock:
+                    if not self._active or self._game_hwnd != g_hwnd or self._app_hwnd != a_hwnd:
+                        break
+                    self._set_topmost_locked(g_hwnd, want_top)
+            except Exception:
+                pass
+
+    def shutdown(self) -> None:
+        try:
+            self.disable()
+        except Exception:
+            pass

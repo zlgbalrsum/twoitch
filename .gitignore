@@ -1,0 +1,15 @@
+logs/*.md
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
+.env
+desktop.ini
+secrets.json
+config.json
+*.pem
+*.key
+themes/custom.css
+.DS_Store
+Thumbs.db
+dist/

@@ -1,0 +1,1205 @@
+"""OpenAI 호환 / Gemini 네이티브 / Vertex AI(SA) LLM 클라이언트, 시크릿 마스킹, 응답 파서."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any, Iterable
+import urllib.parse
+
+import requests
+
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
+_GOOG_KEY_HDR_RE = re.compile(r"(x-goog-api-key\s*[:=]\s*)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
+_XI_KEY_HDR_RE = re.compile(r"(xi-api-key\s*[:=]\s*)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
+_KEY_QUERY_RE = re.compile(r"([?&](?:api_?key|key|token)=)[^&\s'\"]+", re.IGNORECASE)
+_PEM_RE = re.compile(
+    "-----" + "BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?" + "-----" + "END " + r"[A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_LINE_SPEAKER_RE = re.compile(r"^\s*([^:\n：]{1,28}?)\s*[:：]\s*(.+?)\s*$")
+_HIST_SPEAKER_TAG_RE = re.compile(r"^\s*(?:\[[^\]]{1,24}\]\s*)+")
+_HIST_LEADING_EMOJI_RE = re.compile(r"^[\s\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D]+")
+
+_OPENAI_COMPANION_TTS_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "companion_reply",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "messages": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "speaker": {"type": "string"},
+                            "text": {"type": "string"},
+                            "tts": {"type": "string"},
+                        },
+                        "required": ["speaker", "text", "tts"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["messages"],
+            "additionalProperties": False,
+        },
+    },
+}
+_GEMINI_COMPANION_TTS_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "messages": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "speaker": {"type": "STRING"},
+                    "text": {"type": "STRING"},
+                    "tts": {"type": "STRING"},
+                },
+                "required": ["speaker", "text", "tts"],
+            },
+        }
+    },
+    "required": ["messages"],
+}
+
+_VERTEX_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+_THINKING_LIMIT_MSG = (
+    "사고(추론) 토큰으로 최대 출력(max_tokens)을 모두 써서 본문이 비었습니다. "
+    "설정에서 최대 출력 토큰을 늘려 주세요 (예: 4096~8192)."
+)
+_GEMINI_SAFETY_REASONS = {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}
+
+_MAX_COMPLETION_RE = re.compile(r"^(?:gpt-(?:[5-9]|\d{2,})|o[1-9])")
+_GPT_VISION_RE = re.compile(r"^gpt-(?:4o|4\.1|4-turbo|4-vision|[5-9]|\d{2,})")
+_NON_CHAT_MODEL_TOKENS = (
+    "embedding",
+    "whisper",
+    "tts",
+    "dall-e",
+    "moderation",
+    "realtime",
+    "transcribe",
+    "babbage",
+    "davinci",
+    "audio",
+)
+_CHAT_MODEL_PRIORITY = (
+    "gpt-6",
+    "gpt-5",
+    "gemini-4",
+    "gemini-3",
+    "claude-5",
+    "claude-4",
+    "o4",
+    "o3",
+    "gpt-4.1",
+    "gpt-4o",
+    "gemini-2.5",
+)
+_NON_VISION_TOKENS = (
+    "o1-mini",
+    "o1-preview",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "deepseek-r1",
+    "deepseek-v3",
+    "embedding",
+    "gpt-3.5",
+    "babbage",
+    "davinci",
+    "whisper",
+    "tts",
+    "moderation",
+)
+_VISION_PREFIXES = (
+    "o3",
+    "o4",
+    "gemini-",
+    "claude-3",
+    "claude-4",
+    "claude-5",
+    "claude-sonnet",
+    "claude-opus",
+    "claude-haiku",
+    "grok-",
+    "llama-4",
+)
+_VERTEX_PRESET_MODELS: tuple[dict[str, Any], ...] = (
+    {"id": "gemini-4-carbon", "label": "gemini-4-carbon", "vision": True},
+    {"id": "gemini-4-hydrogen", "label": "gemini-4-hydrogen", "vision": True},
+    {"id": "gemini-4-neon", "label": "gemini-4-neon", "vision": True},
+    {"id": "gemini-3.8-flash", "label": "gemini-3.8-flash", "vision": True},
+    {"id": "gemini-3.1-pro", "label": "gemini-3.1-pro", "vision": True},
+    {"id": "gemini-3.5-flash-lite", "label": "gemini-3.5-flash-lite", "vision": True},
+    {"id": "gemini-2.5-flash", "label": "gemini-2.5-flash", "vision": True},
+)
+
+
+def _uses_max_completion_tokens(model: str) -> bool:
+    """OpenAI 추론/신세대 계열(gpt-5+/o1~o9) 여부를 판별합니다."""
+    seg = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    return bool(_MAX_COMPLETION_RE.match(seg))
+
+
+def _infer_vision(model_id: str) -> bool | None:
+    seg = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    if not seg:
+        return None
+    if any(tok in seg for tok in _NON_VISION_TOKENS):
+        return False
+    if _GPT_VISION_RE.match(seg) or seg.startswith(_VISION_PREFIXES) or "-vl" in seg or "vision" in seg:
+        return True
+    return None
+
+
+def _is_excluded_openai_model(model_id: str) -> bool:
+    low = str(model_id or "").strip().lower()
+    return any(tok in low for tok in _NON_CHAT_MODEL_TOKENS)
+
+
+def _model_sort_key(item: dict[str, Any]) -> tuple[int, str]:
+    mid = str(item.get("id") or "").strip().lower()
+    seg = mid.rsplit("/", 1)[-1]
+    for idx, pref in enumerate(_CHAT_MODEL_PRIORITY):
+        if seg.startswith(pref):
+            return (idx, mid)
+    return (50, mid)
+_DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
+_CREATE_NO_WINDOW = 0x08000000
+
+_NODE_RS256_SCRIPT = (
+    "const fs=require('fs'),c=require('crypto');"
+    "const p=JSON.parse(fs.readFileSync(0,'utf8'));"
+    "process.stdout.write(c.sign('RSA-SHA256',Buffer.from(p.data,'utf8'),p.key).toString('base64url'));"
+)
+
+_token_cache_lock = threading.Lock()
+_token_cache: dict[str, tuple[str, float]] = {}
+
+
+class LLMError(RuntimeError):
+    """마스킹된 LLM 호출 오류."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def clear_token_cache() -> None:
+    """메모리에 캐시된 OAuth2 액세스 토큰을 모두 비웁니다."""
+    with _token_cache_lock:
+        _token_cache.clear()
+
+
+def get_cached_tokens() -> list[str]:
+    """마스킹용으로 현재 메모리에 캐시된 액세스 토큰 목록을 반환합니다."""
+    with _token_cache_lock:
+        return [tok for tok, _exp in _token_cache.values() if tok]
+
+
+def redact(text: str, secrets: Iterable[str] | None = None) -> str:
+    """에러·로그 문자열에서 API 키·프라이빗 키·토큰 원문, 앞/뒤 조각, 인증 헤더를 제거합니다."""
+    out = str(text or "")
+    if not out:
+        return ""
+    out = _PEM_RE.sub("[REDACTED_PRIVATE_KEY]", out)
+    tokens: list[str] = list(get_cached_tokens())
+    if secrets:
+        for sec in secrets:
+            s = str(sec or "").strip()
+            if not s:
+                continue
+            tokens.append(s)
+            if "\n" in s:
+                # 멀티라인 PEM 키의 개별 본문 줄도 부분 노출 방지
+                for ln in s.splitlines():
+                    part = ln.strip()
+                    if len(part) >= 12 and not part.startswith("-----"):
+                        tokens.append(part)
+                continue
+            quoted = urllib.parse.quote(s, safe="")
+            if quoted != s:
+                tokens.append(quoted)
+            if len(s) >= 16:
+                tokens.append(s[:12])
+                tokens.append(s[-12:])
+            if len(s) >= 8:
+                tokens.append(s[:8])
+                tokens.append(s[-8:])
+    # 긴 문자열부터 치환
+    for tok in sorted(set(tokens), key=len, reverse=True):
+        if tok and tok in out:
+            out = out.replace(tok, "[REDACTED]")
+    out = _BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _GOOG_KEY_HDR_RE.sub(r"\1[REDACTED]", out)
+    out = _XI_KEY_HDR_RE.sub(r"\1[REDACTED]", out)
+    out = _KEY_QUERY_RE.sub(r"\1[REDACTED]", out)
+    return out
+
+
+def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]:
+    items: Any = None
+    if isinstance(obj, dict):
+        if isinstance(obj.get("messages"), list):
+            items = obj["messages"]
+        elif isinstance(obj.get("text"), str):
+            items = [obj]
+    elif isinstance(obj, list):
+        items = obj
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, str]] = []
+    for item in items:
+        if isinstance(item, dict):
+            speaker = str(item.get("speaker") or item.get("name") or default_speaker).strip() or default_speaker
+            text = str(item.get("text") or item.get("content") or item.get("message") or "").strip()
+            if text:
+                entry: dict[str, str] = {"speaker": speaker[:40], "text": text}
+                if isinstance(item.get("tts"), str):
+                    tts_text = item["tts"].strip()[:600]
+                    if tts_text:
+                        entry["tts"] = tts_text
+                result.append(entry)
+        elif isinstance(item, str) and item.strip():
+            result.append({"speaker": default_speaker, "text": item.strip()})
+    return result
+
+
+def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[dict[str, str]]:
+    """모델 응답에서 [{speaker, text}] 목록을 추출합니다."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return []
+
+    candidates: list[str] = [text]
+    for m in _FENCE_RE.finditer(text):
+        inner = m.group(1).strip()
+        if inner:
+            candidates.insert(0, inner)
+
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            parsed = _coerce_message_list(obj, default_speaker)
+            if parsed or (isinstance(obj, dict) and isinstance(obj.get("messages"), list)):
+                return parsed
+        except Exception:
+            pass
+        # 앞뒤 잡설이 붙은 경우 첫 { ~ 마지막 } 시도
+        lb = cand.find("{")
+        rb = cand.rfind("}")
+        if lb != -1 and rb > lb:
+            try:
+                obj = json.loads(cand[lb : rb + 1])
+                parsed = _coerce_message_list(obj, default_speaker)
+                if parsed or (isinstance(obj, dict) and isinstance(obj.get("messages"), list)):
+                    return parsed
+            except Exception:
+                pass
+
+    # 코드블록 껍질 제거 후 줄 단위 "화자: 대사" 폴백
+    plain = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+    if not plain:
+        return []
+
+    line_msgs: list[dict[str, str]] = []
+    for raw_line in plain.splitlines():
+        line = raw_line.strip().lstrip("-*•").strip()
+        if not line or line in ("{", "}", "[", "]"):
+            continue
+        m = _LINE_SPEAKER_RE.match(line)
+        if m:
+            spk = m.group(1).strip().strip('"').strip("'")
+            body = m.group(2).strip().strip('"').strip("'")
+            if spk and body and spk.lower() not in ("http", "https", "speaker", "text", "messages") and "{" not in spk and not spk.startswith("["):
+                line_msgs.append({"speaker": spk[:40], "text": body})
+                continue
+        line_msgs.append({"speaker": default_speaker, "text": line})
+
+    if line_msgs:
+        return line_msgs
+    return [{"speaker": default_speaker, "text": plain}]
+
+
+def _extract_error_from_dict(data: dict[str, Any]) -> str:
+    err = data.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("status") or ""
+        if msg:
+            return str(msg)[:240]
+    elif isinstance(err, str) and err:
+        return err[:240]
+    msg = data.get("message") or data.get("detail")
+    if msg:
+        return str(msg)[:240]
+    return ""
+
+
+def _extract_error_detail(resp: requests.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            data = data[0]
+        if isinstance(data, dict):
+            msg = _extract_error_from_dict(data)
+            if msg:
+                return msg
+    except Exception:
+        pass
+    body = (resp.text or "").strip().replace("\r", " ").replace("\n", " ")
+    return body[:200] if body else (resp.reason or "요청 오류")
+
+
+def _parse_retry_after(resp: requests.Response, attempt: int) -> float:
+    default_wait = min(8.0, 2.0 * (2**attempt))
+    hdrs = getattr(resp, "headers", None)
+    raw = hdrs.get("retry-after") if hasattr(hdrs, "get") else None
+    if raw is None and hasattr(hdrs, "get"):
+        raw = hdrs.get("Retry-After")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val >= 0:
+            return min(8.0, val)
+    elif isinstance(raw, str):
+        try:
+            val = float(raw.strip())
+            if val >= 0:
+                return min(8.0, val)
+        except ValueError:
+            pass
+    return default_wait
+
+
+def _extract_openai_parts(content: Any) -> tuple[str, bool]:
+    if isinstance(content, str):
+        return content, False
+    if isinstance(content, list):
+        parts: list[str] = []
+        has_reasoning = False
+        for p in content:
+            if isinstance(p, dict):
+                ptype = str(p.get("type") or "").strip().lower()
+                if ptype == "reasoning" or p.get("thought") is True:
+                    has_reasoning = True
+                    continue
+                if ptype in ("text", "output_text") and isinstance(p.get("text"), str):
+                    parts.append(p["text"])
+            elif isinstance(p, str):
+                parts.append(p)
+        return "".join(parts), has_reasoning
+    return "", False
+
+
+def _raise_empty_openai(finish_reason: Any, has_reasoning: bool) -> None:
+    fr = str(finish_reason or "").strip()
+    if fr == "content_filter":
+        raise LLMError("안전 필터로 응답이 차단되었습니다 (content_filter).")
+    if has_reasoning or fr in ("length", "max_tokens", "MAX_TOKENS"):
+        raise LLMError(_THINKING_LIMIT_MSG)
+    raise LLMError(f"AI 응답 본문이 비어 있습니다 (finish_reason={fr or 'unknown'}).")
+
+
+def _extract_openai_text(data: dict[str, Any]) -> str:
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        if isinstance(data.get("candidates"), list):
+            return _extract_gemini_text(data)
+        if data.get("error") is not None:
+            err_msg = _extract_error_from_dict(data)
+            if err_msg:
+                raise LLMError(f"API 오류 응답: {err_msg}")
+        top_keys = ", ".join(str(k) for k in list(data.keys())[:8]) or "없음"
+        raise LLMError(f"응답에 choices가 비어 있습니다 (keys={top_keys}).")
+    choice0 = choices[0] if isinstance(choices[0], dict) else {}
+    finish_reason = choice0.get("finish_reason")
+    msg = choice0.get("message")
+    if not isinstance(msg, dict):
+        raise LLMError("응답 메시지 형식이 올바르지 않습니다.")
+    text, has_list_reasoning = _extract_openai_parts(msg.get("content"))
+    has_reasoning = has_list_reasoning or bool(msg.get("reasoning_content") or msg.get("reasoning"))
+    if not text.strip():
+        _raise_empty_openai(finish_reason, has_reasoning)
+    return text
+
+
+def _extract_gemini_text(data: dict[str, Any]) -> str:
+    cands = data.get("candidates")
+    if not isinstance(cands, list) or not cands:
+        block = (data.get("promptFeedback") or {}).get("blockReason") if isinstance(data, dict) else None
+        if block:
+            raise LLMError(f"안전 필터로 응답이 차단되었습니다 ({block}).")
+        raise LLMError("응답에 candidates가 비어 있습니다.")
+    cand0 = cands[0] if isinstance(cands[0], dict) else {}
+    finish = str(cand0.get("finishReason") or "").strip()
+    content = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+    raw_parts = content.get("parts")
+    parts = raw_parts if isinstance(raw_parts, list) else []
+    texts: list[str] = []
+    has_thought = False
+    for p in parts:
+        if isinstance(p, dict):
+            if p.get("thought"):
+                has_thought = True
+                continue
+            if isinstance(p.get("text"), str):
+                texts.append(p["text"])
+    joined = "".join(texts)
+    if not joined.strip():
+        if finish in _GEMINI_SAFETY_REASONS:
+            raise LLMError(f"안전 필터로 응답이 차단되었습니다 ({finish}).")
+        if has_thought or finish == "MAX_TOKENS":
+            raise LLMError(_THINKING_LIMIT_MSG)
+        raise LLMError(f"AI 응답 본문이 비어 있습니다 ({finish or 'unknown'}).")
+    return joined
+
+
+def _parse_sse_openai_text(raw_text: str) -> str | None:
+    """SSE(text/event-stream) 응답에서 choices[0].delta.content를 복원합니다."""
+    if not raw_text:
+        return None
+    chunks: list[str] = []
+    parsed_any = False
+    finish_reason: Any = None
+    has_reasoning = False
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload:
+            continue
+        if payload == "[DONE]":
+            parsed_any = True
+            break
+        try:
+            obj = json.loads(payload)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        parsed_any = True
+        choices = obj.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            c0 = choices[0]
+            if c0.get("finish_reason") is not None:
+                finish_reason = c0.get("finish_reason")
+            delta = c0.get("delta")
+            if isinstance(delta, dict):
+                if delta.get("reasoning_content") or delta.get("reasoning"):
+                    has_reasoning = True
+                part_txt, list_rsn = _extract_openai_parts(delta.get("content"))
+                if list_rsn:
+                    has_reasoning = True
+                if part_txt:
+                    chunks.append(part_txt)
+        elif isinstance(obj.get("candidates"), list) and obj["candidates"]:
+            cand0 = obj["candidates"][0] if isinstance(obj["candidates"][0], dict) else {}
+            if cand0.get("finishReason"):
+                finish_reason = cand0.get("finishReason")
+            parts = (cand0.get("content") or {}).get("parts") if isinstance(cand0.get("content"), dict) else None
+            if isinstance(parts, list):
+                for p in parts:
+                    if isinstance(p, dict):
+                        if p.get("thought"):
+                            has_reasoning = True
+                        elif isinstance(p.get("text"), str):
+                            chunks.append(p["text"])
+    if not parsed_any:
+        return None
+    joined = "".join(chunks)
+    if not joined.strip():
+        _raise_empty_openai(finish_reason, has_reasoning)
+    return joined
+
+
+def _format_history_text(item: dict[str, Any]) -> str:
+    role = item.get("role", "")
+    text = str(item.get("text") or item.get("content") or "").strip()
+    if not text:
+        return ""
+    if role == "assistant":
+        raw_spk = str(item.get("speaker") or "").strip()
+        spk = _HIST_LEADING_EMOJI_RE.sub("", _HIST_SPEAKER_TAG_RE.sub("", raw_spk)).strip() or raw_spk
+        if spk:
+            return f"{spk}: {text}"
+    return text
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+_NODE_MISSING_MSG = (
+    "Vertex 서비스 계정 직접 서명에는 Node.js 설치가 필요합니다. "
+    "Cloudflare 중계서버를 쓰시면 OpenAI 호환 또는 Gemini 공식 탭을 이용하세요."
+)
+
+
+def sign_rs256_via_node(private_key: str, signing_input: str, timeout: int = 10) -> str:
+    """Node.js crypto.sign(RSA-SHA256)으로 서명합니다. 키는 stdin으로만 전달합니다."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise LLMError(_NODE_MISSING_MSG)
+    payload = json.dumps({"key": private_key, "data": signing_input}).encode("utf-8")
+    kwargs: dict[str, Any] = {
+        "input": payload,
+        "capture_output": True,
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run([node_bin, "-e", _NODE_RS256_SCRIPT], **kwargs)
+    except FileNotFoundError as exc:
+        raise LLMError(_NODE_MISSING_MSG) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LLMError("Vertex AI 서비스 계정 서명 시간이 초과되었습니다.") from exc
+    except OSError as exc:
+        raise LLMError(redact(f"Vertex AI 서명 프로세스 실행 실패: {exc}", [private_key])) from exc
+
+    if proc.returncode != 0:
+        err_out = proc.stderr.decode("utf-8", errors="replace").strip()
+        short = redact(err_out, [private_key])[:200]
+        raise LLMError(f"Vertex AI RS256 서명에 실패했습니다: {short or '알 수 없는 오류'}")
+
+    sig = proc.stdout.decode("ascii", errors="strict").strip()
+    if not sig:
+        raise LLMError("Vertex AI RS256 서명 결과가 비어 있습니다.")
+    return sig
+
+
+def get_vertex_access_token(sa: dict[str, Any], timeout: int = 15) -> str:
+    """서비스 계정 JWT로 OAuth2 액세스 토큰을 발급하고 메모리에만 캐시합니다."""
+    if not isinstance(sa, dict):
+        raise LLMError("Vertex AI 서비스 계정 정보가 올바르지 않습니다.")
+    client_email = str(sa.get("client_email") or "").strip()
+    private_key = str(sa.get("private_key") or "").strip()
+    token_uri = str(sa.get("token_uri") or _DEFAULT_TOKEN_URI).strip() or _DEFAULT_TOKEN_URI
+    private_key_id = str(sa.get("private_key_id") or "").strip()
+    if not client_email or not private_key:
+        raise LLMError("Vertex AI 서비스 계정에 client_email 또는 private_key가 없습니다.")
+
+    cache_key = hashlib.sha256(
+        f"{client_email}|{token_uri}|{private_key[:64]}|{private_key[-64:]}".encode("utf-8")
+    ).hexdigest()
+    now_mono = time.monotonic()
+    with _token_cache_lock:
+        cached = _token_cache.get(cache_key)
+        if cached is not None and now_mono < cached[1]:
+            return cached[0]
+
+    now_epoch = int(time.time())
+    header: dict[str, Any] = {"alg": "RS256", "typ": "JWT"}
+    if private_key_id:
+        header["kid"] = private_key_id
+    claims: dict[str, Any] = {
+        "iss": client_email,
+        "scope": _VERTEX_SCOPE,
+        "aud": token_uri,
+        "iat": now_epoch,
+        "exp": now_epoch + 3600,
+    }
+    signing_input = (
+        _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+        + "."
+        + _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    )
+    signature = sign_rs256_via_node(private_key, signing_input, timeout=10)
+    assertion = f"{signing_input}.{signature}"
+    secrets = [private_key, client_email, assertion]
+
+    try:
+        resp = requests.post(
+            token_uri,
+            data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": assertion,
+            },
+            timeout=timeout,
+        )
+    except requests.Timeout as exc:
+        raise LLMError(f"Vertex OAuth2 토큰 요청 시간이 초과되었습니다 ({timeout}초).") from exc
+    except requests.RequestException as exc:
+        raise LLMError(redact(f"Vertex OAuth2 토큰 네트워크 오류: {exc}", secrets)) from exc
+
+    if resp.status_code >= 400:
+        detail_msg = redact(_extract_error_detail(resp), secrets)
+        raise LLMError(f"Vertex OAuth2 토큰 오류 (HTTP {resp.status_code}): {detail_msg}", status_code=resp.status_code)
+
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise LLMError("Vertex OAuth2 응답을 JSON으로 해석하지 못했습니다.") from exc
+
+    token = str(data.get("access_token") or "").strip() if isinstance(data, dict) else ""
+    if not token:
+        raise LLMError("Vertex OAuth2 응답에 access_token이 없습니다.")
+    try:
+        expires_in = int(data.get("expires_in", 3600))
+    except (TypeError, ValueError):
+        expires_in = 3600
+    ttl = max(30, expires_in - 120)
+    with _token_cache_lock:
+        _token_cache[cache_key] = (token, time.monotonic() + ttl)
+    return token
+
+
+def build_vertex_url(cfg: dict[str, Any], project_id: str = "") -> str:
+    """Vertex AI 공식 엔드포인트 또는 커스텀 중계 URL을 생성합니다."""
+    model = str(cfg.get("vertex_model") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    region = str(cfg.get("vertex_region") or "global").strip() or "global"
+    proj = (str(project_id or "").strip() or str(cfg.get("vertex_project_id") or "").strip())
+    base = str(cfg.get("vertex_base_url") or "").strip()
+
+    mod_q = urllib.parse.quote(model, safe="")
+    reg_q = urllib.parse.quote(region, safe="")
+    proj_q = urllib.parse.quote(proj, safe="") if proj else ""
+
+    if base:
+        url = (
+            base.replace("{model}", mod_q)
+            .replace("{project}", proj_q)
+            .replace("{region}", reg_q)
+            .strip()
+        )
+        if not url.endswith(":generateContent"):
+            url = f"{url.rstrip('/')}/models/{mod_q}:generateContent"
+        return url
+
+    if not proj:
+        raise LLMError("Vertex AI 프로젝트 ID(vertex_project_id)가 설정되어 있지 않습니다.")
+    if region == "global":
+        return f"https://aiplatform.googleapis.com/v1/projects/{proj_q}/locations/global/publishers/google/models/{mod_q}:generateContent"
+    return f"https://{reg_q}-aiplatform.googleapis.com/v1/projects/{proj_q}/locations/{reg_q}/publishers/google/models/{mod_q}:generateContent"
+
+
+def _build_gemini_payload(
+    system_prompt: str,
+    hist: list[dict[str, Any]],
+    user_text: str,
+    b64_img: str | None,
+    temperature: float,
+    max_tokens: int,
+    json_mode: bool = True,
+    top_p: float | None = None,
+    response_schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """AI Studio / Vertex AI / Workers 중계 공통 camelCase 요청 본문."""
+    contents: list[dict[str, Any]] = []
+    for h in hist:
+        role_raw = h.get("role")
+        if role_raw not in ("user", "assistant"):
+            continue
+        htxt = _format_history_text(h)
+        if not htxt:
+            continue
+        g_role = "model" if role_raw == "assistant" else "user"
+        if contents and contents[-1]["role"] == g_role:
+            contents[-1]["parts"].append({"text": htxt})
+        else:
+            contents.append({"role": g_role, "parts": [{"text": htxt}]})
+
+    last_parts: list[dict[str, Any]] = [{"text": user_text}]
+    if b64_img is not None:
+        last_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64_img}})
+    if contents and contents[-1]["role"] == "user":
+        contents[-1]["parts"].extend(last_parts)
+    else:
+        contents.append({"role": "user", "parts": last_parts})
+
+    gen_cfg: dict[str, Any] = {
+        "temperature": temperature,
+        "maxOutputTokens": max_tokens,
+    }
+    if top_p is not None:
+        gen_cfg["topP"] = top_p
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
+        if response_schema is not None:
+            gen_cfg["responseSchema"] = response_schema
+    return {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": contents,
+        "generationConfig": gen_cfg,
+    }
+
+
+def call_llm(
+    cfg: dict[str, Any],
+    api_key: str,
+    system_prompt: str,
+    history: list[dict[str, Any]] | None,
+    user_text: str,
+    image_jpeg: bytes | None = None,
+    max_tokens: int | None = None,
+    timeout: int = 90,
+    vertex_sa: dict[str, Any] | None = None,
+    vertex_proxy_key: str = "",
+    json_mode: bool = True,
+    max_retries: int = 2,
+    _is_test: bool = False,
+    tts_required: bool = False,
+    tts_lang: str = "",
+    output_lang: str = "",
+    openai_response_format: dict[str, Any] | None = None,
+    gemini_response_schema: dict[str, Any] | None = None,
+) -> str:
+    """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다."""
+    provider = str(cfg.get("provider") or "openai_compat").strip()
+    key = str(api_key or "").strip()
+    proxy_key = str(vertex_proxy_key or "").strip()
+
+    secrets: list[str] = []
+    if key:
+        secrets.append(key)
+    if proxy_key:
+        secrets.append(proxy_key)
+    if isinstance(vertex_sa, dict):
+        for f in ("private_key", "client_email"):
+            if vertex_sa.get(f):
+                secrets.append(str(vertex_sa[f]))
+
+    temp = float(cfg.get("temperature", 0.85))
+    raw_top_p = cfg.get("top_p", None)
+    top_p: float | None = None
+    if raw_top_p is not None and not isinstance(raw_top_p, bool) and str(raw_top_p).strip() != "":
+        try:
+            tp_val = float(raw_top_p)
+            if tp_val == tp_val:
+                top_p = round(max(0.0, min(1.0, tp_val)), 4)
+        except (TypeError, ValueError):
+            top_p = None
+    reasoning_effort = str(cfg.get("reasoning_effort") or "").strip().lower()
+    if reasoning_effort not in ("minimal", "low", "medium", "high"):
+        reasoning_effort = ""
+    mtok = int(max_tokens if max_tokens is not None else cfg.get("max_tokens", 4096))
+    hist = history or []
+    u_text = str(user_text or "").strip() or "React to the current game screen."
+    if tts_required:
+        norm_tl = str(tts_lang or "").strip().lower()
+        norm_ol = str(output_lang or "").strip().lower()
+        if norm_tl == "ja" and norm_ol == "ko":
+            u_text += (
+                '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}]}. '
+                '"text" MUST be Korean; "tts" MUST be natural spoken Japanese (no Hangul, no stickers/emojis).]'
+            )
+        elif norm_tl == "ja":
+            u_text += (
+                '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}]}. '
+                'Include natural spoken Japanese in "tts" for every message.]'
+            )
+        elif norm_tl in ("ko", "en"):
+            tl_name = "Korean" if norm_tl == "ko" else "English"
+            u_text += (
+                '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}]}. '
+                f'Include natural spoken {tl_name} in "tts" for every message.]'
+            )
+        else:
+            u_text += '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}]} with a "tts" field for every message.]'
+    b64_img = base64.b64encode(image_jpeg).decode("ascii") if image_jpeg else None
+
+    if provider == "vertex_sa":
+        if not isinstance(vertex_sa, dict) or not vertex_sa.get("private_key"):
+            raise LLMError("Vertex AI 서비스 계정 JSON이 설정되어 있지 않습니다.")
+        proj = str(cfg.get("vertex_project_id") or vertex_sa.get("project_id") or "").strip()
+        url = build_vertex_url(cfg, project_id=proj)
+        access_token = get_vertex_access_token(vertex_sa, timeout=min(20, timeout))
+        secrets.append(access_token)
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        }
+        if proxy_key:
+            headers["x-goog-api-key"] = proxy_key
+        payload = _build_gemini_payload(system_prompt, hist, u_text, b64_img, temp, mtok, json_mode=json_mode, top_p=top_p)
+    elif provider == "gemini_native":
+        if not key:
+            raise LLMError("API 키가 설정되어 있지 않습니다.")
+        base = str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+        model = str(cfg.get("gemini_model") or "gemini-2.5-flash").strip()
+        mod_q = urllib.parse.quote(model, safe="")
+        url = base.replace("{model}", mod_q)
+        if not url.endswith(":generateContent"):
+            url = f"{url}/models/{mod_q}:generateContent"
+        headers = {
+            "x-goog-api-key": key,
+            "Content-Type": "application/json",
+        }
+        payload = _build_gemini_payload(system_prompt, hist, u_text, b64_img, temp, mtok, json_mode=json_mode, top_p=top_p)
+    else:
+        if not key:
+            raise LLMError("API 키가 설정되어 있지 않습니다.")
+        base = str(cfg.get("openai_base_url") or "https://api.openai.com/v1").strip().rstrip("/")
+        url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        model = str(cfg.get("openai_model") or "gpt-4o-mini").strip()
+        detail = str(cfg.get("openai_detail") or "auto").strip()
+        if detail not in ("auto", "low", "high"):
+            detail = "auto"
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for h in hist:
+            role_raw = h.get("role")
+            if role_raw not in ("user", "assistant"):
+                continue
+            htxt = _format_history_text(h)
+            if not htxt:
+                continue
+            messages.append({"role": role_raw, "content": htxt})
+
+        if b64_img is not None:
+            user_content: Any = [
+                {"type": "text", "text": u_text},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}", "detail": detail}},
+            ]
+        else:
+            user_content = u_text
+        messages.append({"role": "user", "content": user_content})
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+        }
+        if _uses_max_completion_tokens(model):
+            payload["max_completion_tokens"] = mtok
+        else:
+            payload["max_tokens"] = mtok
+            payload["temperature"] = temp
+            if top_p is not None:
+                payload["top_p"] = top_p
+        if reasoning_effort and not _is_test:
+            payload["reasoning_effort"] = reasoning_effort
+
+    payload_variants: list[dict[str, Any]] = []
+    if provider in ("gemini_native", "vertex_sa"):
+        gem_schema = gemini_response_schema if gemini_response_schema is not None else (
+            _GEMINI_COMPANION_TTS_SCHEMA if (json_mode and tts_required) else None
+        )
+        if json_mode and gem_schema is not None:
+            p_schema = json.loads(json.dumps(payload))
+            p_schema["generationConfig"]["responseSchema"] = gem_schema
+            payload_variants = [p_schema, payload]
+        else:
+            payload_variants = [payload]
+    else:
+        oa_fmt = openai_response_format if openai_response_format is not None else (
+            _OPENAI_COMPANION_TTS_SCHEMA if (json_mode and tts_required) else None
+        )
+        if json_mode and oa_fmt is not None:
+            p_schema = dict(payload)
+            p_schema["response_format"] = oa_fmt
+            if oa_fmt.get("type") == "json_schema":
+                p_obj = dict(payload)
+                p_obj["response_format"] = {"type": "json_object"}
+                payload_variants = [p_schema, p_obj, dict(payload)]
+            else:
+                payload_variants = [p_schema, dict(payload)]
+        else:
+            payload_variants = [payload]
+
+    retries = max(0, int(max_retries))
+    resp: requests.Response | None = None
+    for v_idx, active_payload in enumerate(payload_variants):
+        for attempt in range(retries + 1):
+            try:
+                resp = requests.post(url, headers=headers, json=active_payload, timeout=timeout)
+            except requests.Timeout as exc:
+                raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
+            except requests.RequestException as exc:
+                raise LLMError(redact(f"API 네트워크 오류: {exc}", secrets)) from exc
+            if resp.status_code in (429, 503) and attempt < retries:
+                time.sleep(_parse_retry_after(resp, attempt))
+                continue
+            break
+        assert resp is not None
+        if resp.status_code in (400, 422) and v_idx + 1 < len(payload_variants):
+            continue
+        break
+    assert resp is not None
+
+    if resp.status_code >= 400:
+        detail_msg = redact(_extract_error_detail(resp), secrets)
+        if resp.status_code == 429:
+            raise LLMError(
+                f"AI 서버 요청이 일시적으로 많거나 한도에 도달했어요 (HTTP 429). 잠시 후 다시 시도하거나 프롬프트를 '요약'으로 낮추고 모델을 바꿔 보세요. ({detail_msg})",
+                status_code=429,
+            )
+        if resp.status_code == 503:
+            raise LLMError(
+                f"AI 서버가 일시적으로 혼잡해요 (HTTP 503). 잠시 후 다시 시도해 주세요. ({detail_msg})",
+                status_code=503,
+            )
+        raise LLMError(f"HTTP {resp.status_code}: {detail_msg}", status_code=resp.status_code)
+
+    try:
+        data = resp.json()
+    except Exception as exc:
+        hdrs = getattr(resp, "headers", None)
+        raw_ct = hdrs.get("content-type", "") if hasattr(hdrs, "get") else ""
+        ctype = raw_ct.strip() if isinstance(raw_ct, str) else ""
+        raw_body = resp.text if isinstance(getattr(resp, "text", None), str) else ""
+        if "text/event-stream" in ctype.lower() or raw_body.lstrip().startswith("data:"):
+            try:
+                sse_text = _parse_sse_openai_text(raw_body)
+            except LLMError as sse_exc:
+                raise LLMError(redact(str(sse_exc), secrets), status_code=resp.status_code) from sse_exc
+            if sse_text is not None:
+                return sse_text
+        ct_note = f" (Content-Type: {ctype.split(';', 1)[0]})" if ctype else ""
+        raise LLMError(f"API 응답을 JSON으로 해석하지 못했습니다{ct_note}.") from exc
+
+    if not isinstance(data, dict):
+        raise LLMError("API 응답 형식이 올바르지 않습니다.")
+
+    try:
+        if provider in ("gemini_native", "vertex_sa"):
+            return _extract_gemini_text(data)
+        return _extract_openai_text(data)
+    except LLMError as exc:
+        raise LLMError(redact(str(exc), secrets), status_code=resp.status_code) from exc
+
+
+def test_connection(
+    cfg: dict[str, Any],
+    api_key: str = "",
+    vertex_sa: dict[str, Any] | None = None,
+    vertex_proxy_key: str = "",
+) -> dict[str, Any]:
+    """이미지 없이 소량 토큰(512)으로 API 연결을 1회 시험합니다."""
+    t0 = time.monotonic()
+    provider = str(cfg.get("provider") or "openai_compat").strip()
+    key = str(api_key or "").strip()
+    secrets: list[str] = [s for s in (key, vertex_proxy_key) if s]
+    if isinstance(vertex_sa, dict):
+        for f in ("private_key", "client_email"):
+            if vertex_sa.get(f):
+                secrets.append(str(vertex_sa[f]))
+
+    if provider == "vertex_sa":
+        if not isinstance(vertex_sa, dict) or not vertex_sa.get("private_key"):
+            return {"ok": False, "latency_ms": 0, "reply": "", "error": "Vertex AI 서비스 계정 JSON이 등록되어 있지 않습니다."}
+    elif not key:
+        return {"ok": False, "latency_ms": 0, "reply": "", "error": "API 키가 입력되어 있지 않습니다."}
+
+    try:
+        reply = call_llm(
+            cfg=cfg,
+            api_key=key,
+            system_prompt="Reply strictly with OK.",
+            history=[],
+            user_text="Reply with OK",
+            image_jpeg=None,
+            max_tokens=512,
+            timeout=45,
+            vertex_sa=vertex_sa,
+            vertex_proxy_key=vertex_proxy_key,
+            json_mode=False,
+            max_retries=1,
+            _is_test=True,
+        )
+        ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": True, "latency_ms": ms, "reply": redact(reply.strip()[:80], secrets), "error": ""}
+    except Exception as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        msg = redact(str(exc), secrets)
+        if _THINKING_LIMIT_MSG in msg or "사고(추론) 토큰으로" in msg:
+            msg = "연결은 되었지만 응답 토큰이 부족했습니다. 사고(추론) 모델은 설정에서 최대 출력 토큰을 늘려 주세요 (예: 4096~8192)."
+        return {"ok": False, "latency_ms": ms, "reply": "", "error": msg}
+
+
+def _parse_openai_models_payload(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, dict) and isinstance(data.get("data"), list):
+        raw_items = data["data"]
+    elif isinstance(data, list):
+        raw_items = data
+    else:
+        return []
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for entry in raw_items:
+        if isinstance(entry, dict):
+            mid = str(entry.get("id") or "").strip()
+        elif isinstance(entry, str):
+            mid = entry.strip()
+        else:
+            continue
+        if not mid or mid in seen or _is_excluded_openai_model(mid):
+            continue
+        seen.add(mid)
+        items.append({"id": mid, "label": mid, "vision": _infer_vision(mid)})
+    items.sort(key=_model_sort_key)
+    return items
+
+
+def _parse_gemini_models_payload(data: Any) -> list[dict[str, Any]]:
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        return []
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for entry in data["models"]:
+        if not isinstance(entry, dict):
+            continue
+        methods = entry.get("supportedGenerationMethods")
+        if isinstance(methods, list) and "generateContent" not in methods:
+            continue
+        raw_name = str(entry.get("name") or "").strip()
+        if not raw_name:
+            continue
+        mid = raw_name[len("models/") :] if raw_name.startswith("models/") else raw_name
+        mid = mid.strip()
+        if not mid or mid in seen or _is_excluded_openai_model(mid):
+            continue
+        seen.add(mid)
+        disp = str(entry.get("displayName") or "").strip()
+        label = f"{disp} ({mid})" if (disp and disp != mid) else mid
+        vision = True if "gemini-" in mid.lower() else _infer_vision(mid)
+        items.append({"id": mid, "label": label, "vision": vision})
+    items.sort(key=_model_sort_key)
+    return items
+
+
+def list_models(
+    cfg: dict[str, Any] | None,
+    api_key: str = "",
+    base_url: str = "",
+    provider: str = "",
+    vertex_proxy_key: str = "",
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """공급자별 사용 가능한 모델 목록을 과금 없는 /models 메타데이터 API로 조회합니다."""
+    cfg_d = cfg if isinstance(cfg, dict) else {}
+    prov = (str(provider or "").strip() or str(cfg_d.get("provider") or "openai_compat").strip())
+    key = str(api_key or "").strip()
+    proxy_key = str(vertex_proxy_key or "").strip()
+    secrets = [s for s in (key, proxy_key) if s]
+
+    if prov == "vertex_sa":
+        presets = [dict(m) for m in _VERTEX_PRESET_MODELS]
+        v_base = (str(base_url or "").strip() or str(cfg_d.get("vertex_base_url") or "").strip()).rstrip("/")
+        if not v_base:
+            return {"ok": True, "models": presets, "source": "preset", "warning": ""}
+        if not (v_base.startswith("http://") or v_base.startswith("https://")) or "{" in v_base:
+            return {
+                "ok": True,
+                "models": presets,
+                "source": "preset",
+                "warning": "중계서버 주소 형식으로 자동 조회가 어려워 기본 추천 목록을 표시했어요.",
+            }
+        m_url = v_base if v_base.endswith("/models") else f"{v_base}/models"
+        hdrs = {"x-goog-api-key": proxy_key} if proxy_key else {}
+        try:
+            resp = requests.get(m_url, headers=hdrs, timeout=timeout)
+            if resp.status_code < 400:
+                data = resp.json()
+                remote = _parse_gemini_models_payload(data) or _parse_openai_models_payload(data)
+                if remote:
+                    seen = {m["id"] for m in remote}
+                    merged = list(remote) + [m for m in presets if m["id"] not in seen]
+                    return {"ok": True, "models": merged, "source": "remote", "warning": ""}
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "models": presets,
+            "source": "preset",
+            "warning": redact("중계서버에서 모델 목록을 가져오지 못해 기본 추천 목록을 표시했어요.", secrets),
+        }
+
+    if not key:
+        return {"ok": False, "models": [], "source": "error", "error": "API 키를 먼저 입력하거나 저장해 주세요."}
+
+    if prov == "gemini_native":
+        base = (
+            str(base_url or "").strip()
+            or str(cfg_d.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta").strip()
+        ).rstrip("/")
+        if not (base.startswith("http://") or base.startswith("https://")):
+            return {"ok": False, "models": [], "source": "error", "error": "기본 주소는 http:// 또는 https://로 시작해야 합니다."}
+        url = base if base.endswith("/models") else f"{base}/models"
+        headers = {"x-goog-api-key": key}
+        collected: dict[str, dict[str, Any]] = {}
+        page_token = ""
+        warning = ""
+        for page_idx in range(3):
+            params: dict[str, Any] = {"pageSize": 200}
+            if page_token:
+                params["pageToken"] = page_token
+            try:
+                resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+            except requests.Timeout as exc:
+                if page_idx > 0 and collected:
+                    warning = "일부 모델 페이지 조회 시간이 초과되어 앞선 결과만 표시했어요."
+                    break
+                return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 요청 시간이 초과되었습니다 ({timeout}초).", secrets)}
+            except requests.RequestException as exc:
+                if page_idx > 0 and collected:
+                    warning = "일부 모델 페이지 조회에 실패해 앞선 결과만 표시했어요."
+                    break
+                return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 네트워크 오류: {exc}", secrets)}
+            if resp.status_code >= 400:
+                if page_idx > 0 and collected:
+                    warning = "일부 모델 페이지 조회에 실패해 앞선 결과만 표시했어요."
+                    break
+                detail_msg = redact(_extract_error_detail(resp), secrets)
+                return {"ok": False, "models": [], "source": "error", "error": f"HTTP {resp.status_code}: {detail_msg}"}
+            try:
+                data = resp.json()
+            except Exception:
+                if page_idx > 0 and collected:
+                    warning = "일부 모델 페이지 응답 해석에 실패해 앞선 결과만 표시했어요."
+                    break
+                return {"ok": False, "models": [], "source": "error", "error": "모델 목록 응답을 JSON으로 해석하지 못했습니다."}
+            for item in _parse_gemini_models_payload(data):
+                collected.setdefault(item["id"], item)
+            nxt = str(data.get("nextPageToken") or "").strip() if isinstance(data, dict) else ""
+            if not nxt or nxt == page_token:
+                break
+            page_token = nxt
+        models = sorted(collected.values(), key=_model_sort_key)
+        return {"ok": True, "models": models, "source": "remote", "warning": warning}
+
+    base = (
+        str(base_url or "").strip()
+        or str(cfg_d.get("openai_base_url") or "https://api.openai.com/v1").strip()
+    ).rstrip("/")
+    if not (base.startswith("http://") or base.startswith("https://")):
+        return {"ok": False, "models": [], "source": "error", "error": "기본 주소는 http:// 또는 https://로 시작해야 합니다."}
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    url = base if base.endswith("/models") else f"{base}/models"
+    headers = {"Authorization": f"Bearer {key}"}
+
+    try:
+        resp = requests.get(url, headers=headers, timeout=timeout)
+    except requests.Timeout as exc:
+        return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 요청 시간이 초과되었습니다 ({timeout}초).", secrets)}
+    except requests.RequestException as exc:
+        return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 네트워크 오류: {exc}", secrets)}
+
+    if resp.status_code >= 400:
+        detail_msg = redact(_extract_error_detail(resp), secrets)
+        return {"ok": False, "models": [], "source": "error", "error": f"HTTP {resp.status_code}: {detail_msg}"}
+
+    try:
+        data = resp.json()
+    except Exception:
+        return {"ok": False, "models": [], "source": "error", "error": "모델 목록 응답을 JSON으로 해석하지 못했습니다."}
+
+    models = _parse_openai_models_payload(data) or _parse_gemini_models_payload(data)
+    return {"ok": True, "models": models, "source": "remote", "warning": ""}

@@ -1,0 +1,1461 @@
+"""설정 저장, Windows DPAPI 시크릿 보호, 허브 경로 탐색."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import ctypes
+from ctypes import wintypes
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import threading
+from typing import Any
+import uuid
+
+CRYPTPROTECT_UI_FORBIDDEN = 0x1
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "provider": "openai_compat",  # "openai_compat" | "gemini_native"
+    "openai_base_url": "https://api.openai.com/v1",
+    "openai_model": "gpt-4o-mini",
+    "openai_detail": "auto",  # "auto" | "low" | "high"
+    "gemini_base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "gemini_model": "gemini-2.5-flash",
+    "vertex_project_id": "",
+    "vertex_region": "global",
+    "vertex_model": "gemini-2.5-flash",
+    "vertex_base_url": "",
+    "cooldown_sec": 20,
+    "threshold": 4.5,
+    "stability_sec": 1.2,
+    "max_width": 960,
+    "jpeg_quality": 76,
+    "skip_flat": True,
+    "max_calls": 60,
+    "max_history": 10,
+    "max_tokens": 4096,
+    "temperature": 0.85,
+    "top_p": None,
+    "reasoning_effort": "",  # "" | "minimal" | "low" | "medium" | "high"
+    "notify_sound": "soft",  # "off" | "soft" | "pop"
+    "notify_volume": 0.5,
+    "memory_enabled": True,
+    "memory_interval": 20,
+    "active_session_id": "",
+    "prompt_mode": "compact",  # "compact" | "full"
+    "output_lang": "ko",  # "ko" | "ja" | "en" | "card"
+    "user_note": "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마.",
+    "card_path": "",
+    "selected_entries": [],
+    "preview_enabled": True,
+    "theme": "folklore",  # "folklore" | "halo_light" | "halo_dark" | "default" | "light"
+    "chat_style": "bubble",  # "bubble" | "vn" | "stream"
+    "font_family": "system",  # "system" | "malgun" | "serif" | "gungsuh" | "rounded" | "mono" | "custom"
+    "custom_font": "",
+    "font_size": "md",  # "sm" | "md" | "lg" | "xl"
+    "line_height": "normal",  # "tight" | "normal" | "relaxed"
+    "letter_spacing": "normal",  # "tight" | "normal" | "wide"
+    "bubble_radius": "normal",  # "sharp" | "normal" | "round"
+    "chat_density": "normal",  # "compact" | "normal"
+    "emoji_mode": "auto",  # "off" | "auto" | "on"
+    "speaker_avatars": {},
+    "sticker_mode": "auto",  # "off" | "auto" | "on"
+    "stickers": [],
+    "layout_mode": "split",  # "split" | "theater"
+    "theater_ratio": 64,
+    "dock_aspect": "native",  # "native" | "16:9" | "fill"
+    "cards_dir": "",
+    "api_profiles": [],
+    "active_profile_id": "",
+    "persona_name": "",
+    "persona_desc": "",
+    "tts_enabled": False,
+    "tts_auto_play": True,
+    "tts_provider": "browser",  # "browser" | "elevenlabs" | "openai_tts" | "voicevox"
+    "tts_lang": "same",  # "same" | "ja" | "ko" | "en"
+    "tts_volume": 0.85,
+    "tts_speed": 1.0,
+    "tts_default_voice": "",
+    "tts_voice_map": {},
+    "elevenlabs_model": "eleven_v4",
+    "elevenlabs_stability": 1.0,
+    "elevenlabs_similarity": 1.0,
+    "elevenlabs_style": 0.0,
+    "elevenlabs_speaker_boost": True,
+    "elevenlabs_text_norm": "auto",  # "auto" | "on" | "off"
+    "openai_tts_base_url": "https://api.openai.com/v1",
+    "openai_tts_reuse_key": True,
+    "openai_tts_model": "gpt-4o-mini-tts",
+    "voicevox_base_url": "http://127.0.0.1:50021",
+}
+
+VALID_PROVIDERS = {"openai_compat", "gemini_native", "vertex_sa"}
+MAX_API_PROFILES = 30
+VALID_THEMES = {"folklore", "halo_light", "halo_dark", "default", "light"}
+VALID_CHAT_STYLES = {"bubble", "vn", "stream"}
+VALID_FONT_FAMILIES = {"system", "malgun", "serif", "gungsuh", "rounded", "mono", "custom"}
+VALID_FONT_SIZES = {"sm", "md", "lg", "xl"}
+VALID_LINE_HEIGHTS = {"tight", "normal", "relaxed"}
+VALID_LETTER_SPACINGS = {"tight", "normal", "wide"}
+VALID_BUBBLE_RADII = {"sharp", "normal", "round"}
+VALID_CHAT_DENSITIES = {"compact", "normal"}
+VALID_EMOJI_MODES = {"off", "auto", "on"}
+VALID_STICKER_MODES = {"off", "auto", "on"}
+VALID_LAYOUT_MODES = {"split", "theater"}
+VALID_DOCK_ASPECTS = {"native", "16:9", "fill"}
+VALID_REASONING_EFFORTS = {"", "minimal", "low", "medium", "high"}
+VALID_NOTIFY_SOUNDS = {"off", "soft", "pop"}
+VALID_TTS_PROVIDERS = {"browser", "elevenlabs", "openai_tts", "voicevox"}
+VALID_TTS_LANGS = {"same", "ja", "ko", "en"}
+VALID_TTS_VOICE_LANGS = {"", "ja", "ko", "en"}
+VALID_ELEVENLABS_TEXT_NORMS = {"auto", "on", "off"}
+MAX_SPEAKER_AVATARS = 120
+MAX_STICKERS = 120
+MAX_TTS_VOICES = 120
+_AVATAR_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp)$")
+_STICKER_ID_RE = re.compile(r"^st_[a-f0-9]{8}$")
+_STICKER_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp|gif|jpg|jpeg)$")
+_SESSION_ID_RE = re.compile(r"^s_[a-f0-9]{10}$")
+_SPEAKER_PREFIX_TAG_RE = re.compile(r"^\s*(?:\[[^\]]{1,24}\]\s*)+")
+_SPEAKER_LEADING_EMOJI_RE = re.compile(
+    r"^[\s\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D\u00B7\u2022\u2013\u2014\-_:;|/\\~]+"
+)
+
+
+def normalize_speaker_key(name: Any) -> str:
+    """화자명 앞의 대괄호 태그([태그])와 선행 장식/이모지를 반복 제거한 정규화 키를 반환합니다."""
+    raw = str(name or "").strip()
+    if not raw or raw == "__self__":
+        return raw
+    cur = raw
+    for _ in range(4):
+        nxt = _SPEAKER_PREFIX_TAG_RE.sub("", cur).strip()
+        nxt = _SPEAKER_LEADING_EMOJI_RE.sub("", nxt).strip()
+        nxt = _SPEAKER_PREFIX_TAG_RE.sub("", nxt).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur or raw
+
+
+def resolve_speaker_mapping(mapping: Any, speaker: Any) -> Any:
+    """정확 일치 → 정규화 이름 일치 → 저장된 키 정규화 일치 순으로 매핑을 찾습니다."""
+    if not isinstance(mapping, dict):
+        return None
+    raw = str(speaker or "").strip()
+    if not raw:
+        return None
+    if raw in mapping:
+        return mapping[raw]
+    norm = normalize_speaker_key(raw)
+    if norm in mapping:
+        return mapping[norm]
+    for k, v in mapping.items():
+        if normalize_speaker_key(k) == norm:
+            return v
+    return None
+_UNSAFE_FONT_RE = re.compile(r'[;{}()<>\\/"\'`\r\n]+')
+
+
+def _sanitize_speaker_avatars(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if len(out) >= MAX_SPEAKER_AVATARS:
+            break
+        spk = str(k or "").strip()
+        fn = str(v or "").strip().lower()
+        if 1 <= len(spk) <= 60 and _AVATAR_FILENAME_RE.fullmatch(fn):
+            out[spk] = fn
+    return out
+
+
+def _sanitize_stickers(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(out) >= MAX_STICKERS:
+            break
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("id") or "").strip().lower()
+        fn = str(item.get("filename") or "").strip().lower()
+        if not _STICKER_ID_RE.fullmatch(sid) or sid in seen:
+            continue
+        if not _STICKER_FILENAME_RE.fullmatch(fn):
+            continue
+        seen.add(sid)
+        name = (str(item.get("name") or "").strip() or "스티커")[:32]
+        speaker = str(item.get("speaker") or "").strip()[:40]
+        hint = str(item.get("hint") or "").strip()[:80]
+        out.append(
+            {
+                "id": sid,
+                "name": name,
+                "speaker": speaker,
+                "hint": hint,
+                "filename": fn,
+                "animated": bool(item.get("animated", False)),
+            }
+        )
+    return out
+
+_SECRET_FIELDS = (
+    "openai_api_key_enc",
+    "gemini_api_key_enc",
+    "vertex_sa_enc",
+    "vertex_proxy_key_enc",
+    "elevenlabs_api_key_enc",
+    "openai_tts_api_key_enc",
+)
+
+
+def _sanitize_tts_voice_entry(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, str):
+        return {"voice_id": raw.strip()[:100], "label": "", "lang": "", "muted": False}
+    if not isinstance(raw, dict):
+        return {"voice_id": "", "label": "", "lang": "", "muted": False}
+    vid = str(raw.get("voice_id") or "").strip()[:100]
+    label = str(raw.get("label") or "").strip()[:80]
+    lang = str(raw.get("lang") or "").strip().lower()
+    if lang not in VALID_TTS_VOICE_LANGS:
+        lang = ""
+    muted_raw = raw.get("muted", False)
+    muted = muted_raw if isinstance(muted_raw, bool) else str(muted_raw).strip().lower() in ("1", "true", "yes", "on")
+    return {"voice_id": vid, "label": label, "lang": lang, "muted": muted}
+
+
+def _sanitize_tts_voice_map(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if len(out) >= MAX_TTS_VOICES:
+            break
+        spk = str(k or "").strip()
+        if 1 <= len(spk) <= 60:
+            out[spk] = _sanitize_tts_voice_entry(v)
+    return out
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_byte)),
+    ]
+
+
+_dpapi_ready = False
+_dpapi_lock = threading.Lock()
+_crypt32: Any = None
+_kernel32: Any = None
+
+
+def _init_dpapi() -> tuple[Any, Any]:
+    global _dpapi_ready, _crypt32, _kernel32
+    if _dpapi_ready:
+        return _crypt32, _kernel32
+    with _dpapi_lock:
+        if _dpapi_ready:
+            return _crypt32, _kernel32
+        if os.name != "nt":
+            raise RuntimeError("Windows DPAPI는 Windows 환경에서만 사용할 수 있습니다.")
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        pblob = ctypes.POINTER(_DATA_BLOB)
+        crypt32.CryptProtectData.argtypes = [
+            pblob,
+            wintypes.LPCWSTR,
+            pblob,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            pblob,
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+
+        crypt32.CryptUnprotectData.argtypes = [
+            pblob,
+            ctypes.POINTER(wintypes.LPWSTR),
+            pblob,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            pblob,
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+
+        _crypt32 = crypt32
+        _kernel32 = kernel32
+        _dpapi_ready = True
+        return crypt32, kernel32
+
+
+def protect_secret(plaintext: str) -> str:
+    """Windows DPAPI로 문자열을 암호화해 base64로 반환합니다."""
+    if not plaintext:
+        return ""
+    raw = plaintext.encode("utf-8")
+    crypt32, kernel32 = _init_dpapi()
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    out_blob = _DATA_BLOB()
+    ok = crypt32.CryptProtectData(
+        ctypes.byref(in_blob),
+        "game-buddy",
+        None,
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        raise OSError(f"DPAPI 암호화에 실패했습니다 (code={err}).")
+    try:
+        protected = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return base64.b64encode(protected).decode("ascii")
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def unprotect_secret(encoded: str) -> str:
+    """base64로 저장된 Windows DPAPI 암호문을 복호화합니다."""
+    if not encoded:
+        return ""
+    try:
+        raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    crypt32, kernel32 = _init_dpapi()
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    out_blob = _DATA_BLOB()
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        return ""
+    try:
+        plain = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return plain.decode("utf-8", errors="strict")
+    except Exception:
+        return ""
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def mask_key_hint(secret: str) -> str:
+    """API 키 끝자리만 남긴 짧은 힌트를 반환합니다."""
+    s = (secret or "").strip()
+    if not s:
+        return ""
+    if len(s) >= 8:
+        return f"****{s[-4:]}"
+    return f"****{s[-1:]}"
+
+
+def mask_email_hint(email: str) -> str:
+    """서비스 계정 이메일 전체를 숨긴 짧은 힌트를 반환합니다."""
+    s = (email or "").strip()
+    if not s or "@" not in s:
+        return ""
+    local, domain = s.split("@", 1)
+    l_head = local[:2] if len(local) > 2 else local[:1]
+    d_head = domain[:4] if len(domain) > 4 else domain[:2]
+    return f"{l_head}***@{d_head}..."
+
+
+def parse_vertex_sa_json(raw: Any) -> dict[str, str]:
+    """Vertex AI 서비스 계정 JSON을 검증하고 필수 필드만 추출합니다."""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("서비스 계정 JSON이 비어 있습니다.")
+        try:
+            obj = json.loads(text)
+        except Exception as exc:
+            raise ValueError("서비스 계정 JSON 형식이 올바르지 않습니다.") from exc
+    elif isinstance(raw, dict):
+        obj = raw
+    else:
+        raise ValueError("서비스 계정 JSON은 문자열 또는 객체여야 합니다.")
+
+    if not isinstance(obj, dict):
+        raise ValueError("서비스 계정 JSON은 객체 형식이어야 합니다.")
+
+    client_email = str(obj.get("client_email") or "").strip()
+    if not client_email or "@" not in client_email:
+        raise ValueError("서비스 계정 JSON에 올바른 client_email이 없습니다.")
+
+    private_key = str(obj.get("private_key") or "").replace("\r\n", "\n").strip()
+    if ("BEGIN PRIVATE KEY" not in private_key) and ("BEGIN RSA PRIVATE KEY" not in private_key):
+        raise ValueError("서비스 계정 JSON에 올바른 PEM private_key가 없습니다.")
+
+    project_id = str(obj.get("project_id") or "").strip()
+    token_uri = str(obj.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+    if not (token_uri.startswith("https://") or token_uri.startswith("http://")):
+        raise ValueError("서비스 계정 JSON의 token_uri는 http(s) 주소여야 합니다.")
+
+    out = {
+        "type": str(obj.get("type") or "service_account").strip(),
+        "project_id": project_id,
+        "client_email": client_email,
+        "private_key": private_key,
+        "token_uri": token_uri,
+    }
+    pk_id = str(obj.get("private_key_id") or "").strip()
+    if pk_id:
+        out["private_key_id"] = pk_id
+    return out
+
+
+def get_data_dir() -> Path:
+    """사용자 설정·업로드 카드 저장 디렉터리를 반환합니다."""
+    override = os.environ.get("GAME_BUDDY_DATA_DIR", "").strip()
+    if override:
+        return Path(override)
+    base = os.environ.get("LOCALAPPDATA", "").strip() or "."
+    return Path(base) / "game-buddy"
+
+
+def get_cards_dir() -> Path:
+    """업로드된 캐릭터 카드 저장 디렉터리를 반환합니다."""
+    d = get_data_dir() / "cards"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_logs_dir() -> Path:
+    """대화 기록 저장 디렉터리를 반환합니다."""
+    d = PROJECT_ROOT / "logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_paths_json_path() -> Path:
+    """허브 paths.json 경로를 동적으로 계산합니다."""
+    override = os.environ.get("GAME_BUDDY_PATHS_JSON", "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[2] / "hub" / "paths" / "paths.json"
+
+
+def find_st_characters_dir() -> Path | None:
+    """허브 paths.json에서 SillyTavern 캐릭터 폴더를 읽기 전용으로 찾습니다."""
+    try:
+        p = get_paths_json_path()
+        if not p.is_file():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        st_raw = data.get("sillytavern.current")
+        if not isinstance(st_raw, str) or not st_raw.strip():
+            return None
+        chars_dir = Path(st_raw) / "data" / "default-user" / "characters"
+        if chars_dir.is_dir():
+            return chars_dir
+        return None
+    except Exception:
+        return None
+
+
+def resolve_cards_dir(cfg: dict[str, Any] | None = None) -> tuple[Path | None, str]:
+    """카드 목록 폴더를 우선순위(사용자 지정 > paths.json > 없음)로 찾습니다."""
+    try:
+        custom = str((cfg or {}).get("cards_dir") or "").strip()
+        if custom:
+            cp = Path(custom)
+            if cp.is_dir():
+                return cp.resolve(), "custom"
+    except Exception:
+        pass
+    st_dir = find_st_characters_dir()
+    if st_dir is not None:
+        try:
+            return st_dir.resolve(), "paths"
+        except Exception:
+            return st_dir, "paths"
+    return None, "none"
+
+
+def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return default
+    if n != n:  # NaN
+        return default
+    return max(lo, min(hi, n))
+
+
+def _to_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
+def _sanitize_url(val: Any, default: str) -> str:
+    if not isinstance(val, str):
+        return default
+    s = val.strip()
+    if not s:
+        return default
+    if not (s.startswith("http://") or s.startswith("https://")):
+        return default
+    return s.rstrip("/")
+
+
+def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if not isinstance(raw, dict):
+        return cfg
+
+    prov = str(raw.get("provider", cfg["provider"])).strip()
+    if prov in ("openai_compat", "gemini_native", "vertex_sa"):
+        cfg["provider"] = prov
+
+    cfg["openai_base_url"] = _sanitize_url(raw.get("openai_base_url"), cfg["openai_base_url"])
+    model_oa = str(raw.get("openai_model", cfg["openai_model"])).strip()
+    if model_oa:
+        cfg["openai_model"] = model_oa[:160]
+    detail = str(raw.get("openai_detail", cfg["openai_detail"])).strip()
+    if detail in ("auto", "low", "high"):
+        cfg["openai_detail"] = detail
+
+    cfg["gemini_base_url"] = _sanitize_url(raw.get("gemini_base_url"), cfg["gemini_base_url"])
+    model_gm = str(raw.get("gemini_model", cfg["gemini_model"])).strip()
+    if model_gm:
+        cfg["gemini_model"] = model_gm[:160]
+
+    if isinstance(raw.get("vertex_project_id"), str):
+        cfg["vertex_project_id"] = raw["vertex_project_id"].strip()[:160]
+    v_region = str(raw.get("vertex_region", cfg["vertex_region"])).strip()
+    if v_region:
+        cfg["vertex_region"] = v_region[:64]
+    v_model = str(raw.get("vertex_model", cfg["vertex_model"])).strip()
+    if v_model:
+        cfg["vertex_model"] = v_model[:160]
+    if isinstance(raw.get("vertex_base_url"), str):
+        v_url = raw["vertex_base_url"].strip()
+        cfg["vertex_base_url"] = "" if not v_url else _sanitize_url(v_url, "")
+
+    cfg["cooldown_sec"] = _clamp_int(raw.get("cooldown_sec"), 3, 600, cfg["cooldown_sec"])
+    cfg["threshold"] = round(_clamp_float(raw.get("threshold"), 0.5, 50.0, cfg["threshold"]), 2)
+    cfg["stability_sec"] = round(_clamp_float(raw.get("stability_sec"), 0.0, 15.0, cfg["stability_sec"]), 2)
+    cfg["max_width"] = _clamp_int(raw.get("max_width"), 320, 1920, cfg["max_width"])
+    cfg["jpeg_quality"] = _clamp_int(raw.get("jpeg_quality"), 30, 95, cfg["jpeg_quality"])
+    cfg["skip_flat"] = _to_bool(raw.get("skip_flat"), cfg["skip_flat"])
+    cfg["max_calls"] = _clamp_int(raw.get("max_calls"), 1, 2000, cfg["max_calls"])
+    cfg["max_history"] = _clamp_int(raw.get("max_history"), 0, 40, cfg["max_history"])
+    cfg["max_tokens"] = _clamp_int(raw.get("max_tokens"), 64, 32768, cfg["max_tokens"])
+    cfg["temperature"] = round(_clamp_float(raw.get("temperature"), 0.0, 2.0, cfg["temperature"]), 2)
+    raw_top_p = raw.get("top_p", None)
+    if raw_top_p is None or isinstance(raw_top_p, bool) or (isinstance(raw_top_p, str) and not raw_top_p.strip()):
+        cfg["top_p"] = None
+    else:
+        try:
+            tp = float(raw_top_p)
+            cfg["top_p"] = round(max(0.0, min(1.0, tp)), 4) if tp == tp else None
+        except (TypeError, ValueError):
+            cfg["top_p"] = None
+    re_val = str(raw.get("reasoning_effort") or "").strip().lower()
+    cfg["reasoning_effort"] = re_val if re_val in VALID_REASONING_EFFORTS else ""
+    ns_val = str(raw.get("notify_sound", cfg["notify_sound"])).strip().lower()
+    if ns_val in VALID_NOTIFY_SOUNDS:
+        cfg["notify_sound"] = ns_val
+    cfg["notify_volume"] = round(_clamp_float(raw.get("notify_volume"), 0.0, 1.0, cfg["notify_volume"]), 2)
+    cfg["memory_enabled"] = _to_bool(raw.get("memory_enabled"), cfg["memory_enabled"])
+    cfg["memory_interval"] = _clamp_int(raw.get("memory_interval"), 8, 60, cfg["memory_interval"])
+    raw_sid = str(raw.get("active_session_id") or "").strip().lower()
+    cfg["active_session_id"] = raw_sid if _SESSION_ID_RE.fullmatch(raw_sid) else ""
+
+    pmode = str(raw.get("prompt_mode", cfg["prompt_mode"])).strip()
+    if pmode in ("compact", "full"):
+        cfg["prompt_mode"] = pmode
+
+    lang = str(raw.get("output_lang", cfg["output_lang"])).strip()
+    if lang in ("ko", "ja", "en", "card"):
+        cfg["output_lang"] = lang
+
+    if isinstance(raw.get("user_note"), str):
+        cfg["user_note"] = raw["user_note"][:2000]
+
+    if isinstance(raw.get("card_path"), str):
+        cfg["card_path"] = raw["card_path"].strip()[:1024]
+
+    sel = raw.get("selected_entries")
+    if isinstance(sel, list):
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in sel:
+            sid = str(item).strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                cleaned.append(sid)
+        cfg["selected_entries"] = cleaned
+
+    cfg["preview_enabled"] = _to_bool(raw.get("preview_enabled"), cfg["preview_enabled"])
+
+    theme = str(raw.get("theme", cfg["theme"])).strip()
+    if theme == "office":
+        theme = "halo_dark"
+    if theme in VALID_THEMES:
+        cfg["theme"] = theme
+    chat_style = str(raw.get("chat_style", cfg["chat_style"])).strip()
+    if chat_style in VALID_CHAT_STYLES:
+        cfg["chat_style"] = chat_style
+    font_family = str(raw.get("font_family", cfg["font_family"])).strip()
+    if font_family in VALID_FONT_FAMILIES:
+        cfg["font_family"] = font_family
+    if isinstance(raw.get("custom_font"), str):
+        cfg["custom_font"] = _UNSAFE_FONT_RE.sub("", raw["custom_font"]).strip()[:80]
+    font_size = str(raw.get("font_size", cfg["font_size"])).strip()
+    if font_size in VALID_FONT_SIZES:
+        cfg["font_size"] = font_size
+    line_height = str(raw.get("line_height", cfg["line_height"])).strip()
+    if line_height in VALID_LINE_HEIGHTS:
+        cfg["line_height"] = line_height
+    letter_spacing = str(raw.get("letter_spacing", cfg["letter_spacing"])).strip()
+    if letter_spacing in VALID_LETTER_SPACINGS:
+        cfg["letter_spacing"] = letter_spacing
+    bubble_radius = str(raw.get("bubble_radius", cfg["bubble_radius"])).strip()
+    if bubble_radius in VALID_BUBBLE_RADII:
+        cfg["bubble_radius"] = bubble_radius
+    chat_density = str(raw.get("chat_density", cfg["chat_density"])).strip()
+    if chat_density in VALID_CHAT_DENSITIES:
+        cfg["chat_density"] = chat_density
+    emoji_mode = str(raw.get("emoji_mode", cfg["emoji_mode"])).strip()
+    if emoji_mode in VALID_EMOJI_MODES:
+        cfg["emoji_mode"] = emoji_mode
+    cfg["speaker_avatars"] = _sanitize_speaker_avatars(raw.get("speaker_avatars"))
+    sticker_mode = str(raw.get("sticker_mode", cfg["sticker_mode"])).strip()
+    if sticker_mode in VALID_STICKER_MODES:
+        cfg["sticker_mode"] = sticker_mode
+    cfg["stickers"] = _sanitize_stickers(raw.get("stickers"))
+    layout_mode = str(raw.get("layout_mode", cfg["layout_mode"])).strip()
+    if layout_mode in VALID_LAYOUT_MODES:
+        cfg["layout_mode"] = layout_mode
+    cfg["theater_ratio"] = _clamp_int(raw.get("theater_ratio"), 45, 78, cfg["theater_ratio"])
+    dock_aspect = str(raw.get("dock_aspect", cfg["dock_aspect"])).strip().lower()
+    if dock_aspect in VALID_DOCK_ASPECTS:
+        cfg["dock_aspect"] = dock_aspect
+    if isinstance(raw.get("cards_dir"), str):
+        cfg["cards_dir"] = raw["cards_dir"].strip()[:1024]
+    if isinstance(raw.get("active_profile_id"), str):
+        cfg["active_profile_id"] = raw["active_profile_id"].strip()[:64]
+    if isinstance(raw.get("persona_name"), str):
+        cfg["persona_name"] = raw["persona_name"].strip()[:32]
+    if isinstance(raw.get("persona_desc"), str):
+        cfg["persona_desc"] = raw["persona_desc"].strip()[:4000]
+    cfg["tts_enabled"] = _to_bool(raw.get("tts_enabled"), cfg["tts_enabled"])
+    cfg["tts_auto_play"] = _to_bool(raw.get("tts_auto_play"), cfg["tts_auto_play"])
+    t_prov = str(raw.get("tts_provider", cfg["tts_provider"])).strip().lower()
+    if t_prov in VALID_TTS_PROVIDERS:
+        cfg["tts_provider"] = t_prov
+    t_lang = str(raw.get("tts_lang", cfg["tts_lang"])).strip().lower()
+    if t_lang in VALID_TTS_LANGS:
+        cfg["tts_lang"] = t_lang
+    cfg["tts_volume"] = round(_clamp_float(raw.get("tts_volume"), 0.0, 1.0, cfg["tts_volume"]), 2)
+    cfg["tts_speed"] = round(_clamp_float(raw.get("tts_speed"), 0.5, 2.0, cfg["tts_speed"]), 2)
+    if isinstance(raw.get("tts_default_voice"), str):
+        cfg["tts_default_voice"] = raw["tts_default_voice"].strip()[:100]
+    cfg["tts_voice_map"] = _sanitize_tts_voice_map(raw.get("tts_voice_map"))
+    if isinstance(raw.get("elevenlabs_model"), str):
+        el_m = raw["elevenlabs_model"].strip()[:100]
+        if el_m:
+            cfg["elevenlabs_model"] = el_m
+    cfg["elevenlabs_stability"] = round(_clamp_float(raw.get("elevenlabs_stability"), 0.0, 1.0, cfg["elevenlabs_stability"]), 2)
+    cfg["elevenlabs_similarity"] = round(_clamp_float(raw.get("elevenlabs_similarity"), 0.0, 1.0, cfg["elevenlabs_similarity"]), 2)
+    cfg["elevenlabs_style"] = round(_clamp_float(raw.get("elevenlabs_style"), 0.0, 1.0, cfg["elevenlabs_style"]), 2)
+    cfg["elevenlabs_speaker_boost"] = _to_bool(raw.get("elevenlabs_speaker_boost"), cfg["elevenlabs_speaker_boost"])
+    el_norm = str(raw.get("elevenlabs_text_norm", cfg["elevenlabs_text_norm"])).strip().lower()
+    if el_norm in VALID_ELEVENLABS_TEXT_NORMS:
+        cfg["elevenlabs_text_norm"] = el_norm
+    if isinstance(raw.get("openai_tts_base_url"), str):
+        ot_u = raw["openai_tts_base_url"].strip()
+        if ot_u:
+            cfg["openai_tts_base_url"] = _sanitize_url(ot_u, cfg["openai_tts_base_url"])
+    cfg["openai_tts_reuse_key"] = _to_bool(raw.get("openai_tts_reuse_key"), cfg["openai_tts_reuse_key"])
+    if isinstance(raw.get("openai_tts_model"), str):
+        ot_m = raw["openai_tts_model"].strip()[:120]
+        if ot_m:
+            cfg["openai_tts_model"] = ot_m
+    if isinstance(raw.get("voicevox_base_url"), str):
+        vv_u = raw["voicevox_base_url"].strip()
+        if vv_u:
+            cfg["voicevox_base_url"] = _sanitize_url(vv_u, cfg["voicevox_base_url"])
+    cfg["api_profiles"] = []
+
+    return cfg
+
+
+class ConfigStore:
+    """스레드 안전 설정 저장소 (API 키는 DPAPI 암호문으로만 저장)."""
+
+    def __init__(self, config_path: Path | None = None) -> None:
+        self._path = config_path if config_path is not None else (get_data_dir() / "config.json")
+        self._lock = threading.RLock()
+        self._config: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+        self._secrets_enc: dict[str, str] = {k: "" for k in _SECRET_FIELDS}
+        self._profiles: list[dict[str, str]] = []
+        self._profile_hints: dict[str, str] = {}
+        self._key_hints: dict[str, str] = {
+            "openai": "",
+            "gemini": "",
+            "vertex_sa_email": "",
+            "vertex_proxy": "",
+            "elevenlabs": "",
+            "openai_tts": "",
+        }
+        self._load()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _load(self) -> None:
+        with self._lock:
+            if not self._path.is_file():
+                return
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+            except Exception:
+                return
+            if not isinstance(raw, dict):
+                return
+            self._config = _sanitize_config(raw)
+            for field in _SECRET_FIELDS:
+                val = raw.get(field, "")
+                self._secrets_enc[field] = val if isinstance(val, str) else ""
+            # 힌트 계산 (복호화 실패 시 빈 힌트)
+            oa_plain = unprotect_secret(self._secrets_enc["openai_api_key_enc"])
+            gm_plain = unprotect_secret(self._secrets_enc["gemini_api_key_enc"])
+            vp_plain = unprotect_secret(self._secrets_enc["vertex_proxy_key_enc"])
+            sa_plain = unprotect_secret(self._secrets_enc["vertex_sa_enc"])
+            el_plain = unprotect_secret(self._secrets_enc["elevenlabs_api_key_enc"])
+            ot_plain = unprotect_secret(self._secrets_enc["openai_tts_api_key_enc"])
+            self._key_hints["openai"] = mask_key_hint(oa_plain)
+            self._key_hints["gemini"] = mask_key_hint(gm_plain)
+            self._key_hints["vertex_proxy"] = mask_key_hint(vp_plain)
+            self._key_hints["elevenlabs"] = mask_key_hint(el_plain)
+            self._key_hints["openai_tts"] = mask_key_hint(ot_plain)
+            self._key_hints["vertex_sa_email"] = ""
+            if self._secrets_enc["openai_api_key_enc"] and not oa_plain:
+                self._secrets_enc["openai_api_key_enc"] = ""
+            if self._secrets_enc["gemini_api_key_enc"] and not gm_plain:
+                self._secrets_enc["gemini_api_key_enc"] = ""
+            if self._secrets_enc["vertex_proxy_key_enc"] and not vp_plain:
+                self._secrets_enc["vertex_proxy_key_enc"] = ""
+            if self._secrets_enc["elevenlabs_api_key_enc"] and not el_plain:
+                self._secrets_enc["elevenlabs_api_key_enc"] = ""
+            if self._secrets_enc["openai_tts_api_key_enc"] and not ot_plain:
+                self._secrets_enc["openai_tts_api_key_enc"] = ""
+            if sa_plain:
+                try:
+                    sa_obj = parse_vertex_sa_json(sa_plain)
+                    self._key_hints["vertex_sa_email"] = mask_email_hint(sa_obj["client_email"])
+                except Exception:
+                    self._secrets_enc["vertex_sa_enc"] = ""
+            elif self._secrets_enc["vertex_sa_enc"]:
+                self._secrets_enc["vertex_sa_enc"] = ""
+
+            # 저장된 API 연결 프로필 복원
+            raw_profiles = raw.get("api_profiles")
+            loaded_profiles: list[dict[str, str]] = []
+            seen_pids: set[str] = set()
+            if isinstance(raw_profiles, list):
+                for item in raw_profiles:
+                    if len(loaded_profiles) >= MAX_API_PROFILES:
+                        break
+                    if not isinstance(item, dict):
+                        continue
+                    pid = str(item.get("id") or "").strip()[:32]
+                    if not pid or pid in seen_pids:
+                        continue
+                    prov = str(item.get("provider") or "").strip()
+                    if prov not in VALID_PROVIDERS:
+                        continue
+                    seen_pids.add(pid)
+                    api_enc = str(item.get("api_key_enc") or "") if isinstance(item.get("api_key_enc"), str) else ""
+                    px_enc = str(item.get("proxy_key_enc") or "") if isinstance(item.get("proxy_key_enc"), str) else ""
+                    sa_enc = str(item.get("sa_json_enc") or "") if isinstance(item.get("sa_json_enc"), str) else ""
+                    api_plain = unprotect_secret(api_enc) if api_enc else ""
+                    if api_enc and not api_plain:
+                        api_enc = ""
+                    if px_enc and not unprotect_secret(px_enc):
+                        px_enc = ""
+                    if sa_enc:
+                        sp = unprotect_secret(sa_enc)
+                        try:
+                            if not sp:
+                                raise ValueError()
+                            parse_vertex_sa_json(sp)
+                        except Exception:
+                            sa_enc = ""
+                    b_url_raw = str(item.get("base_url") or "").strip()
+                    b_url = "" if not b_url_raw else _sanitize_url(b_url_raw, "")
+                    prof = {
+                        "id": pid,
+                        "name": (str(item.get("name") or "").strip() or f"{prov} 프로필")[:40],
+                        "provider": prov,
+                        "base_url": b_url,
+                        "model": str(item.get("model") or "").strip()[:160],
+                        "region": str(item.get("region") or ("global" if prov == "vertex_sa" else "")).strip()[:64],
+                        "project_id": str(item.get("project_id") or "").strip()[:160],
+                        "api_key_enc": api_enc,
+                        "proxy_key_enc": px_enc,
+                        "sa_json_enc": sa_enc,
+                        "updated_at": str(item.get("updated_at") or "").strip()[:40],
+                    }
+                    loaded_profiles.append(prof)
+                    self._profile_hints[pid] = mask_key_hint(api_plain)
+            self._profiles = loaded_profiles
+            if self._config["active_profile_id"] and self._config["active_profile_id"] not in seen_pids:
+                self._config["active_profile_id"] = ""
+
+    def _public_profile(self, prof: dict[str, str]) -> dict[str, Any]:
+        pid = prof["id"]
+        return {
+            "id": pid,
+            "name": prof["name"],
+            "provider": prof["provider"],
+            "base_url": prof["base_url"],
+            "model": prof["model"],
+            "region": prof["region"],
+            "project_id": prof["project_id"],
+            "has_api_key": bool(prof.get("api_key_enc")),
+            "api_key_hint": self._profile_hints.get(pid, ""),
+            "has_proxy_key": bool(prof.get("proxy_key_enc")),
+            "has_sa_json": bool(prof.get("sa_json_enc")),
+            "updated_at": prof.get("updated_at", ""),
+        }
+
+    def _save_locked(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        payload = copy.deepcopy(self._config)
+        payload["api_profiles"] = [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "provider": p["provider"],
+                "base_url": p["base_url"],
+                "model": p["model"],
+                "region": p["region"],
+                "project_id": p["project_id"],
+                "api_key_enc": p.get("api_key_enc", ""),
+                "proxy_key_enc": p.get("proxy_key_enc", ""),
+                "sa_json_enc": p.get("sa_json_enc", ""),
+                "updated_at": p.get("updated_at", ""),
+            }
+            for p in self._profiles
+        ]
+        for field in _SECRET_FIELDS:
+            if self._secrets_enc.get(field):
+                payload[field] = self._secrets_enc[field]
+        # 절대 평문 키 키명이 포함되지 않도록 보장
+        for forbidden in (
+            "openai_api_key",
+            "gemini_api_key",
+            "api_key",
+            "vertex_sa_json",
+            "vertex_sa",
+            "vertex_proxy_key",
+            "elevenlabs_api_key",
+            "openai_tts_api_key",
+            "private_key",
+            "access_token",
+        ):
+            payload.pop(forbidden, None)
+        tmp = self._path.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._path)
+
+    def get_config(self) -> dict[str, Any]:
+        """내부용 설정 사본(시크릿 미포함)을 반환합니다."""
+        with self._lock:
+            return copy.deepcopy(self._config)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """UI/API 응답용 공개 설정 딕셔너리(평문·암호문 키 미포함)."""
+        with self._lock:
+            out = copy.deepcopy(self._config)
+            out["has_openai_key"] = bool(self._secrets_enc["openai_api_key_enc"])
+            out["openai_key_hint"] = self._key_hints["openai"]
+            out["has_gemini_key"] = bool(self._secrets_enc["gemini_api_key_enc"])
+            out["gemini_key_hint"] = self._key_hints["gemini"]
+            out["has_vertex_sa"] = bool(self._secrets_enc["vertex_sa_enc"])
+            out["vertex_sa_email_hint"] = self._key_hints["vertex_sa_email"]
+            out["has_vertex_proxy_key"] = bool(self._secrets_enc["vertex_proxy_key_enc"])
+            out["vertex_proxy_key_hint"] = self._key_hints["vertex_proxy"]
+            out["has_elevenlabs_key"] = bool(self._secrets_enc["elevenlabs_api_key_enc"])
+            out["elevenlabs_key_hint"] = self._key_hints["elevenlabs"]
+            out["has_openai_tts_key"] = bool(self._secrets_enc["openai_tts_api_key_enc"])
+            out["openai_tts_key_hint"] = self._key_hints["openai_tts"]
+            out["api_profiles"] = [self._public_profile(p) for p in self._profiles]
+            out["active_profile_id"] = self._config.get("active_profile_id", "")
+            return out
+
+    def get_api_key(self, provider: str | None = None) -> str:
+        """지정한 제공자의 복호화된 API 키를 메모리로만 반환합니다."""
+        with self._lock:
+            prov = provider or self._config["provider"]
+            if prov == "gemini_native":
+                return unprotect_secret(self._secrets_enc["gemini_api_key_enc"])
+            if prov == "vertex_sa":
+                return ""
+            return unprotect_secret(self._secrets_enc["openai_api_key_enc"])
+
+    def get_vertex_sa(self) -> dict[str, str] | None:
+        """복호화된 Vertex AI 서비스 계정 객체를 메모리로만 반환합니다."""
+        with self._lock:
+            enc = self._secrets_enc.get("vertex_sa_enc", "")
+            if not enc:
+                return None
+            plain = unprotect_secret(enc)
+            if not plain:
+                return None
+            try:
+                return parse_vertex_sa_json(plain)
+            except Exception:
+                return None
+
+    def get_vertex_proxy_key(self) -> str:
+        """복호화된 Vertex 중계서버용 선택 키를 메모리로만 반환합니다."""
+        with self._lock:
+            return unprotect_secret(self._secrets_enc.get("vertex_proxy_key_enc", ""))
+
+    def get_tts_api_key(self, provider: str | None = None) -> str:
+        """지정한 TTS 공급자의 복호화된 API 키를 메모리로만 반환합니다."""
+        with self._lock:
+            prov = str(provider or self._config.get("tts_provider") or "browser").strip().lower()
+            if prov == "elevenlabs":
+                return unprotect_secret(self._secrets_enc.get("elevenlabs_api_key_enc", ""))
+            if prov == "openai_tts":
+                key = unprotect_secret(self._secrets_enc.get("openai_tts_api_key_enc", ""))
+                if not key and self._config.get("openai_tts_reuse_key", True):
+                    key = unprotect_secret(self._secrets_enc.get("openai_api_key_enc", ""))
+                return key
+            return ""
+
+    def has_credentials(self, provider: str | None = None) -> bool:
+        """해당 공급자를 호출할 수 있는 자격 증명이 저장되어 있는지 확인합니다."""
+        with self._lock:
+            prov = provider or self._config["provider"]
+            if prov == "vertex_sa":
+                return bool(self._secrets_enc.get("vertex_sa_enc"))
+            if prov == "gemini_native":
+                return bool(self._secrets_enc.get("gemini_api_key_enc"))
+            return bool(self._secrets_enc.get("openai_api_key_enc"))
+
+    def get_all_secrets(self) -> list[str]:
+        """로그 마스킹용으로 현재 등록된 시크릿 목록을 반환합니다."""
+        with self._lock:
+            out: list[str] = []
+            for field in (
+                "openai_api_key_enc",
+                "gemini_api_key_enc",
+                "vertex_proxy_key_enc",
+                "elevenlabs_api_key_enc",
+                "openai_tts_api_key_enc",
+            ):
+                enc = self._secrets_enc.get(field, "")
+                if enc:
+                    plain = unprotect_secret(enc)
+                    if plain:
+                        out.append(plain)
+            sa = self.get_vertex_sa()
+            if sa:
+                if sa.get("private_key"):
+                    out.append(sa["private_key"])
+                if sa.get("client_email"):
+                    out.append(sa["client_email"])
+            for prof in self._profiles:
+                for pfield in ("api_key_enc", "proxy_key_enc"):
+                    enc = prof.get(pfield, "")
+                    if enc:
+                        plain = unprotect_secret(enc)
+                        if plain:
+                            out.append(plain)
+                sa_enc = prof.get("sa_json_enc", "")
+                if sa_enc:
+                    sp = unprotect_secret(sa_enc)
+                    if sp:
+                        try:
+                            psa = parse_vertex_sa_json(sp)
+                            if psa.get("private_key"):
+                                out.append(psa["private_key"])
+                            if psa.get("client_email"):
+                                out.append(psa["client_email"])
+                        except Exception:
+                            pass
+            return list(dict.fromkeys(out))
+
+    def update(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """부분 설정 및 API 키를 안전하게 갱신하고 원자적으로 저장합니다."""
+        if not isinstance(patch, dict):
+            raise ValueError("설정 데이터는 JSON 객체여야 합니다.")
+        with self._lock:
+            merged = copy.deepcopy(self._config)
+            for k in DEFAULT_CONFIG:
+                if k in ("api_profiles", "active_profile_id", "speaker_avatars", "stickers", "active_session_id", "tts_voice_map"):
+                    continue
+                if k in patch:
+                    merged[k] = patch[k]
+            new_cfg = _sanitize_config(merged)
+            new_cfg["active_profile_id"] = self._config.get("active_profile_id", "")
+            new_cfg["speaker_avatars"] = dict(self._config.get("speaker_avatars") or {})
+            new_cfg["stickers"] = copy.deepcopy(self._config.get("stickers") or [])
+            new_cfg["active_session_id"] = self._config.get("active_session_id", "")
+            new_cfg["tts_voice_map"] = copy.deepcopy(self._config.get("tts_voice_map") or {})
+
+            new_enc = dict(self._secrets_enc)
+            new_hints = dict(self._key_hints)
+
+            if _to_bool(patch.get("clear_openai_key"), False):
+                new_enc["openai_api_key_enc"] = ""
+                new_hints["openai"] = ""
+            elif isinstance(patch.get("openai_api_key"), str):
+                raw_key = patch["openai_api_key"].strip()
+                if raw_key:
+                    new_enc["openai_api_key_enc"] = protect_secret(raw_key)
+                    new_hints["openai"] = mask_key_hint(raw_key)
+
+            if _to_bool(patch.get("clear_gemini_key"), False):
+                new_enc["gemini_api_key_enc"] = ""
+                new_hints["gemini"] = ""
+            elif isinstance(patch.get("gemini_api_key"), str):
+                raw_key = patch["gemini_api_key"].strip()
+                if raw_key:
+                    new_enc["gemini_api_key_enc"] = protect_secret(raw_key)
+                    new_hints["gemini"] = mask_key_hint(raw_key)
+
+            if _to_bool(patch.get("clear_vertex_sa"), False):
+                new_enc["vertex_sa_enc"] = ""
+                new_hints["vertex_sa_email"] = ""
+            elif "vertex_sa_json" in patch and patch["vertex_sa_json"] is not None:
+                raw_sa = patch["vertex_sa_json"]
+                is_empty_str = isinstance(raw_sa, str) and not raw_sa.strip()
+                if not is_empty_str:
+                    sa_obj = parse_vertex_sa_json(raw_sa)
+                    sa_serialized = json.dumps(sa_obj, ensure_ascii=False)
+                    new_enc["vertex_sa_enc"] = protect_secret(sa_serialized)
+                    new_hints["vertex_sa_email"] = mask_email_hint(sa_obj["client_email"])
+                    if not new_cfg.get("vertex_project_id") and sa_obj.get("project_id"):
+                        new_cfg["vertex_project_id"] = sa_obj["project_id"][:160]
+
+            if _to_bool(patch.get("clear_vertex_proxy_key"), False):
+                new_enc["vertex_proxy_key_enc"] = ""
+                new_hints["vertex_proxy"] = ""
+            elif isinstance(patch.get("vertex_proxy_key"), str):
+                raw_pk = patch["vertex_proxy_key"].strip()
+                if raw_pk:
+                    new_enc["vertex_proxy_key_enc"] = protect_secret(raw_pk)
+                    new_hints["vertex_proxy"] = mask_key_hint(raw_pk)
+
+            if _to_bool(patch.get("clear_elevenlabs_key"), False):
+                new_enc["elevenlabs_api_key_enc"] = ""
+                new_hints["elevenlabs"] = ""
+            elif isinstance(patch.get("elevenlabs_api_key"), str):
+                raw_el = patch["elevenlabs_api_key"].strip()
+                if raw_el:
+                    new_enc["elevenlabs_api_key_enc"] = protect_secret(raw_el)
+                    new_hints["elevenlabs"] = mask_key_hint(raw_el)
+
+            if _to_bool(patch.get("clear_openai_tts_key"), False):
+                new_enc["openai_tts_api_key_enc"] = ""
+                new_hints["openai_tts"] = ""
+            elif isinstance(patch.get("openai_tts_api_key"), str):
+                raw_ot = patch["openai_tts_api_key"].strip()
+                if raw_ot:
+                    new_enc["openai_tts_api_key_enc"] = protect_secret(raw_ot)
+                    new_hints["openai_tts"] = mask_key_hint(raw_ot)
+
+            self._config = new_cfg
+            self._secrets_enc = new_enc
+            self._key_hints = new_hints
+            self._save_locked()
+            return self.to_public_dict()
+
+    def _apply_profile_to_active_locked(self, prof: dict[str, str]) -> None:
+        prov = prof["provider"]
+        self._config["provider"] = prov
+        self._config["active_profile_id"] = prof["id"]
+        if prov == "openai_compat":
+            if prof["base_url"]:
+                self._config["openai_base_url"] = prof["base_url"]
+            if prof["model"]:
+                self._config["openai_model"] = prof["model"]
+            self._secrets_enc["openai_api_key_enc"] = prof.get("api_key_enc", "")
+            self._key_hints["openai"] = self._profile_hints.get(prof["id"], "")
+        elif prov == "gemini_native":
+            if prof["base_url"]:
+                self._config["gemini_base_url"] = prof["base_url"]
+            if prof["model"]:
+                self._config["gemini_model"] = prof["model"]
+            self._secrets_enc["gemini_api_key_enc"] = prof.get("api_key_enc", "")
+            self._key_hints["gemini"] = self._profile_hints.get(prof["id"], "")
+        elif prov == "vertex_sa":
+            self._config["vertex_base_url"] = prof.get("base_url", "")
+            if prof["model"]:
+                self._config["vertex_model"] = prof["model"]
+            if prof["region"]:
+                self._config["vertex_region"] = prof["region"]
+            self._config["vertex_project_id"] = prof.get("project_id", "")
+            px_enc = prof.get("proxy_key_enc", "")
+            sa_enc = prof.get("sa_json_enc", "")
+            self._secrets_enc["vertex_proxy_key_enc"] = px_enc
+            self._key_hints["vertex_proxy"] = mask_key_hint(unprotect_secret(px_enc)) if px_enc else ""
+            self._secrets_enc["vertex_sa_enc"] = sa_enc
+            sa_hint = ""
+            if sa_enc:
+                sp = unprotect_secret(sa_enc)
+                if sp:
+                    try:
+                        sa_hint = mask_email_hint(parse_vertex_sa_json(sp)["client_email"])
+                    except Exception:
+                        sa_hint = ""
+            self._key_hints["vertex_sa_email"] = sa_hint
+
+    def save_profile(self, data: dict[str, Any]) -> dict[str, Any]:
+        """API 연결 프로필을 생성하거나 갱신합니다 (비밀은 DPAPI 암호화)."""
+        if not isinstance(data, dict):
+            raise ValueError("프로필 데이터는 JSON 객체여야 합니다.")
+        with self._lock:
+            req_id = str(data.get("id") or "").strip()
+            existing_idx = next((i for i, p in enumerate(self._profiles) if req_id and p["id"] == req_id), -1)
+            existing = self._profiles[existing_idx] if existing_idx >= 0 else None
+            if existing is None and len(self._profiles) >= MAX_API_PROFILES:
+                raise ValueError(f"API 연결 프로필은 최대 {MAX_API_PROFILES}개까지 저장할 수 있습니다.")
+
+            pid = existing["id"] if existing is not None else uuid.uuid4().hex[:12]
+            prov_raw = str(data.get("provider") or (existing["provider"] if existing else self._config["provider"])).strip()
+            if prov_raw not in VALID_PROVIDERS:
+                raise ValueError("지원하지 않는 공급자입니다.")
+            name = (str(data.get("name") or "").strip() or f"{prov_raw} 프로필")[:40]
+
+            if "base_url" in data:
+                bu_raw = str(data.get("base_url") or "").strip()
+            elif existing is not None:
+                bu_raw = existing["base_url"]
+            else:
+                bu_raw = (
+                    self._config["gemini_base_url"]
+                    if prov_raw == "gemini_native"
+                    else (self._config["vertex_base_url"] if prov_raw == "vertex_sa" else self._config["openai_base_url"])
+                )
+            if bu_raw and not (bu_raw.startswith("http://") or bu_raw.startswith("https://")):
+                raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
+            base_url = bu_raw.rstrip("/") if bu_raw else ""
+
+            model = str(data.get("model") if "model" in data else (existing["model"] if existing else "")).strip()[:160]
+            if not model and existing is None:
+                model = (
+                    self._config["gemini_model"]
+                    if prov_raw == "gemini_native"
+                    else (self._config["vertex_model"] if prov_raw == "vertex_sa" else self._config["openai_model"])
+                )
+            region = str(data.get("region") if "region" in data else (existing["region"] if existing else "")).strip()[:64]
+            if prov_raw == "vertex_sa" and not region:
+                region = self._config.get("vertex_region") or "global"
+            project_id = str(data.get("project_id") if "project_id" in data else (existing["project_id"] if existing else "")).strip()[:160]
+            if prov_raw == "vertex_sa" and not project_id and existing is None:
+                project_id = self._config.get("vertex_project_id", "")
+
+            raw_api = str(data.get("api_key") or "").strip()
+            if not raw_api:
+                alt_field = "gemini_api_key" if prov_raw == "gemini_native" else ("openai_api_key" if prov_raw == "openai_compat" else "")
+                if alt_field:
+                    raw_api = str(data.get(alt_field) or "").strip()
+            raw_proxy = str(data.get("proxy_key") or data.get("vertex_proxy_key") or "").strip()
+            raw_sa = data.get("sa_json") if "sa_json" in data else data.get("vertex_sa_json")
+            has_new_sa = raw_sa is not None and not (isinstance(raw_sa, str) and not raw_sa.strip())
+
+            # api_key_enc
+            if _to_bool(data.get("clear_api_key"), False):
+                api_enc, api_hint = "", ""
+            elif raw_api:
+                api_enc, api_hint = protect_secret(raw_api), mask_key_hint(raw_api)
+            elif existing is not None:
+                api_enc = existing.get("api_key_enc", "")
+                api_hint = self._profile_hints.get(pid, "")
+            elif prov_raw == "openai_compat":
+                api_enc = self._secrets_enc.get("openai_api_key_enc", "")
+                api_hint = self._key_hints.get("openai", "")
+            elif prov_raw == "gemini_native":
+                api_enc = self._secrets_enc.get("gemini_api_key_enc", "")
+                api_hint = self._key_hints.get("gemini", "")
+            else:
+                api_enc, api_hint = "", ""
+
+            # proxy_key_enc
+            if _to_bool(data.get("clear_proxy_key"), False):
+                proxy_enc = ""
+            elif raw_proxy:
+                proxy_enc = protect_secret(raw_proxy)
+            elif existing is not None:
+                proxy_enc = existing.get("proxy_key_enc", "")
+            elif prov_raw == "vertex_sa":
+                proxy_enc = self._secrets_enc.get("vertex_proxy_key_enc", "")
+            else:
+                proxy_enc = ""
+
+            # sa_json_enc
+            if _to_bool(data.get("clear_sa_json"), False):
+                sa_enc = ""
+            elif has_new_sa:
+                sa_obj = parse_vertex_sa_json(raw_sa)
+                sa_enc = protect_secret(json.dumps(sa_obj, ensure_ascii=False))
+                if not project_id and sa_obj.get("project_id"):
+                    project_id = sa_obj["project_id"][:160]
+            elif existing is not None:
+                sa_enc = existing.get("sa_json_enc", "")
+            elif prov_raw == "vertex_sa":
+                sa_enc = self._secrets_enc.get("vertex_sa_enc", "")
+            else:
+                sa_enc = ""
+
+            prof = {
+                "id": pid,
+                "name": name,
+                "provider": prov_raw,
+                "base_url": base_url,
+                "model": model,
+                "region": region,
+                "project_id": project_id,
+                "api_key_enc": api_enc,
+                "proxy_key_enc": proxy_enc,
+                "sa_json_enc": sa_enc,
+                "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            if existing_idx >= 0:
+                self._profiles[existing_idx] = prof
+            else:
+                self._profiles.append(prof)
+            self._profile_hints[pid] = api_hint
+
+            if _to_bool(data.get("activate"), True):
+                self._apply_profile_to_active_locked(prof)
+
+            self._save_locked()
+            return self._public_profile(prof)
+
+    def activate_profile(self, profile_id: str) -> dict[str, Any]:
+        """지정 프로필을 현재 활성 설정으로 전환합니다 (타 공급자 키 보존)."""
+        pid = str(profile_id or "").strip()
+        if not pid:
+            raise ValueError("프로필 ID가 필요합니다.")
+        with self._lock:
+            prof = next((p for p in self._profiles if p["id"] == pid), None)
+            if prof is None:
+                raise ValueError("해당 프로필을 찾을 수 없습니다.")
+            self._apply_profile_to_active_locked(prof)
+            self._save_locked()
+            return self._public_profile(prof)
+
+    def delete_profile(self, profile_id: str) -> bool:
+        """지정 프로필을 목록에서 제거합니다 (현재 활성 설정은 유지)."""
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return False
+        with self._lock:
+            before = len(self._profiles)
+            self._profiles = [p for p in self._profiles if p["id"] != pid]
+            self._profile_hints.pop(pid, None)
+            if len(self._profiles) == before:
+                return False
+            if self._config.get("active_profile_id") == pid:
+                self._config["active_profile_id"] = ""
+            self._save_locked()
+            return True
+
+    def set_speaker_avatar(self, speaker: str, filename: str) -> dict[str, str]:
+        """화자별 프로필 사진 매핑을 저장합니다."""
+        spk = str(speaker or "").strip()
+        if not (1 <= len(spk) <= 60):
+            raise ValueError("화자 이름은 1~60자여야 합니다.")
+        fn = str(filename or "").strip().lower()
+        if not _AVATAR_FILENAME_RE.fullmatch(fn):
+            raise ValueError("올바르지 않은 프로필 사진 파일 이름입니다.")
+        with self._lock:
+            avatars = dict(self._config.get("speaker_avatars") or {})
+            if spk not in avatars and len(avatars) >= MAX_SPEAKER_AVATARS:
+                raise ValueError(f"프로필 사진은 최대 {MAX_SPEAKER_AVATARS}명까지 등록할 수 있습니다.")
+            avatars[spk] = fn
+            self._config["speaker_avatars"] = avatars
+            self._save_locked()
+            return dict(avatars)
+
+    def delete_speaker_avatar(self, speaker: str) -> dict[str, str]:
+        """화자별 프로필 사진 매핑을 해제합니다."""
+        spk = str(speaker or "").strip()
+        with self._lock:
+            avatars = dict(self._config.get("speaker_avatars") or {})
+            if spk and spk in avatars:
+                avatars.pop(spk, None)
+                self._config["speaker_avatars"] = avatars
+                self._save_locked()
+            return dict(avatars)
+
+    def add_sticker(self, item: dict[str, Any]) -> dict[str, Any]:
+        """커스텀 스티커 메타데이터를 추가합니다 (최대 120개)."""
+        if not isinstance(item, dict):
+            raise ValueError("스티커 정보는 객체여야 합니다.")
+        fn = str(item.get("filename") or "").strip().lower()
+        if not _STICKER_FILENAME_RE.fullmatch(fn):
+            raise ValueError("올바르지 않은 스티커 파일 이름입니다.")
+        name = (str(item.get("name") or "").strip() or "스티커")[:32]
+        speaker = str(item.get("speaker") or "").strip()[:40]
+        hint = str(item.get("hint") or "").strip()[:80]
+        animated = bool(item.get("animated", False))
+        with self._lock:
+            stickers = copy.deepcopy(self._config.get("stickers") or [])
+            if len(stickers) >= MAX_STICKERS:
+                raise ValueError(f"스티커는 최대 {MAX_STICKERS}개까지 등록할 수 있습니다.")
+            existing_ids = {s["id"] for s in stickers}
+            sid = str(item.get("id") or "").strip().lower()
+            while not _STICKER_ID_RE.fullmatch(sid) or sid in existing_ids:
+                sid = f"st_{uuid.uuid4().hex[:8]}"
+            entry = {
+                "id": sid,
+                "name": name,
+                "speaker": speaker,
+                "hint": hint,
+                "filename": fn,
+                "animated": animated,
+            }
+            stickers.append(entry)
+            self._config["stickers"] = stickers
+            self._save_locked()
+            return dict(entry)
+
+    def update_sticker(
+        self,
+        sid: str,
+        name: str | None = None,
+        speaker: str | None = None,
+        hint: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """등록된 스티커의 이름·화자·상황 태그를 수정합니다."""
+        target_id = str(sid or "").strip().lower()
+        if not target_id:
+            raise ValueError("스티커 ID가 필요합니다.")
+        with self._lock:
+            stickers = copy.deepcopy(self._config.get("stickers") or [])
+            found = next((s for s in stickers if s["id"] == target_id), None)
+            if found is None:
+                raise ValueError("해당 스티커를 찾을 수 없습니다.")
+            if name is not None:
+                cleaned_name = str(name).strip()[:32]
+                if cleaned_name:
+                    found["name"] = cleaned_name
+            if speaker is not None:
+                found["speaker"] = str(speaker).strip()[:40]
+            if hint is not None:
+                found["hint"] = str(hint).strip()[:80]
+            self._config["stickers"] = stickers
+            self._save_locked()
+            return copy.deepcopy(stickers)
+
+    def delete_sticker(self, sid: str) -> list[dict[str, Any]]:
+        """등록된 스티커를 목록에서 제거합니다."""
+        target_id = str(sid or "").strip().lower()
+        with self._lock:
+            stickers = [s for s in (self._config.get("stickers") or []) if s["id"] != target_id]
+            if len(stickers) != len(self._config.get("stickers") or []):
+                self._config["stickers"] = copy.deepcopy(stickers)
+                self._save_locked()
+            return copy.deepcopy(self._config.get("stickers") or [])
+
+    def set_active_session_id(self, session_id: str) -> str:
+        """현재 활성 대화방 세션 ID를 저장합니다."""
+        sid = str(session_id or "").strip().lower()
+        if sid and not _SESSION_ID_RE.fullmatch(sid):
+            raise ValueError("올바르지 않은 세션 ID입니다.")
+        with self._lock:
+            if self._config.get("active_session_id", "") != sid:
+                self._config["active_session_id"] = sid
+                self._save_locked()
+            return sid
+
+    def set_tts_voice(self, speaker: str, entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """화자별 TTS 보이스 매핑을 저장합니다 (최대 120명)."""
+        spk = str(speaker or "").strip()
+        if not (1 <= len(spk) <= 60):
+            raise ValueError("화자 이름은 1~60자여야 해요.")
+        if not isinstance(entry, dict):
+            raise ValueError("보이스 설정은 객체여야 해요.")
+        clean_entry = _sanitize_tts_voice_entry(entry)
+        with self._lock:
+            vmap = copy.deepcopy(self._config.get("tts_voice_map") or {})
+            if spk not in vmap and len(vmap) >= MAX_TTS_VOICES:
+                raise ValueError(f"화자별 보이스는 최대 {MAX_TTS_VOICES}명까지 등록할 수 있어요.")
+            vmap[spk] = clean_entry
+            self._config["tts_voice_map"] = vmap
+            self._save_locked()
+            return copy.deepcopy(vmap)
+
+    def delete_tts_voice(self, speaker: str) -> dict[str, dict[str, Any]]:
+        """화자별 TTS 보이스 매핑을 삭제합니다."""
+        spk = str(speaker or "").strip()
+        with self._lock:
+            vmap = copy.deepcopy(self._config.get("tts_voice_map") or {})
+            if spk and spk in vmap:
+                vmap.pop(spk, None)
+                self._config["tts_voice_map"] = vmap
+                self._save_locked()
+            return copy.deepcopy(vmap)
+
+    def get_speaker_avatar(self, speaker: str) -> str:
+        """화자명(대괄호/이모지 태그 포함 시 정규화 폴백)으로 프로필 사진 파일명을 조회합니다."""
+        with self._lock:
+            val = resolve_speaker_mapping(self._config.get("speaker_avatars"), speaker)
+            return str(val or "")
+
+    def get_tts_voice(self, speaker: str) -> dict[str, Any] | None:
+        """화자명(대괄호/이모지 태그 포함 시 정규화 폴백)으로 TTS 보이스 매핑을 조회합니다."""
+        with self._lock:
+            val = resolve_speaker_mapping(self._config.get("tts_voice_map"), speaker)
+            return copy.deepcopy(val) if isinstance(val, dict) else None
