@@ -1378,6 +1378,32 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
+            if path == "/api/pilot/client-state":
+                body = self._read_json()
+                tts_playing: bool | None = None
+                tts_pending: int | None = None
+                typing: bool | None = None
+                if "tts_playing" in body and body["tts_playing"] is not None:
+                    if not isinstance(body["tts_playing"], bool):
+                        raise ValueError("tts_playing 값은 불리언(true/false)이어야 합니다.")
+                    tts_playing = body["tts_playing"]
+                if "tts_pending" in body and body["tts_pending"] is not None:
+                    raw_tp = body["tts_pending"]
+                    if isinstance(raw_tp, bool) or not isinstance(raw_tp, int):
+                        raise ValueError("tts_pending 값은 정수여야 합니다.")
+                    tts_pending = max(0, min(100, raw_tp))
+                if "typing" in body and body["typing"] is not None:
+                    if not isinstance(body["typing"], bool):
+                        raise ValueError("typing 값은 불리언(true/false)이어야 합니다.")
+                    typing = body["typing"]
+                res = self.server.engine.update_pilot_client_state(
+                    tts_playing=tts_playing,
+                    tts_pending=tts_pending,
+                    typing=typing,
+                )
+                self._send_json({"ok": True, **res})
+                return
+
             if path == "/api/avatars/upload":
                 self._handle_avatar_upload()
                 return

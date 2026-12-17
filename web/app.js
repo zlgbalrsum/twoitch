@@ -83,9 +83,27 @@
   const VALID_BUBBLE_RADII = new Set(["sharp", "normal", "round"]);
   const VALID_LAYOUT_MODES = new Set(["split", "theater"]);
   const VALID_DOCK_ASPECTS = new Set(["native", "16:9", "fill"]);
+  const VALID_WATCH_MODES = new Set(["auto", "game", "video", "general"]);
+  const VALID_DETECTED_WATCH_MODES = new Set(["", "game", "video", "general"]);
+  const WATCH_MODE_SHORT = { game: "게임", video: "영상·뮤비", general: "일반 화면" };
   const VALID_PREVIEW_SHIELDS = new Set(["none", "dim", "blur", "hide"]);
   const PILOT_DOT_TTL_MS = 8000;
-  const PILOT_CLICK_TYPES = new Set(["click", "right_click"]);
+  const PILOT_CLICK_TYPES = new Set(["click", "double_click", "right_click"]);
+  const VALID_PILOT_READ_MODES = new Set(["summary", "detailed", "off"]);
+  const PILOT_COHOSTS_MAX = 20;
+  const PILOT_TYPING_THROTTLE_MS = 1200;
+  const PILOT_TYPING_IDLE_MS = 2500;
+  const PILOT_PHASE_LABELS = {
+    off: "꺼짐",
+    paused: "일시정지",
+    pending_confirm: "확인 대기",
+    thinking: "다음 행동 생각 중",
+    waiting_typing: "입력 대기 중",
+    waiting_tts: "음성 읽는 중",
+    running: "자동 진행 중",
+    idle: "대기 중",
+  };
+  const TTS_QUEUE_MAX = 6;
   const VALID_NOTIFY_SOUNDS = new Set(["off", "soft", "pop"]);
   const VALID_REASONING_EFFORTS = new Set(["", "minimal", "low", "medium", "high"]);
   const VALID_TTS_PROVIDERS = new Set(["browser", "elevenlabs", "openai_tts", "voicevox"]);
@@ -134,6 +152,7 @@
   const MODEL_PROVIDERS = ["openai_compat", "gemini_native", "vertex_sa"];
   const PROFILE_DELETE_CONFIRM_MS = 2000;
   const PERSONA_DESC_MAX = 4000;
+  const AUTHOR_NOTE_MAX = 3000;
 
   const $ = (id) => document.getElementById(id);
 
@@ -249,6 +268,9 @@
 
     windowSelect: $("windowSelect"),
     btnRefreshWindows: $("btnRefreshWindows"),
+    watchModeSelect: $("watchModeSelect"),
+    watchModeBadge: $("watchModeBadge"),
+    watchModeVideoHint: $("watchModeVideoHint"),
     btnStart: $("btnStart"),
     btnStop: $("btnStop"),
     chkPreview: $("chkPreview"),
@@ -341,6 +363,11 @@
     personaDesc: $("personaDesc"),
     personaCount: $("personaCount"),
     btnSavePersona: $("btnSavePersona"),
+    panelAuthorNote: $("panelAuthorNote"),
+    authorNoteInput: $("authorNoteInput"),
+    authorNoteCount: $("authorNoteCount"),
+    btnSaveAuthorNote: $("btnSaveAuthorNote"),
+    btnClearAuthorNote: $("btnClearAuthorNote"),
     panelAvatars: $("panelAvatars"),
     avatarList: $("avatarList"),
     avatarSpeakerInput: $("avatarSpeakerInput"),
@@ -383,10 +410,15 @@
     panelPilot: $("panelPilot"),
     chkPilotEnabled: $("chkPilotEnabled"),
     pilotSpeakerSelect: $("pilotSpeakerSelect"),
+    pilotCohostsBox: $("pilotCohostsBox"),
+    pilotCohostsHint: $("pilotCohostsHint"),
     pilotInterval: $("pilotInterval"),
     pilotMaxActions: $("pilotMaxActions"),
+    pilotCallLimitHint: $("pilotCallLimitHint"),
     pilotCountBadge: $("pilotCountBadge"),
     btnPilotReset: $("btnPilotReset"),
+    pilotReadModeSelect: $("pilotReadModeSelect"),
+    pilotWaitTtsCheck: $("pilotWaitTtsCheck"),
     chkPilotConfirmChoices: $("chkPilotConfirmChoices"),
     chkPilotGrid: $("chkPilotGrid"),
     chkPilotPauseMouse: $("chkPilotPauseMouse"),
@@ -402,7 +434,10 @@
     btnPilotReject: $("btnPilotReject"),
     pilotQuickActions: $("pilotQuickActions"),
     btnQuickPilotStep: $("btnQuickPilotStep"),
+    btnQuickPilotStart: $("btnQuickPilotStart"),
     btnQuickPilotStop: $("btnQuickPilotStop"),
+    btnQuickPilotAdvance: $("btnQuickPilotAdvance"),
+    pilotQuickStatus: $("pilotQuickStatus"),
 
     speakerBar: $("speakerBar"),
     speakerCount: $("speakerCount"),
@@ -449,18 +484,31 @@
     layoutMode: "split",
     theaterRatio: 64,
     dockAspect: "native",
+    watchMode: "auto",
+    detectedWatchMode: "",
     previewShield: "none",
     pilotEnabled: false,
     pilotSpeaker: "",
+    pilotCohosts: [],
+    pilotReadMode: "summary",
+    pilotWaitTts: true,
     pilotIntervalSec: 5,
     pilotMaxActions: 30,
-    pilotConfirmChoices: true,
+    pilotConfirmChoices: false,
     pilotGridOverlay: true,
-    pilotPauseOnMouse: true,
+    pilotPauseOnMouse: false,
     pilotBusy: false,
     pilotSpeakerSig: "",
     pendingPilotSpeakerRender: false,
+    pilotCohostsSig: "",
+    pendingPilotCohostsRender: false,
     pilotDotTimer: null,
+    lastPilotTtsPlaying: false,
+    lastPilotTtsPending: 0,
+    lastPilotTyping: false,
+    lastPilotTypingSentAt: 0,
+    pilotTypingTimer: null,
+    pilotComposing: false,
     pilot: {
       auto_running: false,
       action_count: 0,
@@ -469,6 +517,10 @@
       last_action: null,
       last_error: "",
       next_in_sec: null,
+      phase: "off",
+      has_deferred_action: false,
+      resume_auto_after_pending: false,
+      pause_on_mouse: false,
     },
     speakerAvatars: {},
     speakerColors: {},
@@ -520,7 +572,9 @@
     ttsCurrentKey: "",
     ttsRunId: 0,
     ttsAudio: null,
+    ttsWaitResolve: null,
     ttsAbort: null,
+    ttsPrefetch: null,
     ttsBlobCache: new Map(),
     ttsMsgSeq: 0,
     voiceMapSig: "",
@@ -1745,13 +1799,42 @@
     if (data.preview_shield !== undefined) {
       applyPreviewShield(data.preview_shield, { persistLocal: true });
     }
+    let watchModeTouched = false;
+    if (data.watch_mode !== undefined && VALID_WATCH_MODES.has(String(data.watch_mode))) {
+      state.watchMode = String(data.watch_mode);
+      watchModeTouched = true;
+    }
+    if (data.detected_watch_mode !== undefined && VALID_DETECTED_WATCH_MODES.has(String(data.detected_watch_mode || ""))) {
+      state.detectedWatchMode = String(data.detected_watch_mode || "");
+      watchModeTouched = true;
+    }
+    if (watchModeTouched) renderWatchModeUi();
     if (data.pilot && typeof data.pilot === "object") {
       applyPilotState(data.pilot);
-    } else if (typeof data.busy === "boolean") {
+    } else if (typeof data.busy === "boolean" || data.max_calls !== undefined) {
       renderPilotUi();
     }
 
     syncPreviewPolling();
+  }
+
+  function renderWatchModeUi(forceSelect = false) {
+    const mode = VALID_WATCH_MODES.has(state.watchMode) ? state.watchMode : "auto";
+    const det = VALID_DETECTED_WATCH_MODES.has(state.detectedWatchMode) ? state.detectedWatchMode : "";
+    setControlValueIfIdle(el.watchModeSelect, mode, forceSelect);
+    if (el.watchModeBadge) {
+      if (mode === "auto") {
+        el.watchModeBadge.textContent = det && WATCH_MODE_SHORT[det]
+          ? `자동: ${WATCH_MODE_SHORT[det]}`
+          : "자동: 창 선택 대기";
+      } else {
+        el.watchModeBadge.textContent = `고정: ${WATCH_MODE_SHORT[mode] || "일반 화면"}`;
+      }
+      el.watchModeBadge.dataset.mode = (mode === "auto" ? det : mode) || "idle";
+    }
+    if (el.watchModeVideoHint) {
+      el.watchModeVideoHint.hidden = !(mode === "video" || (mode === "auto" && det === "video"));
+    }
   }
 
   /* ---------- Preview Polling ---------- */
@@ -1991,6 +2074,11 @@
       }
       updatePersonaCount();
     }
+    const typingAuthorNote = !opts.syncAuthorNote && !opts.forceControls && document.activeElement === el.authorNoteInput;
+    if (!typingAuthorNote && cfg.author_note !== undefined && el.authorNoteInput) {
+      el.authorNoteInput.value = String(cfg.author_note || "");
+      updateAuthorNoteCount();
+    }
     if (cfg.cooldown_sec !== undefined) el.cooldownSec.value = String(cfg.cooldown_sec);
     if (cfg.threshold !== undefined) el.diffThreshold.value = String(cfg.threshold);
     if (cfg.stability_sec !== undefined) el.settleSec.value = String(cfg.stability_sec);
@@ -2003,7 +2091,11 @@
         }
       }
     }
-    if (cfg.max_calls !== undefined) el.maxCalls.value = String(cfg.max_calls);
+    if (cfg.max_calls !== undefined) {
+      el.maxCalls.value = String(cfg.max_calls);
+      const mc = Number(cfg.max_calls);
+      if (Number.isFinite(mc) && mc > 0) state.maxCalls = mc;
+    }
     if (cfg.skip_flat !== undefined) el.skipFlat.checked = Boolean(cfg.skip_flat);
     if (cfg.max_history !== undefined) el.historyTurns.value = String(cfg.max_history);
     if (cfg.max_tokens !== undefined && el.maxTokens) el.maxTokens.value = String(cfg.max_tokens);
@@ -2081,6 +2173,10 @@
       refreshAllAvatars(SELF_AVATAR_KEY);
     }
     syncSpeakerColors(cfg.speaker_colors);
+    if (cfg.watch_mode !== undefined && VALID_WATCH_MODES.has(String(cfg.watch_mode))) {
+      state.watchMode = String(cfg.watch_mode);
+    }
+    renderWatchModeUi(Boolean(opts.forceControls));
     applyPilotConfig(cfg, opts);
     if (Array.isArray(cfg.stickers)) {
       state.stickers = cfg.stickers;
@@ -2133,6 +2229,7 @@
       user_note: el.extraInstruction.value.trim(),
       persona_name: el.personaName ? el.personaName.value.trim() : "",
       persona_desc: el.personaDesc ? el.personaDesc.value.trim() : "",
+      author_note: el.authorNoteInput ? el.authorNoteInput.value.trim().slice(0, AUTHOR_NOTE_MAX) : "",
       cooldown_sec: Number(el.cooldownSec.value),
       threshold: Number(el.diffThreshold.value),
       stability_sec: Number(el.settleSec.value),
@@ -2150,9 +2247,13 @@
       memory_interval: clampMemoryInterval(el.memoryInterval ? el.memoryInterval.value : 20),
       ...buildTtsConfigBody(false),
       preview_enabled: Boolean(el.chkPreview.checked),
+      watch_mode: state.watchMode,
       preview_shield: state.previewShield,
       pilot_enabled: Boolean(state.pilotEnabled),
       pilot_speaker: state.pilotSpeaker,
+      pilot_cohosts: state.pilotCohosts.slice(),
+      pilot_read_mode: state.pilotReadMode,
+      pilot_wait_tts: Boolean(state.pilotWaitTts),
       pilot_interval_sec: state.pilotIntervalSec,
       pilot_max_actions: state.pilotMaxActions,
       pilot_confirm_choices: Boolean(state.pilotConfirmChoices),
@@ -2847,6 +2948,42 @@
       showToast(`페르소나 저장 실패: ${formatError(err)}`, "err");
     } finally {
       el.btnSavePersona.disabled = false;
+    }
+  }
+
+  /* ---------- Author Note ---------- */
+
+  function updateAuthorNoteCount() {
+    if (!el.authorNoteInput || !el.authorNoteCount) return;
+    const len = String(el.authorNoteInput.value || "").length;
+    el.authorNoteCount.textContent = `${len.toLocaleString("ko-KR")} / ${AUTHOR_NOTE_MAX.toLocaleString("ko-KR")}자`;
+  }
+
+  async function saveAuthorNote(explicitValue) {
+    if (!el.authorNoteInput) return false;
+    if (el.btnSaveAuthorNote) el.btnSaveAuthorNote.disabled = true;
+    if (el.btnClearAuthorNote) el.btnClearAuthorNote.disabled = true;
+    const raw = explicitValue !== undefined ? String(explicitValue) : String(el.authorNoteInput.value || "");
+    const authorNote = raw.trim().slice(0, AUTHOR_NOTE_MAX);
+    try {
+      const updated = await apiFetch("/api/config", {
+        method: "POST",
+        body: { author_note: authorNote },
+      });
+      if (updated && typeof updated === "object" && updated.author_note !== undefined) {
+        el.authorNoteInput.value = String(updated.author_note || "");
+      } else {
+        el.authorNoteInput.value = authorNote;
+      }
+      updateAuthorNoteCount();
+      showToast(explicitValue === "" ? "작가 노트를 비웠어요." : "작가 노트를 저장했어요.", "ok");
+      return true;
+    } catch (err) {
+      showToast(`작가 노트 저장 실패: ${formatError(err)}`, "err");
+      return false;
+    } finally {
+      if (el.btnSaveAuthorNote) el.btnSaveAuthorNote.disabled = false;
+      if (el.btnClearAuthorNote) el.btnClearAuthorNote.disabled = false;
     }
   }
 
@@ -4405,14 +4542,16 @@
     state.pendingVoiceMapRender = false;
   }
 
-  function putTtsBlobCache(key, blob) {
+  function putTtsBlobUrlCache(key, url) {
     if (state.ttsBlobCache.has(key)) {
       const existing = state.ttsBlobCache.get(key);
+      if (existing !== url) {
+        try { URL.revokeObjectURL(url); } catch {}
+      }
       state.ttsBlobCache.delete(key);
       state.ttsBlobCache.set(key, existing);
       return existing;
     }
-    const url = URL.createObjectURL(blob);
     state.ttsBlobCache.set(key, url);
     while (state.ttsBlobCache.size > TTS_BLOB_CACHE_MAX) {
       const oldestKey = state.ttsBlobCache.keys().next().value;
@@ -4421,6 +4560,13 @@
       try { URL.revokeObjectURL(oldestUrl); } catch {}
     }
     return url;
+  }
+
+  function putTtsBlobCache(key, blob) {
+    if (state.ttsBlobCache.has(key)) {
+      return putTtsBlobUrlCache(key, state.ttsBlobCache.get(key));
+    }
+    return putTtsBlobUrlCache(key, URL.createObjectURL(blob));
   }
 
   function getTtsBlobCache(key) {
@@ -4443,9 +4589,132 @@
     }
   }
 
+  function postPilotClientState(patch) {
+    if (!patch || typeof patch !== "object") return;
+    apiFetch("/api/pilot/client-state", { method: "POST", body: patch }).catch(() => {});
+  }
+
+  function reportPilotTtsState() {
+    const playing = Boolean(state.ttsPlaying);
+    const pending = Array.isArray(state.ttsQueue) ? state.ttsQueue.length : 0;
+    if (state.lastPilotTtsPlaying === playing && state.lastPilotTtsPending === pending) return;
+    state.lastPilotTtsPlaying = playing;
+    state.lastPilotTtsPending = pending;
+    postPilotClientState({ tts_playing: playing, tts_pending: pending });
+  }
+
+  function cancelTtsPrefetch(expectedCacheKey = "") {
+    const entry = state.ttsPrefetch;
+    if (!entry) return;
+    if (expectedCacheKey && entry.key !== expectedCacheKey) return;
+    state.ttsPrefetch = null;
+    entry.aborted = true;
+    if (entry.controller) {
+      try { entry.controller.abort(); } catch {}
+    }
+    if (entry.blobUrl) {
+      try { URL.revokeObjectURL(entry.blobUrl); } catch {}
+      entry.blobUrl = "";
+    }
+  }
+
+  async function fetchTtsAudioBlob(item, controller) {
+    const provider = item.provider || state.ttsProvider;
+    const speakBody = {
+      text: item.text,
+      speaker: item.speaker || "",
+      voice_id: item.voiceId || "",
+      lang: item.lang || "",
+      provider,
+    };
+    if (provider === "openai_tts") {
+      speakBody.reuse_key = el.chkOpenaiTtsReuse ? Boolean(el.chkOpenaiTtsReuse.checked) : true;
+    }
+    const res = await fetch("/api/tts/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(speakBody),
+      signal: controller ? controller.signal : undefined,
+    });
+    const ct = (res.headers && res.headers.get("content-type")) || "";
+    if (!res.ok || ct.includes("application/json")) {
+      const errObj = await res.json().catch(() => null);
+      throw new Error((errObj && errObj.error) || `HTTP ${res.status}`);
+    }
+    return res.blob();
+  }
+
+  function prefetchNextTtsItem(runId) {
+    if (runId !== state.ttsRunId) return;
+    const next = state.ttsQueue[0];
+    if (!next || next.previewUrl) {
+      cancelTtsPrefetch();
+      return;
+    }
+    const provider = next.provider || state.ttsProvider;
+    if (provider === "browser") {
+      cancelTtsPrefetch();
+      return;
+    }
+    const nextKey = buildTtsCacheKey(provider, next.text, next.voiceId || "", next.lang || "");
+    if (state.ttsBlobCache.has(nextKey)) {
+      if (state.ttsPrefetch && state.ttsPrefetch.key !== nextKey) cancelTtsPrefetch();
+      return;
+    }
+    if (state.ttsPrefetch && state.ttsPrefetch.key === nextKey) return;
+    cancelTtsPrefetch();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const entry = { key: nextKey, controller, blobUrl: "", aborted: false, promise: null };
+    state.ttsPrefetch = entry;
+    entry.promise = fetchTtsAudioBlob(next, controller)
+      .then((blob) => {
+        if (entry.aborted || runId !== state.ttsRunId) return "";
+        if (state.ttsPrefetch === entry || entry.claimed) {
+          entry.blobUrl = URL.createObjectURL(blob);
+          return entry.blobUrl;
+        }
+        return "";
+      })
+      .catch(() => {
+        if (state.ttsPrefetch === entry) state.ttsPrefetch = null;
+        return "";
+      });
+  }
+
+  function cleanupDroppedTtsItem(dropped) {
+    if (!dropped || typeof dropped !== "object") return;
+    if (dropped.blobUrl) {
+      try { URL.revokeObjectURL(dropped.blobUrl); } catch {}
+      dropped.blobUrl = "";
+    }
+    if (!dropped.previewUrl) {
+      const p = dropped.provider || state.ttsProvider;
+      if (p !== "browser") {
+        const k = buildTtsCacheKey(p, dropped.text, dropped.voiceId || "", dropped.lang || "");
+        cancelTtsPrefetch(k);
+      }
+    }
+  }
+
+  function enqueueTtsItem(item) {
+    state.ttsQueue.push(item);
+    while (state.ttsQueue.length > TTS_QUEUE_MAX) {
+      const dropped = state.ttsQueue.shift();
+      cleanupDroppedTtsItem(dropped);
+    }
+    if (state.ttsPlaying) {
+      if (state.ttsQueue.length >= 1) prefetchNextTtsItem(state.ttsRunId);
+      reportPilotTtsState();
+    }
+  }
+
   function stopTts() {
     state.ttsRunId += 1;
+    const prevQueue = state.ttsQueue;
     state.ttsQueue = [];
+    for (const dropped of prevQueue) cleanupDroppedTtsItem(dropped);
+    if (state.ttsPrefetch) state.ttsPrefetch.aborted = true;
+    cancelTtsPrefetch();
     if (state.ttsAbort) {
       try { state.ttsAbort.abort(); } catch {}
       state.ttsAbort = null;
@@ -4465,9 +4734,15 @@
         window.speechSynthesis.cancel();
       }
     } catch {}
+    if (state.ttsWaitResolve) {
+      const resolveFn = state.ttsWaitResolve;
+      state.ttsWaitResolve = null;
+      try { resolveFn(); } catch {}
+    }
     state.ttsPlaying = false;
     state.ttsCurrentKey = "";
     syncTtsPlayButtons();
+    reportPilotTtsState();
   }
 
   function playAudioUrl(url, runId) {
@@ -4481,8 +4756,10 @@
       state.ttsAudio = audio;
       const done = () => {
         if (state.ttsAudio === audio) state.ttsAudio = null;
+        if (state.ttsWaitResolve === done) state.ttsWaitResolve = null;
         resolve();
       };
+      state.ttsWaitResolve = done;
       audio.onended = done;
       audio.onerror = done;
       try {
@@ -4513,8 +4790,13 @@
           const match = synth.getVoices().find((v) => v && (v.voiceURI === voiceId || v.name === voiceId));
           if (match) utt.voice = match;
         }
-        utt.onend = () => resolve();
-        utt.onerror = () => resolve();
+        const done = () => {
+          if (state.ttsWaitResolve === done) state.ttsWaitResolve = null;
+          resolve();
+        };
+        state.ttsWaitResolve = done;
+        utt.onend = done;
+        utt.onerror = done;
         synth.speak(utt);
       } catch {
         resolve();
@@ -4551,44 +4833,50 @@
   async function playSingleTtsItem(item, runId) {
     if (runId !== state.ttsRunId) return;
     if (item.previewUrl) {
+      prefetchNextTtsItem(runId);
       await playAudioUrl(item.previewUrl, runId);
       return;
     }
     const provider = item.provider || state.ttsProvider;
     const text = item.text;
-    const speaker = item.speaker || "";
     const voiceId = item.voiceId || "";
     const lang = item.lang || "";
 
     if (provider === "browser") {
+      prefetchNextTtsItem(runId);
       await playBrowserTts(text, voiceId, lang, runId);
       return;
     }
 
     const cacheKey = buildTtsCacheKey(provider, text, voiceId, lang);
     let blobUrl = getTtsBlobCache(cacheKey);
+    if (!blobUrl && state.ttsPrefetch && state.ttsPrefetch.key === cacheKey) {
+      const entry = state.ttsPrefetch;
+      state.ttsPrefetch = null;
+      entry.claimed = true;
+      state.ttsAbort = entry.controller || null;
+      if (!entry.blobUrl && entry.promise) {
+        await entry.promise;
+      }
+      if (state.ttsAbort === entry.controller) state.ttsAbort = null;
+      if (runId !== state.ttsRunId) {
+        if (entry.blobUrl) {
+          try { URL.revokeObjectURL(entry.blobUrl); } catch {}
+          entry.blobUrl = "";
+        }
+        return;
+      }
+      if (entry.blobUrl) {
+        blobUrl = putTtsBlobUrlCache(cacheKey, entry.blobUrl);
+        entry.blobUrl = "";
+      }
+    }
     if (!blobUrl) {
       const controller = typeof AbortController === "function" ? new AbortController() : null;
       state.ttsAbort = controller;
       try {
-        const speakBody = { text, speaker, voice_id: voiceId, lang, provider };
-        if (provider === "openai_tts") {
-          speakBody.reuse_key = el.chkOpenaiTtsReuse ? Boolean(el.chkOpenaiTtsReuse.checked) : true;
-        }
-        const res = await fetch("/api/tts/speak", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(speakBody),
-          signal: controller ? controller.signal : undefined,
-        });
+        const blob = await fetchTtsAudioBlob(item, controller);
         if (state.ttsAbort === controller) state.ttsAbort = null;
-        if (runId !== state.ttsRunId) return;
-        const ct = (res.headers && res.headers.get("content-type")) || "";
-        if (!res.ok || ct.includes("application/json")) {
-          const errObj = await res.json().catch(() => null);
-          throw new Error((errObj && errObj.error) || `HTTP ${res.status}`);
-        }
-        const blob = await res.blob();
         if (runId !== state.ttsRunId) return;
         blobUrl = putTtsBlobCache(cacheKey, blob);
       } catch (err) {
@@ -4598,6 +4886,7 @@
         return;
       }
     }
+    prefetchNextTtsItem(runId);
     await playAudioUrl(blobUrl, runId);
   }
 
@@ -4605,17 +4894,18 @@
     if (state.ttsPlaying) return;
     state.ttsPlaying = true;
     const runId = state.ttsRunId;
-    syncTtsPlayButtons();
     while (state.ttsQueue.length > 0 && runId === state.ttsRunId) {
       const item = state.ttsQueue.shift();
       state.ttsCurrentKey = item.key || "";
       syncTtsPlayButtons();
+      reportPilotTtsState();
       await playSingleTtsItem(item, runId);
     }
     if (runId === state.ttsRunId) {
       state.ttsPlaying = false;
       state.ttsCurrentKey = "";
       syncTtsPlayButtons();
+      reportPilotTtsState();
     }
   }
 
@@ -4653,7 +4943,7 @@
     const target = resolveTtsTarget(speaker, false);
     if (!target.allowed) return false;
     notifyMissingTtsLang(hasMsgTts, target.lang);
-    state.ttsQueue.push({
+    enqueueTtsItem({
       key: msgKey || "",
       speaker,
       text: clean,
@@ -4684,7 +4974,7 @@
     }
     notifyMissingTtsLang(hasMsgTts, target.lang);
     stopTts();
-    state.ttsQueue.push({
+    enqueueTtsItem({
       key: msgKey,
       speaker: normSpeaker,
       text: clean,
@@ -4705,14 +4995,14 @@
 
     if (state.ttsProvider === "browser") {
       stopTts();
-      state.ttsQueue.push({ key: "", speaker: normSpeaker, text: sample, voiceId, lang, provider: "browser" });
+      enqueueTtsItem({ key: "", speaker: normSpeaker, text: sample, voiceId, lang, provider: "browser" });
       drainTtsQueue();
       return;
     }
     const hit = getActiveTtsVoices().find((v) => v.id === voiceId);
     if (hit && isSafeHttpsUrl(hit.preview_url)) {
       stopTts();
-      state.ttsQueue.push({ key: "", speaker: normSpeaker, text: "", previewUrl: hit.preview_url.trim(), provider: state.ttsProvider });
+      enqueueTtsItem({ key: "", speaker: normSpeaker, text: "", previewUrl: hit.preview_url.trim(), provider: state.ttsProvider });
       drainTtsQueue();
       return;
     }
@@ -4722,7 +5012,7 @@
     }
     showToast("무료 미리듣기 URL이 없어 짧은 샘플 1회를 합성해요.", "info");
     stopTts();
-    state.ttsQueue.push({ key: "", speaker: normSpeaker, text: sample, voiceId, lang, provider: state.ttsProvider });
+    enqueueTtsItem({ key: "", speaker: normSpeaker, text: sample, voiceId, lang, provider: state.ttsProvider });
     drainTtsQueue();
   }
 
@@ -4844,9 +5134,86 @@
     dot.className = "pilot-target-dot";
   }
 
+  function sanitizePilotCohosts(rawList, streamer) {
+    const exclude = normalizeSpeakerName(streamer) || "";
+    const out = [];
+    const seen = new Set();
+    if (!Array.isArray(rawList)) return out;
+    for (const item of rawList) {
+      const clean = normalizeSpeakerName(item);
+      if (!clean || clean === SELF_AVATAR_KEY || clean === exclude || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= PILOT_COHOSTS_MAX) break;
+    }
+    return out;
+  }
+
+  function renderPilotCohosts(opts = {}) {
+    const box = el.pilotCohostsBox;
+    if (!box) return;
+    const streamer = normalizeSpeakerName(state.pilotSpeaker) || "";
+    const base = Array.isArray(opts.speakers) ? opts.speakers : collectTtsSpeakers();
+    const candidates = [];
+    const seen = new Set();
+    const pushCand = (name) => {
+      const clean = normalizeSpeakerName(name);
+      if (!clean || clean === SELF_AVATAR_KEY || clean === streamer || seen.has(clean)) return;
+      seen.add(clean);
+      candidates.push(clean);
+    };
+    base.forEach(pushCand);
+    state.pilotCohosts.forEach(pushCand);
+    const selectedSet = new Set(state.pilotCohosts);
+    if (el.pilotCohostsHint) {
+      el.pilotCohostsHint.hidden = state.pilotCohosts.length > 0;
+    }
+    const sig = JSON.stringify({ streamer, candidates, selected: state.pilotCohosts });
+    if (!opts.force && sig === state.pilotCohostsSig) {
+      state.pendingPilotCohostsRender = false;
+      return;
+    }
+    if (!opts.force && isFocusInside(box)) {
+      state.pendingPilotCohostsRender = true;
+      return;
+    }
+    clearChildren(box);
+    if (candidates.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "hint";
+      empty.textContent = "선택할 다른 화자가 없어요.";
+      box.appendChild(empty);
+      state.pilotCohostsSig = sig;
+      state.pendingPilotCohostsRender = false;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const sp of candidates) {
+      const isSelected = selectedSet.has(sp);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = isSelected ? "speaker-chip pilot-cohost-chip active" : "speaker-chip pilot-cohost-chip";
+      btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+      btn.textContent = sp;
+      btn.addEventListener("click", () => {
+        const cur = new Set(state.pilotCohosts);
+        if (cur.has(sp)) {
+          cur.delete(sp);
+        } else if (cur.size < PILOT_COHOSTS_MAX) {
+          cur.add(sp);
+        }
+        state.pilotCohosts = sanitizePilotCohosts(Array.from(cur), state.pilotSpeaker);
+        renderPilotCohosts({ force: true });
+        savePartialConfig({ pilot_cohosts: state.pilotCohosts.slice() }, null);
+      });
+      frag.appendChild(btn);
+    }
+    box.appendChild(frag);
+    state.pilotCohostsSig = sig;
+    state.pendingPilotCohostsRender = false;
+  }
+
   function renderPilotSpeakerSelect(opts = {}) {
-    const sel = el.pilotSpeakerSelect;
-    if (!sel) return;
     const base = Array.isArray(opts.speakers) ? opts.speakers : collectTtsSpeakers();
     const saved = normalizeSpeakerName(state.pilotSpeaker) || "";
     const items = [];
@@ -4860,6 +5227,9 @@
     if (saved && saved !== SELF_AVATAR_KEY && !seen.has(saved)) {
       items.push(saved);
     }
+    renderPilotCohosts({ speakers: items, force: opts.force });
+    const sel = el.pilotSpeakerSelect;
+    if (!sel) return;
     const sig = JSON.stringify({ saved, items });
     if (!opts.force && sig === state.pilotSpeakerSig) {
       state.pendingPilotSpeakerRender = false;
@@ -4901,6 +5271,48 @@
     return parts.length > 0 ? `(${parts.join(" · ")})` : "";
   }
 
+  function resolvePilotPhase(p, enabled, autoRunning, pending) {
+    const raw = p && p.phase !== undefined && p.phase !== null ? String(p.phase).trim() : "";
+    if (raw && Object.prototype.hasOwnProperty.call(PILOT_PHASE_LABELS, raw)) {
+      if (raw === "off" && (autoRunning || pending)) {
+        return pending ? "pending_confirm" : "running";
+      }
+      if (raw === "off" && enabled && !autoRunning && !pending) return "idle";
+      return raw;
+    }
+    if (pending) return "pending_confirm";
+    if (autoRunning) return "running";
+    return enabled ? "idle" : "off";
+  }
+
+  function clearPilotTypingTimer() {
+    if (state.pilotTypingTimer) {
+      window.clearTimeout(state.pilotTypingTimer);
+      state.pilotTypingTimer = null;
+    }
+  }
+
+  function reportPilotTyping(isTyping, immediate = false) {
+    if (!isTyping) {
+      clearPilotTypingTimer();
+      if (!state.lastPilotTyping) return;
+      state.lastPilotTyping = false;
+      postPilotClientState({ typing: false });
+      return;
+    }
+    clearPilotTypingTimer();
+    state.pilotTypingTimer = window.setTimeout(() => {
+      state.pilotTypingTimer = null;
+      reportPilotTyping(false, true);
+    }, PILOT_TYPING_IDLE_MS);
+    const now = Date.now();
+    if (!state.lastPilotTyping || immediate || now - state.lastPilotTypingSentAt >= PILOT_TYPING_THROTTLE_MS) {
+      state.lastPilotTyping = true;
+      state.lastPilotTypingSentAt = now;
+      postPilotClientState({ typing: true });
+    }
+  }
+
   function renderPilotUi() {
     const enabled = Boolean(state.pilotEnabled);
     const busy = Boolean(state.pilotBusy);
@@ -4911,26 +5323,56 @@
     const pending = p.pending_action && typeof p.pending_action === "object" ? p.pending_action : null;
     const last = p.last_action && typeof p.last_action === "object" ? p.last_action : null;
     const lastErr = String(p.last_error || "").trim();
+    const resumePending = Boolean(p.resume_auto_after_pending && pending);
+    const autoActive = autoRunning || resumePending;
+    const phase = resolvePilotPhase(p, enabled, autoRunning, pending);
 
     if (el.pilotCountBadge) {
       el.pilotCountBadge.textContent = `${count} / ${maxAct}`;
     }
+    if (el.pilotCallLimitHint) {
+      const inputMaxCalls = el.maxCalls ? parseInt(String(el.maxCalls.value || ""), 10) : NaN;
+      const maxCalls = Number.isFinite(inputMaxCalls) && inputMaxCalls > 0
+        ? inputMaxCalls
+        : Math.max(1, Number(state.maxCalls) || 60);
+      if (maxCalls < maxAct) {
+        el.pilotCallLimitHint.textContent = `총 전송 한도(${maxCalls})가 최대 연속 클릭(${maxAct})보다 작아 먼저 멈출 수 있어요.`;
+        el.pilotCallLimitHint.hidden = false;
+      } else {
+        el.pilotCallLimitHint.hidden = true;
+      }
+    }
     const aiBusy = busy || Boolean(state.busy);
     if (el.btnPilotStep) el.btnPilotStep.disabled = !enabled || aiBusy;
     if (el.btnPilotAdvance) el.btnPilotAdvance.disabled = !enabled || busy;
-    if (el.btnPilotStart) el.btnPilotStart.disabled = !enabled || aiBusy || autoRunning;
+    if (el.btnPilotStart) el.btnPilotStart.disabled = !enabled || aiBusy || autoActive;
     if (el.btnPilotStop) {
-      el.btnPilotStop.disabled = !autoRunning;
-      el.btnPilotStop.classList.toggle("is-running", autoRunning);
+      el.btnPilotStop.disabled = !autoActive;
+      el.btnPilotStop.classList.toggle("is-running", autoActive);
     }
     if (el.btnPilotReset) el.btnPilotReset.disabled = busy;
 
-    if (el.pilotQuickActions) el.pilotQuickActions.hidden = !enabled && !autoRunning;
+    if (el.pilotQuickActions) el.pilotQuickActions.hidden = !enabled && !autoActive;
     if (el.btnQuickPilotStep) {
       el.btnQuickPilotStep.hidden = !enabled;
       el.btnQuickPilotStep.disabled = !enabled || aiBusy;
     }
-    if (el.btnQuickPilotStop) el.btnQuickPilotStop.hidden = !autoRunning;
+    if (el.btnQuickPilotStart) {
+      el.btnQuickPilotStart.hidden = !enabled || autoActive;
+      el.btnQuickPilotStart.disabled = !enabled || aiBusy || autoActive;
+    }
+    if (el.btnQuickPilotStop) el.btnQuickPilotStop.hidden = !autoActive;
+    if (el.btnQuickPilotAdvance) {
+      el.btnQuickPilotAdvance.hidden = !enabled;
+      el.btnQuickPilotAdvance.disabled = !enabled || busy;
+    }
+    if (el.pilotQuickStatus) {
+      const showStatus = enabled || autoActive;
+      const label = PILOT_PHASE_LABELS[phase] || "";
+      el.pilotQuickStatus.hidden = !showStatus || !label;
+      el.pilotQuickStatus.textContent = label;
+      el.pilotQuickStatus.dataset.phase = phase;
+    }
 
     if (el.pilotConfirmBanner && el.pilotConfirmText) {
       if (pending) {
@@ -4954,20 +5396,27 @@
     }
 
     if (el.pilotStatusText) {
-      if (lastErr) {
+      const isWaitPhase = phase === "thinking" || phase === "waiting_tts" || phase === "waiting_typing";
+      if (lastErr && !isWaitPhase) {
         el.pilotStatusText.className = "inline-result pilot-status is-err";
         el.pilotStatusText.textContent = `오류: ${lastErr}`;
-      } else if (pending) {
+      } else if (pending || phase === "pending_confirm") {
         el.pilotStatusText.className = "inline-result pilot-status is-warn";
-        const reason = String(pending.reason || pending.type || "").trim() || "동작 승인 필요";
+        const reason = pending ? (String(pending.reason || pending.type || "").trim() || "동작 승인 필요") : "동작 승인 필요";
         el.pilotStatusText.textContent = `확인 대기: ${reason}`;
-      } else if (autoRunning) {
+      } else if (isWaitPhase) {
+        el.pilotStatusText.className = "inline-result pilot-status is-ok";
+        el.pilotStatusText.textContent = lastErr ? `${PILOT_PHASE_LABELS[phase]} · 오류: ${lastErr}` : PILOT_PHASE_LABELS[phase];
+      } else if (autoRunning || phase === "running") {
         el.pilotStatusText.className = "inline-result pilot-status is-ok";
         const nextSec = p.next_in_sec !== null && p.next_in_sec !== undefined ? Number(p.next_in_sec) : NaN;
-        el.pilotStatusText.textContent = Number.isFinite(nextSec)
-          ? `자동 진행 중 (약 ${Math.max(0, Math.ceil(nextSec))}초 뒤)`
+        el.pilotStatusText.textContent = Number.isFinite(nextSec) && nextSec > 0
+          ? `자동 진행 중 (약 ${Math.ceil(nextSec)}초 뒤)`
           : "자동 진행 중";
-      } else if (!enabled) {
+      } else if (phase === "paused") {
+        el.pilotStatusText.className = "inline-result pilot-status is-warn";
+        el.pilotStatusText.textContent = "일시정지";
+      } else if (!enabled || phase === "off") {
         el.pilotStatusText.className = "inline-result pilot-status";
         el.pilotStatusText.textContent = "꺼짐";
       } else if (last) {
@@ -4989,6 +5438,15 @@
     const force = Boolean(opts.forceControls);
     if (cfg.pilot_enabled !== undefined) state.pilotEnabled = Boolean(cfg.pilot_enabled);
     if (cfg.pilot_speaker !== undefined) state.pilotSpeaker = normalizeSpeakerName(cfg.pilot_speaker) || "";
+    if (Array.isArray(cfg.pilot_cohosts)) {
+      state.pilotCohosts = sanitizePilotCohosts(cfg.pilot_cohosts, state.pilotSpeaker);
+    } else if (cfg.pilot_speaker !== undefined) {
+      state.pilotCohosts = sanitizePilotCohosts(state.pilotCohosts, state.pilotSpeaker);
+    }
+    if (cfg.pilot_read_mode !== undefined && VALID_PILOT_READ_MODES.has(String(cfg.pilot_read_mode))) {
+      state.pilotReadMode = String(cfg.pilot_read_mode);
+    }
+    if (cfg.pilot_wait_tts !== undefined) state.pilotWaitTts = Boolean(cfg.pilot_wait_tts);
     if (cfg.pilot_interval_sec !== undefined && (force || document.activeElement !== el.pilotInterval)) {
       state.pilotIntervalSec = clampPilotInt(cfg.pilot_interval_sec, 3, 30, 5);
     }
@@ -5004,6 +5462,8 @@
     if (cfg.preview_shield !== undefined) applyPreviewShield(cfg.preview_shield, { persistLocal: true, forceSync: force });
 
     setCheckboxIfIdle(el.chkPilotEnabled, state.pilotEnabled, force);
+    setControlValueIfIdle(el.pilotReadModeSelect, state.pilotReadMode, force);
+    setCheckboxIfIdle(el.pilotWaitTtsCheck, state.pilotWaitTts, force);
     setControlValueIfIdle(el.pilotInterval, state.pilotIntervalSec, force);
     setControlValueIfIdle(el.pilotMaxActions, state.pilotMaxActions, force);
     setCheckboxIfIdle(el.chkPilotConfirmChoices, state.pilotConfirmChoices, force);
@@ -5018,6 +5478,7 @@
     if (!pilot || typeof pilot !== "object") return;
     const autoRunning = Boolean(pilot.auto_running);
     if (autoRunning) state.pilotStopUnloadSent = false;
+    const rawPhase = pilot.phase !== undefined && pilot.phase !== null ? String(pilot.phase).trim() : "";
     state.pilot = {
       auto_running: autoRunning,
       action_count: Math.max(0, Number(pilot.action_count) || 0),
@@ -5026,6 +5487,10 @@
       last_action: pilot.last_action && typeof pilot.last_action === "object" ? pilot.last_action : null,
       last_error: String(pilot.last_error || ""),
       next_in_sec: pilot.next_in_sec !== undefined ? pilot.next_in_sec : null,
+      phase: Object.prototype.hasOwnProperty.call(PILOT_PHASE_LABELS, rawPhase) ? rawPhase : "",
+      has_deferred_action: Boolean(pilot.has_deferred_action),
+      resume_auto_after_pending: Boolean(pilot.resume_auto_after_pending),
+      pause_on_mouse: pilot.pause_on_mouse !== undefined ? Boolean(pilot.pause_on_mouse) : state.pilotPauseOnMouse,
     };
     renderPilotUi();
     syncPreviewPolling();
@@ -5107,7 +5572,28 @@
     if (el.pilotSpeakerSelect) {
       el.pilotSpeakerSelect.addEventListener("change", () => {
         state.pilotSpeaker = normalizeSpeakerName(el.pilotSpeakerSelect.value) || "";
-        savePartialConfig({ pilot_speaker: state.pilotSpeaker }, null);
+        const prevCohosts = JSON.stringify(state.pilotCohosts);
+        state.pilotCohosts = sanitizePilotCohosts(state.pilotCohosts, state.pilotSpeaker);
+        renderPilotCohosts({ force: true });
+        const patch = { pilot_speaker: state.pilotSpeaker };
+        if (JSON.stringify(state.pilotCohosts) !== prevCohosts) {
+          patch.pilot_cohosts = state.pilotCohosts.slice();
+        }
+        savePartialConfig(patch, null);
+      });
+    }
+    if (el.pilotReadModeSelect) {
+      el.pilotReadModeSelect.addEventListener("change", () => {
+        const val = String(el.pilotReadModeSelect.value || "");
+        if (!VALID_PILOT_READ_MODES.has(val)) return;
+        state.pilotReadMode = val;
+        savePartialConfig({ pilot_read_mode: val }, null);
+      });
+    }
+    if (el.pilotWaitTtsCheck) {
+      el.pilotWaitTtsCheck.addEventListener("change", () => {
+        state.pilotWaitTts = Boolean(el.pilotWaitTtsCheck.checked);
+        savePartialConfig({ pilot_wait_tts: state.pilotWaitTts }, null);
       });
     }
     if (el.pilotInterval) {
@@ -5148,12 +5634,20 @@
     if (el.btnQuickPilotStep) {
       el.btnQuickPilotStep.addEventListener("click", () => {
         const txt = el.chatInput ? el.chatInput.value.trim() : "";
+        if (el.chatInput) {
+          el.chatInput.value = "";
+          autoResizeInput();
+        }
+        state.pilotComposing = false;
+        reportPilotTyping(false, true);
         const body = txt ? buildPilotHwndBody({ user_text: txt }) : buildPilotHwndBody();
         postPilotAction("/api/pilot/step", body, null);
       });
     }
     if (el.btnPilotAdvance) el.btnPilotAdvance.addEventListener("click", () => postPilotAction("/api/pilot/advance", buildPilotHwndBody({ method: "click" }), null));
-    if (el.btnPilotStart) el.btnPilotStart.addEventListener("click", () => postPilotAction("/api/pilot/start", buildPilotHwndBody(), "자동 진행을 시작했어요."));
+    if (el.btnQuickPilotAdvance) el.btnQuickPilotAdvance.addEventListener("click", () => postPilotAction("/api/pilot/advance", buildPilotHwndBody({ method: "click" }), null));
+    if (el.btnPilotStart) el.btnPilotStart.addEventListener("click", () => postPilotAction("/api/pilot/start", buildPilotHwndBody(), null));
+    if (el.btnQuickPilotStart) el.btnQuickPilotStart.addEventListener("click", () => postPilotAction("/api/pilot/start", buildPilotHwndBody(), null));
     if (el.btnPilotStop) el.btnPilotStop.addEventListener("click", () => stopPilot());
     if (el.btnQuickPilotStop) el.btnQuickPilotStop.addEventListener("click", () => stopPilot());
     if (el.btnPilotReset) el.btnPilotReset.addEventListener("click", () => postPilotAction("/api/pilot/reset", {}, "누적 실행 횟수를 초기화했어요."));
@@ -6465,6 +6959,8 @@
   async function dispatchChatText(text, restoreOnError) {
     if (state.sendingChat || !text) return;
     const attach = Boolean(el.chkAttachScreen.checked);
+    state.pilotComposing = false;
+    reportPilotTyping(false, true);
 
     state.sendingChat = true;
     el.btnSend.disabled = true;
@@ -6489,7 +6985,8 @@
       state.sendingChat = false;
       el.btnSend.disabled = false;
       if (el.btnStickerPicker) el.btnStickerPicker.disabled = false;
-      el.chatInput.focus();
+      const pilotAuto = Boolean(state.pilot && state.pilot.auto_running);
+      if (!pilotAuto) el.chatInput.focus();
     }
   }
 
@@ -6908,6 +7405,7 @@
     bindDeferredFocusout(el.avatarList, () => state.pendingAvatarListRender, () => renderAvatarPanel());
     bindDeferredFocusout(el.sessionSelect, () => state.pendingSessionsRender, () => renderSessions());
     bindDeferredFocusout(el.pilotSpeakerSelect, () => state.pendingPilotSpeakerRender, () => renderPilotSpeakerSelect());
+    bindDeferredFocusout(el.pilotCohostsBox, () => state.pendingPilotCohostsRender, () => renderPilotCohosts());
     bindPilotEvents();
 
     if (el.dockAspectSelect) {
@@ -7038,6 +7536,15 @@
       });
     }
     el.btnRefreshWindows.addEventListener("click", () => loadWindows(false));
+    if (el.watchModeSelect) {
+      el.watchModeSelect.addEventListener("change", () => {
+        const val = String(el.watchModeSelect.value || "");
+        if (!VALID_WATCH_MODES.has(val)) return;
+        state.watchMode = val;
+        renderWatchModeUi();
+        savePartialConfig({ watch_mode: val }, null);
+      });
+    }
     el.btnStart.addEventListener("click", startWatcher);
     el.btnStop.addEventListener("click", stopWatcher);
     el.btnPause.addEventListener("click", togglePause);
@@ -7128,6 +7635,13 @@
 
     if (el.personaDesc) el.personaDesc.addEventListener("input", updatePersonaCount);
     if (el.btnSavePersona) el.btnSavePersona.addEventListener("click", savePersona);
+    if (el.authorNoteInput) el.authorNoteInput.addEventListener("input", updateAuthorNoteCount);
+    if (el.btnSaveAuthorNote) el.btnSaveAuthorNote.addEventListener("click", () => saveAuthorNote());
+    if (el.btnClearAuthorNote) el.btnClearAuthorNote.addEventListener("click", () => saveAuthorNote(""));
+    if (el.maxCalls) {
+      el.maxCalls.addEventListener("input", renderPilotUi);
+      el.maxCalls.addEventListener("change", renderPilotUi);
+    }
 
     if (el.btnAddAvatar) {
       el.btnAddAvatar.addEventListener("click", () => {
@@ -7291,7 +7805,30 @@
     el.btnScrollBottom.addEventListener("click", () => scrollToBottom(true));
 
     el.composerForm.addEventListener("submit", sendChat);
-    el.chatInput.addEventListener("input", autoResizeInput);
+    el.chatInput.addEventListener("input", () => {
+      autoResizeInput();
+      if (state.pilotComposing || el.chatInput.value.trim().length > 0) {
+        reportPilotTyping(true);
+      } else {
+        reportPilotTyping(false, true);
+      }
+    });
+    el.chatInput.addEventListener("compositionstart", () => {
+      state.pilotComposing = true;
+      reportPilotTyping(true);
+    });
+    el.chatInput.addEventListener("compositionend", () => {
+      state.pilotComposing = false;
+      if (el.chatInput.value.trim().length > 0) {
+        reportPilotTyping(true);
+      } else {
+        reportPilotTyping(false, true);
+      }
+    });
+    el.chatInput.addEventListener("blur", () => {
+      state.pilotComposing = false;
+      reportPilotTyping(false, true);
+    });
     el.chatInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
         ev.preventDefault();
@@ -7335,10 +7872,12 @@
     syncProviderView();
     MODEL_PROVIDERS.forEach(syncModelControls);
     updatePersonaCount();
+    updateAuthorNoteCount();
     renderAvatarPanel();
     renderStickerPanel();
     renderStickerPopover();
     renderSessions();
+    renderWatchModeUi();
     applyPreviewShield(state.previewShield, { persistLocal: false });
     renderPilotSpeakerSelect();
     renderPilotUi();

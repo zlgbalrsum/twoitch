@@ -2309,6 +2309,24 @@ html[data-theme="folklore"] .avatar-thumb {
   margin-top: 2px;
 }
 
+.watch-mode-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+
+.watch-mode-badge[data-mode="game"],
+.watch-mode-badge[data-mode="video"],
+.watch-mode-badge[data-mode="general"] {
+  background: var(--badge-bg);
+  border-color: var(--badge-border);
+  color: var(--badge-text);
+}
+
 /* Pilot mode panel & confirm banner */
 .pilot-warn {
   padding: 7px 9px;
@@ -2369,6 +2387,25 @@ html[data-theme="folklore"] .avatar-thumb {
   font-size: 11px;
   line-height: 1.42;
   word-break: break-word;
+}
+
+.pilot-cohosts-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pilot-cohost-chip {
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.pilot-cohost-chip.active {
+  background: var(--seg-active-bg);
+  border-color: var(--seg-active-border);
+  color: var(--seg-active-text);
 }
 
 .preview-empty {
@@ -3843,8 +3880,34 @@ html[data-theme="folklore"] .msg-system-pill {
 .pilot-quick-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
-  flex: 0 0 auto;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.pilot-quick-status {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  white-space: nowrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+
+.pilot-quick-status[data-phase="running"],
+.pilot-quick-status[data-phase="thinking"],
+.pilot-quick-status[data-phase="waiting_tts"],
+.pilot-quick-status[data-phase="waiting_typing"] {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.pilot-quick-status[data-phase="pending_confirm"] {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
 }
 
 .composer-hint {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import functools
 import io
 import math
 import os
@@ -19,7 +20,9 @@ class PilotError(RuntimeError):
     """대리 플레이 창 검증 또는 입력 실행 오류."""
 
 
-ALLOWED_ACTION_TYPES = {"click", "right_click", "key", "wait", "ask_user"}
+PILOT_ACTION_TYPES = ("click", "double_click", "right_click", "scroll", "key", "wait", "ask_user")
+ALLOWED_ACTION_TYPES = set(PILOT_ACTION_TYPES)
+ALLOWED_SCROLL_DIRECTIONS = {"up", "down"}
 ALLOWED_KEYS = {"space", "enter", "escape", "up", "down", "left", "right"}
 BLOCKED_PROCESS_NAMES = {
     "msedge.exe",
@@ -52,36 +55,63 @@ BLOCKED_PROCESS_NAMES = {
     "code.exe",
     "antigravity.exe",
 }
-DESTRUCTIVE_KEYWORDS = (
-    "quit",
-    "exit",
-    "종료",
-    "delete",
-    "삭제",
-    "remove",
-    "overwrite",
-    "덮어쓰기",
-    "new game",
-    "새 게임",
-    "처음부터",
-    "초기화",
-    "reset",
-    "uninstall",
-    "purchase",
+HARD_DESTRUCTIVE_KEYWORDS = (
     "결제",
-    "buy",
     "구매",
-    "save",
-    "저장",
-    "load",
-    "불러오기",
-    "로드",
+    "구입",
+    "충전",
+    "환불",
+    "삭제",
+    "지우기",
+    "지움",
+    "제거",
+    "초기화",
+    "리셋",
+    "덮어쓰",
+    "게임 종료",
+    "앱 종료",
+    "프로그램 종료",
+    "포맷",
+    "탈퇴",
+    "로그아웃",
+    "purchase",
+    "payment",
+    "buy",
+    "checkout",
+    "refund",
+    "delete",
+    "erase",
+    "remove",
+    "reset",
+    "overwrite",
+    "quit game",
+    "exit game",
+    "uninstall",
+    "format",
+    "logout",
+)
+SOFT_CONFIRM_KEYWORDS = (
+    "닫기",
     "나가기",
     "끝내기",
-    "닫기",
     "타이틀",
-    "재시작",
+    "저장",
+    "불러오기",
+    "로드",
+    "새 게임",
+    "처음부터",
+    "취소",
+    "save",
+    "load",
+    "new game",
+    "exit",
+    "close",
+    "quit",
+    "back",
+    "cancel",
+    "title",
 )
+DESTRUCTIVE_KEYWORDS = HARD_DESTRUCTIVE_KEYWORDS + SOFT_CONFIRM_KEYWORDS
 
 _VK_MAP: dict[str, int] = {
     "space": 0x20,
@@ -101,6 +131,8 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+WHEEL_DELTA = 120
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -173,50 +205,173 @@ class _INPUT(ctypes.Structure):
     ]
 
 
-def overlay_coord_grid(jpeg_bytes: bytes) -> bytes:
-    """JPEG 사본 위에 옅은 반투명 10x10 정규화 좌표 격자(0.1..0.9)를 그려 반환합니다."""
-    if not jpeg_bytes:
-        return jpeg_bytes
+@functools.lru_cache(maxsize=8)
+def _load_grid_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """격자 라벨용 TrueType 글꼴을 로드하고 실패 시 기본 글꼴로 폴백합니다."""
+    px = max(9, int(size))
+    candidates: list[str] = []
+    windir = str(os.environ.get("WINDIR") or "").strip()
+    if windir:
+        fonts_dir = Path(windir) / "Fonts"
+        for name in ("malgunbd.ttf", "arialbd.ttf", "malgun.ttf", "arial.ttf"):
+            candidates.append(str(fonts_dir / name))
+    candidates.extend(("malgunbd.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"))
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, px)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _flatten_to_rgba(img: Image.Image) -> Image.Image:
+    """알파 채널이 있는 이미지를 불투명 검정 배경에 합성한 RGBA 사본으로 반환합니다."""
+    has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+    if has_alpha:
+        black_bg = Image.new("RGBA", img.size, (0, 0, 0, 255))
+        return Image.alpha_composite(black_bg, img.convert("RGBA"))
+    return img.convert("RGBA")
+
+
+def draw_coord_grid_on_image(img: Image.Image) -> Image.Image:
+    """PIL.Image 사본(원본 크기 유지) 위에 고가독성 4변 눈금·교차점 십자 격자를 그립니다."""
+    base = _flatten_to_rgba(img.copy())
+    w, h = base.size
+    if w < MIN_GRID_IMAGE_PX or h < MIN_GRID_IMAGE_PX:
+        return base.convert("RGB")
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    short_side = min(w, h)
+    if short_side < 280 or w < 420:
+        font_size = 10
+        tick_len = 7
+        cross_r = 3
+    elif w < 900:
+        font_size = 12
+        tick_len = 10
+        cross_r = 4
+    else:
+        font_size = 14
+        tick_len = 11
+        cross_r = 5
+    font = _load_grid_font(font_size)
+
+    dash_len = 4
+    dash_step = 14
+    dash_color = (255, 255, 255, 30)
+    coords_x = [int(round(w * (idx / 10.0))) for idx in range(1, 10)]
+    coords_y = [int(round(h * (idx / 10.0))) for idx in range(1, 10)]
+
+    # 1) 극도로 옅은 보조 점선 (글자 획 가림 최소화)
+    for gx in coords_x:
+        for yy in range(tick_len + 2, max(tick_len + 2, h - tick_len - 2), dash_step):
+            draw.line([(gx, yy), (gx, min(h - tick_len - 2, yy + dash_len - 1))], fill=dash_color, width=1)
+    for gy in coords_y:
+        for xx in range(tick_len + 2, max(tick_len + 2, w - tick_len - 2), dash_step):
+            draw.line([(xx, gy), (min(w - tick_len - 2, xx + dash_len - 1), gy)], fill=dash_color, width=1)
+
+    # 2) 내부 교차점 작은 '+' 십자 표시
+    cross_shadow = (0, 0, 0, 70)
+    cross_white = (255, 255, 255, 95)
+    for gx in coords_x:
+        for gy in coords_y:
+            draw.line([(gx - cross_r + 1, gy + 1), (gx + cross_r + 1, gy + 1)], fill=cross_shadow, width=1)
+            draw.line([(gx + 1, gy - cross_r + 1), (gx + 1, gy + cross_r + 1)], fill=cross_shadow, width=1)
+            draw.line([(gx - cross_r, gy), (gx + cross_r, gy)], fill=cross_white, width=1)
+            draw.line([(gx, gy - cross_r), (gx, gy + cross_r)], fill=cross_white, width=1)
+
+    # 3) 4변 안쪽 짧은 눈금(tick) 및 4변 라벨
+    tick_shadow = (0, 0, 0, 150)
+    tick_white = (255, 255, 255, 215)
+    chip_bg = (0, 0, 0, 155)
+    chip_fg = (255, 255, 255, 238)
+    pad_x = 3
+    pad_y = 1
+
+    def _draw_chip(label: str, cx: int, cy: int, min_x: int, max_x: int, min_y: int, max_y: int) -> None:
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw = max(1, int(bbox[2] - bbox[0]))
+        th = max(1, int(bbox[3] - bbox[1]))
+        bw = tw + pad_x * 2
+        bh = th + pad_y * 2
+        bx = max(min_x, min(max_x - bw, cx - bw // 2))
+        by = max(min_y, min(max_y - bh, cy - bh // 2))
+        draw.rectangle([bx, by, bx + bw - 1, by + bh - 1], fill=chip_bg)
+        draw.text((bx + pad_x - bbox[0], by + pad_y - bbox[1]), label, fill=chip_fg, font=font)
+
+    sample_bb = draw.textbbox((0, 0), "0.5", font=font)
+    sample_w = max(14, int(sample_bb[2] - sample_bb[0]) + pad_x * 2)
+    sample_h = max(10, int(sample_bb[3] - sample_bb[1]) + pad_y * 2)
+    corner_x = tick_len + sample_w + 4
+    corner_y = tick_len + sample_h + 4
+    if corner_x * 2 >= w - 20:
+        corner_x = tick_len + 2
+    if corner_y * 2 >= h - 20:
+        corner_y = tick_len + 2
+
+    show_all_x = w >= 240
+    show_all_y = h >= 240
+    for idx in range(1, 10):
+        label = f"0.{idx}"
+        gx = coords_x[idx - 1]
+        gy = coords_y[idx - 1]
+
+        # 상·하단 눈금
+        draw.line([(gx + 1, 0), (gx + 1, tick_len)], fill=tick_shadow, width=1)
+        draw.line([(gx, 0), (gx, tick_len)], fill=tick_white, width=1)
+        draw.line([(gx + 1, h - 1 - tick_len), (gx + 1, h - 1)], fill=tick_shadow, width=1)
+        draw.line([(gx, h - 1 - tick_len), (gx, h - 1)], fill=tick_white, width=1)
+        if show_all_x or idx % 2 == 0:
+            _draw_chip(label, gx, tick_len + 2 + sample_h // 2, corner_x, w - corner_x, 1, h - 1)
+            _draw_chip(label, gx, h - tick_len - 2 - sample_h // 2, corner_x, w - corner_x, 1, h - 1)
+
+        # 좌·우단 눈금
+        draw.line([(0, gy + 1), (tick_len, gy + 1)], fill=tick_shadow, width=1)
+        draw.line([(0, gy), (tick_len, gy)], fill=tick_white, width=1)
+        draw.line([(w - 1 - tick_len, gy + 1), (w - 1, gy + 1)], fill=tick_shadow, width=1)
+        draw.line([(w - 1 - tick_len, gy), (w - 1, gy)], fill=tick_white, width=1)
+        if show_all_y or idx % 2 == 0:
+            _draw_chip(label, tick_len + 2 + sample_w // 2, gy, 1, w - 1, corner_y, h - corner_y)
+            _draw_chip(label, w - tick_len - 2 - sample_w // 2, gy, 1, w - 1, corner_y, h - corner_y)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def encode_pilot_jpeg(img: Image.Image, quality: int = 85) -> bytes:
+    """PIL.Image를 4:4:4(subsampling=0) 단일 고가독성 JPEG 바이트로 인코딩합니다."""
+    q = max(20, min(95, int(quality or 85)))
+    rgb = img if img.mode == "RGB" else _flatten_to_rgba(img).convert("RGB")
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=q, subsampling=0)
+    return buf.getvalue()
+
+
+def overlay_coord_grid(img_bytes: bytes, quality: int = 85) -> bytes:
+    """JPEG/PNG 사본 위에 고가독성 10x10 정규화 좌표 격자(0.1..0.9)를 그려 반환합니다."""
+    if not img_bytes:
+        return img_bytes
     try:
-        with Image.open(io.BytesIO(jpeg_bytes)) as opened:
+        with Image.open(io.BytesIO(img_bytes)) as opened:
             w, h = opened.size
             if w < MIN_GRID_IMAGE_PX or h < MIN_GRID_IMAGE_PX:
-                return jpeg_bytes
-            has_alpha = opened.mode in ("RGBA", "LA") or (opened.mode == "P" and "transparency" in opened.info)
-            if has_alpha:
-                black_bg = Image.new("RGBA", (w, h), (0, 0, 0, 255))
-                base = Image.alpha_composite(black_bg, opened.convert("RGBA"))
-            else:
-                base = opened.convert("RGBA")
-        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        font = ImageFont.load_default()
-        for idx in range(1, 10):
-            frac = idx / 10.0
-            label = f"0.{idx}"
-            gx = int(round(w * frac))
-            gy = int(round(h * frac))
-            draw.line([(gx + 1, 0), (gx + 1, h)], fill=(0, 0, 0, 48), width=1)
-            draw.line([(gx, 0), (gx, h)], fill=(255, 255, 255, 72), width=1)
-            draw.line([(0, gy + 1), (w, gy + 1)], fill=(0, 0, 0, 48), width=1)
-            draw.line([(0, gy), (w, gy)], fill=(255, 255, 255, 72), width=1)
-
-            if w >= 240 or idx % 2 == 0:
-                tx = max(2, min(w - 22, gx + 2))
-                draw.rectangle([tx - 1, 1, tx + 20, 12], fill=(0, 0, 0, 110))
-                draw.text((tx, 1), label, fill=(255, 255, 255, 195), font=font)
-
-            if h >= 240 or idx % 2 == 0:
-                ty = max(14, min(h - 13, gy + 2))
-                draw.rectangle([1, ty - 1, 22, ty + 10], fill=(0, 0, 0, 110))
-                draw.text((2, ty - 1), label, fill=(255, 255, 255, 195), font=font)
-
-        merged = Image.alpha_composite(base, overlay).convert("RGB")
-        buf = io.BytesIO()
-        merged.save(buf, format="JPEG", quality=84)
-        return buf.getvalue()
+                return img_bytes
+            src = opened.copy()
+        return encode_pilot_jpeg(draw_coord_grid_on_image(src), quality=quality)
     except Exception:
-        return jpeg_bytes
+        return img_bytes
+
+
+def _parse_norm_coord(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv) or not (0.0 <= fv <= 1.0):
+        return None
+    return round(max(0.01, min(0.99, fv)), 4)
 
 
 def validate_action(raw: Any) -> dict[str, Any] | None:
@@ -235,27 +390,65 @@ def validate_action(raw: Any) -> dict[str, Any] | None:
     else:
         needs_confirm = str(raw_nc or "").strip().lower() in ("true", "1", "yes", "on")
 
-    if atype in ("click", "right_click"):
-        rx = raw.get("x")
-        ry = raw.get("y")
-        if isinstance(rx, bool) or isinstance(ry, bool) or rx is None or ry is None:
+    if atype in ("click", "double_click", "right_click"):
+        cx = _parse_norm_coord(raw.get("x"))
+        cy = _parse_norm_coord(raw.get("y"))
+        if cx is None or cy is None:
             return None
-        try:
-            fx = float(rx)
-            fy = float(ry)
-        except (TypeError, ValueError):
-            return None
-        if not (math.isfinite(fx) and math.isfinite(fy)):
-            return None
-        if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
-            return None
-        cx = round(max(0.01, min(0.99, fx)), 4)
-        cy = round(max(0.01, min(0.99, fy)), 4)
         return {
             "type": atype,
             "x": cx,
             "y": cy,
             "key": "",
+            "direction": "",
+            "amount": 0,
+            "reason": reason,
+            "needs_confirm": needs_confirm,
+        }
+
+    if atype == "scroll":
+        raw_dir = raw.get("direction")
+        if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
+            direction = "down"
+        else:
+            direction = str(raw_dir).strip().lower()
+            if direction not in ALLOWED_SCROLL_DIRECTIONS:
+                return None
+        raw_amt = raw.get("amount")
+        if isinstance(raw_amt, bool):
+            return None
+        if raw_amt is None or (isinstance(raw_amt, str) and not raw_amt.strip()):
+            amount = 3
+        else:
+            try:
+                f_amt = float(raw_amt)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(f_amt):
+                return None
+            i_amt = int(round(f_amt))
+            amount = 3 if i_amt == 0 else max(1, min(10, i_amt))
+        rx = raw.get("x")
+        ry = raw.get("y")
+        if rx is None or (isinstance(rx, str) and not rx.strip()):
+            cx = 0.5
+        else:
+            cx = _parse_norm_coord(rx)
+            if cx is None:
+                return None
+        if ry is None or (isinstance(ry, str) and not ry.strip()):
+            cy = 0.5
+        else:
+            cy = _parse_norm_coord(ry)
+            if cy is None:
+                return None
+        return {
+            "type": "scroll",
+            "x": cx,
+            "y": cy,
+            "key": "",
+            "direction": direction,
+            "amount": amount,
             "reason": reason,
             "needs_confirm": needs_confirm,
         }
@@ -269,6 +462,8 @@ def validate_action(raw: Any) -> dict[str, Any] | None:
             "x": None,
             "y": None,
             "key": key,
+            "direction": "",
+            "amount": 0,
             "reason": reason,
             "needs_confirm": needs_confirm,
         }
@@ -278,20 +473,23 @@ def validate_action(raw: Any) -> dict[str, Any] | None:
         "x": None,
         "y": None,
         "key": "",
+        "direction": "",
+        "amount": 0,
         "reason": reason,
         "needs_confirm": needs_confirm,
     }
 
 
-def has_destructive_keyword(action: dict[str, Any]) -> bool:
-    """동작 사유(reason)에 명시적 파괴·중요 키워드가 포함되어 있는지 판별합니다."""
+def has_destructive_keyword(action: dict[str, Any], *, strict: bool = False) -> bool:
+    """동작 사유(reason)에 파괴·중요 키워드가 포함되어 있는지 판별합니다."""
     if not isinstance(action, dict):
         return False
     reason_low = str(action.get("reason") or "").lower()
-    return any(kw in reason_low for kw in DESTRUCTIVE_KEYWORDS)
+    keywords = DESTRUCTIVE_KEYWORDS if strict else HARD_DESTRUCTIVE_KEYWORDS
+    return any(kw in reason_low for kw in keywords)
 
 
-def is_destructive_action(action: dict[str, Any]) -> bool:
+def is_destructive_action(action: dict[str, Any], *, strict: bool = True) -> bool:
     """사용자 확인이 필요한 선택지·위험 동작인지 판별합니다."""
     if not isinstance(action, dict):
         return False
@@ -299,7 +497,7 @@ def is_destructive_action(action: dict[str, Any]) -> bool:
         return True
     if str(action.get("type") or "").strip().lower() == "ask_user":
         return True
-    return has_destructive_keyword(action)
+    return has_destructive_keyword(action, strict=strict)
 
 
 class _Win32PilotApi:
@@ -473,10 +671,11 @@ class _Win32PilotApi:
     def set_cursor_pos(self, x: int, y: int) -> bool:
         return bool(self._u().SetCursorPos(int(x), int(y)))
 
-    def send_mouse(self, flags: int) -> int:
+    def send_mouse(self, flags: int, mouse_data: int = 0) -> int:
         inp = _INPUT()
         inp.type = INPUT_MOUSE
-        inp.mi = _MOUSEINPUT(0, 0, 0, int(flags), 0, 0)
+        data_u32 = ctypes.c_uint32(int(mouse_data) & 0xFFFFFFFF).value
+        inp.mi = _MOUSEINPUT(0, 0, data_u32, int(flags), 0, 0)
         return int(self._u().SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
 
     def send_key(self, vk: int, key_up: bool = False) -> int:
@@ -589,6 +788,20 @@ class GamePilot:
         with self._lock:
             left, top, right, bottom = self.validate_target_window(h)
             target_root = int(api.get_root_window(h) or h)
+            is_pointer = atype in ("click", "double_click", "right_click", "scroll")
+            orig_pos: tuple[int, int] | None = None
+            orig_was_outside = False
+            if is_pointer:
+                try:
+                    raw_orig = api.get_cursor_pos()
+                    if raw_orig is not None:
+                        orig_pos = (int(raw_orig[0]), int(raw_orig[1]))
+                        orig_hit = int(api.window_from_point(orig_pos[0], orig_pos[1]) or 0)
+                        orig_root = int(api.get_root_window(orig_hit) or orig_hit) if orig_hit else 0
+                        orig_was_outside = (not orig_root) or (orig_root not in (h, target_root))
+                except Exception:
+                    orig_pos = None
+                    orig_was_outside = False
             try:
                 fg = int(api.get_foreground_window() or 0)
                 fg_root = int(api.get_root_window(fg) or fg) if fg else 0
@@ -604,7 +817,7 @@ class GamePilot:
                 left, top, right, bottom = self.validate_target_window(h)
                 target_root = int(api.get_root_window(h) or h)
 
-            if atype in ("click", "right_click"):
+            if is_pointer:
                 width = right - left
                 height = bottom - top
                 px = max(left, min(right - 1, int(round(left + float(clean["x"]) * width))))
@@ -615,33 +828,59 @@ class GamePilot:
                     raise PilotError(
                         "게임 창이 다른 창에 가려져 있어 클릭할 수 없어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
                     )
-                if not api.set_cursor_pos(px, py):
-                    raise PilotError("마우스 커서를 이동하지 못했습니다.")
-                cur_after = api.get_cursor_pos()
-                if cur_after is None or math.hypot(int(cur_after[0]) - px, int(cur_after[1]) - py) > 2.0:
-                    raise PilotError("마우스 커서가 목표 위치에 도달하지 못해 클릭을 취소했어요.")
-                hit_after = int(api.window_from_point(px, py) or 0)
-                hit_after_root = int(api.get_root_window(hit_after) or hit_after) if hit_after else 0
-                if not hit_after_root or hit_after_root != h:
-                    raise PilotError(
-                        "클릭 직전 게임 창이 다른 창에 가려져 입력을 취소했어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
-                    )
-                down_flag = MOUSEEVENTF_RIGHTDOWN if atype == "right_click" else MOUSEEVENTF_LEFTDOWN
-                up_flag = MOUSEEVENTF_RIGHTUP if atype == "right_click" else MOUSEEVENTF_LEFTUP
-                sent_down = int(api.send_mouse(down_flag))
-                if sent_down <= 0:
-                    raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
-                sent_up = 0
+                moved = False
+                restored_pos: tuple[int, int] | None = None
                 try:
-                    self._sleep(0.04)
+                    if not api.set_cursor_pos(px, py):
+                        raise PilotError("마우스 커서를 이동하지 못했습니다.")
+                    moved = True
+                    self._sleep(0.025)
+                    cur_after = api.get_cursor_pos()
+                    if cur_after is None or math.hypot(int(cur_after[0]) - px, int(cur_after[1]) - py) > 2.0:
+                        raise PilotError("마우스 커서가 목표 위치에 도달하지 못해 클릭을 취소했어요.")
+                    hit_after = int(api.window_from_point(px, py) or 0)
+                    hit_after_root = int(api.get_root_window(hit_after) or hit_after) if hit_after else 0
+                    if not hit_after_root or hit_after_root != h:
+                        raise PilotError(
+                            "클릭 직전 게임 창이 다른 창에 가려져 입력을 취소했어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
+                        )
+
+                    if atype == "scroll":
+                        amt = int(clean.get("amount") or 3)
+                        direction = str(clean.get("direction") or "down")
+                        signed_delta = (amt * WHEEL_DELTA) if direction == "up" else -(amt * WHEEL_DELTA)
+                        mouse_data = ctypes.c_uint32(signed_delta & 0xFFFFFFFF).value
+                        sent = int(api.send_mouse(MOUSEEVENTF_WHEEL, mouse_data))
+                        if sent <= 0:
+                            raise PilotError("마우스 스크롤 입력 전송에 실패했습니다.")
+                    else:
+                        down_flag = MOUSEEVENTF_RIGHTDOWN if atype == "right_click" else MOUSEEVENTF_LEFTDOWN
+                        up_flag = MOUSEEVENTF_RIGHTUP if atype == "right_click" else MOUSEEVENTF_LEFTUP
+                        clicks = 2 if atype == "double_click" else 1
+                        for c_idx in range(clicks):
+                            if c_idx > 0:
+                                self._sleep(0.06)
+                            sent_down = int(api.send_mouse(down_flag))
+                            if sent_down <= 0:
+                                raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
+                            sent_up = 0
+                            try:
+                                self._sleep(0.04)
+                            finally:
+                                try:
+                                    sent_up = int(api.send_mouse(up_flag))
+                                except Exception:
+                                    sent_up = 0
+                            if sent_up <= 0:
+                                raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
                 finally:
-                    try:
-                        sent_up = int(api.send_mouse(up_flag))
-                    except Exception:
-                        sent_up = 0
-                if sent_up <= 0:
-                    raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
-                self._last_cursor_pos = (px, py)
+                    if moved and orig_was_outside and orig_pos is not None:
+                        try:
+                            if api.set_cursor_pos(orig_pos[0], orig_pos[1]):
+                                restored_pos = orig_pos
+                        except Exception:
+                            restored_pos = None
+                self._last_cursor_pos = restored_pos if restored_pos is not None else (px, py)
                 self._last_exec_ts = float(self._monotonic())
                 return {"executed": True, "action": clean, "screen_pos": [px, py]}
 
@@ -693,8 +932,17 @@ class GamePilot:
         with self._lock:
             self._last_cursor_pos = (int(cur[0]), int(cur[1])) if cur is not None else None
 
-    def check_mouse_interrupt(self, threshold_px: int = 24) -> bool:
-        """사용자가 마우스를 threshold_px 이상 움직였는지 확인합니다."""
+    def check_mouse_interrupt(
+        self,
+        game_hwnd: int | None = None,
+        dpi: int = 96,
+        *,
+        threshold_px: int | None = None,
+    ) -> bool:
+        """사용자가 마우스를 임계 거리 이상 움직였는지 확인합니다.
+
+        game_hwnd가 주어지면 현재 커서 아래 루트 창이 해당 게임 창일 때만 True를 반환합니다.
+        """
         if self._platform != "nt" or self._api is None:
             return False
         with self._lock:
@@ -710,5 +958,29 @@ class GamePilot:
             return False
         if cur is None:
             return False
-        dist = math.hypot(int(cur[0]) - anchor[0], int(cur[1]) - anchor[1])
-        return dist >= max(1, int(threshold_px))
+        cx, cy = int(cur[0]), int(cur[1])
+        gh = 0
+        if game_hwnd is not None:
+            try:
+                gh = int(game_hwnd or 0)
+            except (TypeError, ValueError):
+                gh = 0
+        if gh > 0:
+            try:
+                hit = int(self._api.window_from_point(cx, cy) or 0)
+                hit_root = int(self._api.get_root_window(hit) or hit) if hit else 0
+                target_root = int(self._api.get_root_window(gh) or gh)
+            except Exception:
+                return False
+            if not hit_root or hit_root not in (gh, target_root):
+                return False
+        if threshold_px is not None:
+            eff_threshold = max(1, int(threshold_px))
+        else:
+            try:
+                dpi_val = int(dpi) if dpi else 96
+            except (TypeError, ValueError):
+                dpi_val = 96
+            eff_threshold = max(24, round(32 * dpi_val / 96))
+        dist = math.hypot(cx - anchor[0], cy - anchor[1])
+        return dist >= eff_threshold

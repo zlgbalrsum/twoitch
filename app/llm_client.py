@@ -74,8 +74,9 @@ _GEMINI_COMPANION_TTS_SCHEMA: dict[str, Any] = {
     },
     "required": ["messages"],
 }
-_PILOT_ACTION_ENUM = ["click", "right_click", "key", "wait", "ask_user"]
+_PILOT_ACTION_ENUM = ["click", "double_click", "right_click", "scroll", "key", "wait", "ask_user"]
 _PILOT_KEY_ENUM = ["", "space", "enter", "escape", "up", "down", "left", "right"]
+_PILOT_DIRECTION_ENUM = ["", "up", "down"]
 
 
 def _build_openai_companion_schema(tts_required: bool, pilot_enabled: bool) -> dict[str, Any]:
@@ -109,10 +110,12 @@ def _build_openai_companion_schema(tts_required: bool, pilot_enabled: bool) -> d
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "key": {"type": "string", "enum": list(_PILOT_KEY_ENUM)},
+                "direction": {"type": "string", "enum": list(_PILOT_DIRECTION_ENUM)},
+                "amount": {"type": "integer"},
                 "reason": {"type": "string"},
                 "needs_confirm": {"type": "boolean"},
             },
-            "required": ["type", "x", "y", "key", "reason", "needs_confirm"],
+            "required": ["type", "x", "y", "key", "direction", "amount", "reason", "needs_confirm"],
             "additionalProperties": False,
         }
         root_req.append("action")
@@ -161,10 +164,12 @@ def _build_gemini_companion_schema(tts_required: bool, pilot_enabled: bool) -> d
                 "x": {"type": "NUMBER"},
                 "y": {"type": "NUMBER"},
                 "key": {"type": "STRING", "enum": list(_PILOT_KEY_ENUM)},
+                "direction": {"type": "STRING", "enum": list(_PILOT_DIRECTION_ENUM)},
+                "amount": {"type": "INTEGER"},
                 "reason": {"type": "STRING"},
                 "needs_confirm": {"type": "BOOLEAN"},
             },
-            "required": ["type", "x", "y", "key", "reason", "needs_confirm"],
+            "required": ["type", "x", "y", "key", "direction", "amount", "reason", "needs_confirm"],
         }
         root_req.append("action")
     return {
@@ -881,6 +886,8 @@ def call_llm(
     pilot_enabled: bool = False,
     openai_response_format: dict[str, Any] | None = None,
     gemini_response_schema: dict[str, Any] | None = None,
+    pilot_confirm_choices: bool = False,
+    pilot_read_mode: str | None = None,
 ) -> str:
     """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다."""
     provider = str(cfg.get("provider") or "openai_compat").strip()
@@ -911,6 +918,13 @@ def call_llm(
     if reasoning_effort not in ("minimal", "low", "medium", "high"):
         reasoning_effort = ""
     mtok = int(max_tokens if max_tokens is not None else cfg.get("max_tokens", 4096))
+    if pilot_read_mode is None:
+        norm_read_mode = "summary" if pilot_enabled else "off"
+    else:
+        norm_read_mode = str(pilot_read_mode).strip().lower()
+        if norm_read_mode not in ("summary", "detailed", "off"):
+            norm_read_mode = "summary" if pilot_enabled else "off"
+
     hist = history or []
     u_text = str(user_text or "").strip() or "React to the current game screen."
     if tts_required and not pilot_enabled:
@@ -935,7 +949,10 @@ def call_llm(
         else:
             u_text += '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}]} with a "tts" field for every message.]'
     elif pilot_enabled:
+        tts_hint = ""
+        msg_fields = '{"speaker","text"}'
         if tts_required:
+            msg_fields = '{"speaker","text","tts"}'
             norm_tl = str(tts_lang or "").strip().lower()
             norm_ol = str(output_lang or "").strip().lower()
             if norm_tl == "ja" and norm_ol == "ko":
@@ -947,19 +964,26 @@ def call_llm(
                 tts_hint = f'Include natural spoken {tl_name} in "tts" for every message. '
             else:
                 tts_hint = 'Include a "tts" field for every message. '
-            u_text += (
-                '\n[Reminder: Return JSON {"messages":[{"speaker","text","tts"}],'
-                '"action":{"type","x","y","key","reason","needs_confirm"}}. '
-                f'{tts_hint}Use normalized 0.0..1.0 coordinates matching the grid overlay; '
-                'set "needs_confirm": true or "type": "ask_user" for choices or risky/uncertain actions.]'
-            )
+        if pilot_confirm_choices:
+            confirm_hint = 'set "needs_confirm": true or "type": "ask_user" for choices or risky/uncertain actions.'
         else:
-            u_text += (
-                '\n[Reminder: Return JSON {"messages":[{"speaker","text"}],'
-                '"action":{"type","x","y","key","reason","needs_confirm"}}. '
-                'Use normalized 0.0..1.0 coordinates matching the grid overlay; '
-                'set "needs_confirm": true or "type": "ask_user" for choices or risky/uncertain actions.]'
+            confirm_hint = (
+                'play autonomously (use "click", "double_click", "right_click", "scroll", or "key" freely with "needs_confirm": false; '
+                'only use "ask_user" or "needs_confirm": true for direct text input, irreversible destructive actions '
+                'such as delete/overwrite/payment/reset/quit game, or being stuck after retries).'
             )
+        if norm_read_mode == "summary":
+            read_hint = " Briefly read or summarize any new on-screen text in message 1 before acting."
+        elif norm_read_mode == "detailed":
+            read_hint = " Faithfully read important new on-screen text in message 1 before acting."
+        else:
+            read_hint = ""
+        u_text += (
+            f'\n[Reminder: Return JSON {{"messages":[{msg_fields}],'
+            '"action":{"type","x","y","key","direction","amount","reason","needs_confirm"}}. '
+            f'{tts_hint}Use normalized 0.0..1.0 coordinates matching the grid overlay; '
+            f'{confirm_hint}{read_hint}]'
+        )
     b64_img = base64.b64encode(image_jpeg).decode("ascii") if image_jpeg else None
 
     if provider == "vertex_sa":
@@ -999,6 +1023,8 @@ def call_llm(
         detail = str(cfg.get("openai_detail") or "auto").strip()
         if detail not in ("auto", "low", "high"):
             detail = "auto"
+        if (pilot_enabled or norm_read_mode != "off") and detail in ("auto", "low"):
+            detail = "high"
         headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",

@@ -54,6 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "selected_entries": [],
     "preview_enabled": True,
     "preview_shield": "none",  # "none" | "dim" | "blur" | "hide"
+    "watch_mode": "auto",  # "auto" | "game" | "video" | "general"
     "theme": "folklore",  # "folklore" | "halo_light" | "halo_dark" | "default" | "light"
     "chat_style": "bubble",  # "bubble" | "vn" | "stream"
     "font_family": "system",  # "system" | "malgun" | "serif" | "gungsuh" | "rounded" | "mono" | "custom"
@@ -73,16 +74,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dock_aspect": "native",  # "native" | "16:9" | "fill"
     "pilot_enabled": False,
     "pilot_speaker": "",
+    "pilot_cohosts": [],
     "pilot_interval_sec": 5,
     "pilot_max_actions": 30,
-    "pilot_confirm_choices": True,
+    "pilot_confirm_choices": False,
     "pilot_grid_overlay": True,
-    "pilot_pause_on_mouse": True,
+    "pilot_pause_on_mouse": False,
+    "pilot_read_mode": "summary",  # "summary" | "detailed" | "off"
+    "pilot_wait_tts": True,
     "cards_dir": "",
     "api_profiles": [],
     "active_profile_id": "",
     "persona_name": "",
     "persona_desc": "",
+    "author_note": "",
     "tts_enabled": False,
     "tts_auto_play": True,
     "tts_provider": "browser",  # "browser" | "elevenlabs" | "openai_tts" | "voicevox"
@@ -118,6 +123,8 @@ VALID_STICKER_MODES = {"off", "auto", "on"}
 VALID_LAYOUT_MODES = {"split", "theater"}
 VALID_DOCK_ASPECTS = {"native", "16:9", "fill"}
 VALID_PREVIEW_SHIELDS = {"none", "dim", "blur", "hide"}
+VALID_PILOT_READ_MODES = {"summary", "detailed", "off"}
+VALID_WATCH_MODES = {"auto", "game", "video", "general"}
 VALID_REASONING_EFFORTS = {"", "minimal", "low", "medium", "high"}
 VALID_NOTIFY_SOUNDS = {"off", "soft", "pop"}
 VALID_TTS_PROVIDERS = {"browser", "elevenlabs", "openai_tts", "voicevox"}
@@ -677,6 +684,8 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     psh = str(raw.get("preview_shield", cfg["preview_shield"])).strip().lower()
     if psh in VALID_PREVIEW_SHIELDS:
         cfg["preview_shield"] = psh
+    wmode = str(raw.get("watch_mode", cfg["watch_mode"])).strip().lower()
+    cfg["watch_mode"] = wmode if wmode in VALID_WATCH_MODES else "auto"
 
     theme = str(raw.get("theme", cfg["theme"])).strip()
     if theme == "office":
@@ -725,11 +734,28 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg["pilot_enabled"] = _to_bool(raw.get("pilot_enabled"), cfg["pilot_enabled"])
     if isinstance(raw.get("pilot_speaker"), str):
         cfg["pilot_speaker"] = raw["pilot_speaker"].strip()[:60]
+    raw_cohosts = raw.get("pilot_cohosts")
+    if isinstance(raw_cohosts, list):
+        cleaned_cohosts: list[str] = []
+        seen_cohosts: set[str] = set()
+        for item in raw_cohosts:
+            if not isinstance(item, str):
+                continue
+            cname = item.strip()[:60]
+            if cname and cname not in seen_cohosts:
+                seen_cohosts.add(cname)
+                cleaned_cohosts.append(cname)
+                if len(cleaned_cohosts) >= 20:
+                    break
+        cfg["pilot_cohosts"] = cleaned_cohosts
     cfg["pilot_interval_sec"] = _clamp_int(raw.get("pilot_interval_sec"), 3, 30, cfg["pilot_interval_sec"])
     cfg["pilot_max_actions"] = _clamp_int(raw.get("pilot_max_actions"), 1, 200, cfg["pilot_max_actions"])
     cfg["pilot_confirm_choices"] = _to_bool(raw.get("pilot_confirm_choices"), cfg["pilot_confirm_choices"])
     cfg["pilot_grid_overlay"] = _to_bool(raw.get("pilot_grid_overlay"), cfg["pilot_grid_overlay"])
     cfg["pilot_pause_on_mouse"] = _to_bool(raw.get("pilot_pause_on_mouse"), cfg["pilot_pause_on_mouse"])
+    prm = str(raw.get("pilot_read_mode", cfg["pilot_read_mode"])).strip().lower()
+    cfg["pilot_read_mode"] = prm if prm in VALID_PILOT_READ_MODES else "summary"
+    cfg["pilot_wait_tts"] = _to_bool(raw.get("pilot_wait_tts"), cfg["pilot_wait_tts"])
     if isinstance(raw.get("cards_dir"), str):
         cfg["cards_dir"] = raw["cards_dir"].strip()[:1024]
     if isinstance(raw.get("active_profile_id"), str):
@@ -738,6 +764,8 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["persona_name"] = raw["persona_name"].strip()[:32]
     if isinstance(raw.get("persona_desc"), str):
         cfg["persona_desc"] = raw["persona_desc"].strip()[:4000]
+    if isinstance(raw.get("author_note"), str):
+        cfg["author_note"] = raw["author_note"].replace("\r\n", "\n").replace("\r", "\n").strip()[:3000]
     cfg["tts_enabled"] = _to_bool(raw.get("tts_enabled"), cfg["tts_enabled"])
     cfg["tts_auto_play"] = _to_bool(raw.get("tts_auto_play"), cfg["tts_auto_play"])
     t_prov = str(raw.get("tts_provider", cfg["tts_provider"])).strip().lower()

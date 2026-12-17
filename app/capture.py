@@ -207,8 +207,8 @@ def list_windows() -> list[dict[str, Any]]:
     return results
 
 
-def capture_client_rgb(hwnd: int, max_width: int = 960) -> Image.Image | None:
-    """대상 창의 클라이언트 영역을 캡처해 비율 유지 RGB PIL.Image로 반환합니다."""
+def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, dict[str, Any]] | None:
+    """대상 창의 클라이언트 영역을 캡처해 (RGB PIL.Image, 메타 딕셔너리)로 반환합니다."""
     if os.name != "nt" or mss is None or not hwnd:
         return None
     try:
@@ -248,13 +248,32 @@ def capture_client_rgb(hwnd: int, max_width: int = 960) -> Image.Image | None:
             shot = sct.grab({"left": c_left, "top": c_top, "width": cw, "height": ch})
             img = Image.frombytes("RGB", shot.size, shot.rgb)
 
-        mw = max(64, int(max_width or 960))
+        mw = max(64, int(max_width or 1280))
         if img.width > mw:
             nh = max(1, round(img.height * (mw / img.width)))
             img = img.resize((mw, nh), Image.Resampling.LANCZOS)
-        return img
+        meta: dict[str, Any] = {
+            "hwnd": h_int,
+            "width": int(img.width),
+            "height": int(img.height),
+            "orig_width": int(cw),
+            "orig_height": int(ch),
+            "client_width": int(w),
+            "client_height": int(h),
+            "rect": (c_left, c_top, c_right, c_bottom),
+            "client_rect": (left, top, right, bottom),
+            "scale": round(img.width / cw, 6) if cw > 0 else 1.0,
+        }
+        return img, meta
     except Exception:
         return None
+
+
+def capture_client_rgb(hwnd: int, max_width: int = 960) -> Image.Image | None:
+    """대상 창의 클라이언트 영역을 캡처해 비율 유지 RGB PIL.Image로 반환합니다."""
+    mw = max(64, int(max_width or 960))
+    res = capture_window_pil(hwnd, max_width=mw)
+    return res[0] if res is not None else None
 
 
 def frame_signature(img: Image.Image) -> Any:
