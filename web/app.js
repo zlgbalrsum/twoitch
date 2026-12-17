@@ -3366,13 +3366,32 @@
     }
   }
 
+  function authorNoteDraftKey(scope) {
+    return scope === "session" ? `session:${state.activeSessionId || ""}` : "global";
+  }
+
   function setAuthorNoteScope(scope) {
     const next = scope === "session" ? "session" : "global";
     if (state.authorNoteScope === next) return;
     resetAuthorNotePresetConfirm();
+    // 범위를 바꿔도 저장하지 않은 초안이 사라지지 않게 범위별로 잠시 보관해요.
+    const drafts = state.authorNoteDrafts || (state.authorNoteDrafts = {});
+    const prev = state.authorNoteScope === "session" ? "session" : "global";
+    if (el.authorNoteInput) {
+      const cur = String(el.authorNoteInput.value || "");
+      const saved = prev === "session" ? String(state.sessionAuthorNote || "") : String(state.globalAuthorNote || "");
+      if (cur !== saved) drafts[authorNoteDraftKey(prev)] = cur;
+      else delete drafts[authorNoteDraftKey(prev)];
+    }
     state.authorNoteScope = next;
     state.authorNoteScopeInitialized = true;
     syncAuthorNoteUi({ forceInput: true });
+    const nextKey = authorNoteDraftKey(next);
+    if (el.authorNoteInput && typeof drafts[nextKey] === "string") {
+      el.authorNoteInput.value = drafts[nextKey];
+      delete drafts[nextKey];
+      updateAuthorNoteCount();
+    }
   }
 
   async function saveAuthorNote(explicitValue) {
@@ -5413,7 +5432,8 @@
       armTimeout(45000);
       audio.onloadedmetadata = () => {
         if (Number.isFinite(audio.duration) && audio.duration > 0) {
-          armTimeout(Math.max(20000, Math.min(180000, Math.ceil(audio.duration * 1000) + 10000)));
+          // 느린 배속에서는 실제 재생 시간이 길어지므로 배속으로 나눠 잘림을 막아요.
+          armTimeout(Math.max(20000, Math.min(360000, Math.ceil((audio.duration * 1000) / rate) + 10000)));
         }
       };
       state.ttsWaitResolve = done;
@@ -9065,7 +9085,18 @@
       }
     });
 
-    es.addEventListener("messages_cleared", () => {
+    es.addEventListener("messages_cleared", (ev) => {
+      const data = parseEventData(ev.data);
+      const sid = data && typeof data === "object" && data.session_id ? String(data.session_id) : "";
+      if (sid) {
+        // 대화방 생성·복제 알림: 진행 중인 전환은 스스로 목록을 불러오고,
+        // 이미 그 방을 보고 있으면 늦게 온 알림이 방금 불러온 목록을 지우지 않게 해요.
+        if (state.sessionBusy || sid === String(state.activeSessionId || "")) return;
+        stopTts();
+        clearMessageDrafts();
+        loadMessages();
+        return;
+      }
       stopTts();
       clearMessageList();
     });

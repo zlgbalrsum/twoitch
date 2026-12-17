@@ -4590,9 +4590,12 @@ class WatcherEngine:
                 delta_last_ts = now_d
                 delta_last_len[msg_idx] = len(text_so_far)
                 delta_emitted = True
+                # 원시 배열 인덱스 대신 확정 인덱스(앞선 객체는 같은 스레드에서 이미 확정/드롭 처리됨)를 써서
+                # 스티커 필터·빈 텍스트로 드롭된 항목이 있어도 확정 메시지의 msg_idx/pilot_msg_idx와 맞춥니다.
+                draft_idx = len(streamed_records)
                 self._broadcast(
                     "message_delta",
-                    {"turn_id": dtid, "msg_idx": int(msg_idx), "speaker": spk_clean, "text": txt_clean},
+                    {"turn_id": dtid, "msg_idx": int(draft_idx), "speaker": spk_clean, "text": txt_clean},
                 )
 
             def _should_cancel_stream() -> bool:
