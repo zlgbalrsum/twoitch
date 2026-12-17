@@ -52,6 +52,7 @@ _OPENAI_TTS_PRESET_VOICES: tuple[str, ...] = (
 )
 
 _CACHE_LOCK = threading.Lock()
+_IN_FLIGHT: dict[str, dict[str, Any]] = {}
 
 
 class TTSError(RuntimeError):
@@ -198,9 +199,12 @@ def list_tts_models(
             raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
         url = f"{_ELEVENLABS_BASE}/v1/models"
         try:
-            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout)
+            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise TTSError(llm_client.redact(f"ElevenLabs 모델 조회 실패: {exc}", secrets), 502) from exc
+        if 300 <= resp.status_code < 400:
+            _close_resp(resp)
+            raise TTSError("ElevenLabs 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
         if resp.status_code >= 400:
             raise TTSError(f"ElevenLabs 모델 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
         try:
@@ -241,7 +245,16 @@ def list_tts_models(
             }
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            resp = requests.get(f"{base}/models", headers=headers, timeout=timeout)
+            resp = requests.get(f"{base}/models", headers=headers, timeout=timeout, allow_redirects=False)
+            if 300 <= resp.status_code < 400:
+                _close_resp(resp)
+                return {
+                    "ok": True,
+                    "provider": "openai_tts",
+                    "source": "preset",
+                    "models": presets,
+                    "warning": "원격 모델 조회의 리디렉션 응답(3xx)이 차단되어 기본 목록을 표시해요.",
+                }
             if resp.status_code >= 400:
                 return {
                     "ok": True,
@@ -309,9 +322,12 @@ def list_tts_voices(
             raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
         url = f"{_ELEVENLABS_BASE}/v1/voices"
         try:
-            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout)
+            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise TTSError(llm_client.redact(f"ElevenLabs 보이스 조회 실패: {exc}", secrets), 502) from exc
+        if 300 <= resp.status_code < 400:
+            _close_resp(resp)
+            raise TTSError("ElevenLabs 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
         if resp.status_code >= 400:
             raise TTSError(f"ElevenLabs 보이스 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
         try:
@@ -352,7 +368,16 @@ def list_tts_voices(
             return {"ok": True, "provider": "openai_tts", "source": "preset", "voices": presets, "warning": ""}
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            resp = requests.get(f"{base}/audio/voices", headers=headers, timeout=timeout)
+            resp = requests.get(f"{base}/audio/voices", headers=headers, timeout=timeout, allow_redirects=False)
+            if 300 <= resp.status_code < 400:
+                _close_resp(resp)
+                return {
+                    "ok": True,
+                    "provider": "openai_tts",
+                    "source": "preset",
+                    "voices": presets,
+                    "warning": "커스텀 보이스 조회의 리디렉션 응답(3xx)이 차단되어 기본 10종을 표시해요.",
+                }
             if resp.status_code >= 400:
                 return {
                     "ok": True,
@@ -543,118 +568,167 @@ def synthesize_speech(
     if cache_file.parent != cache_base:
         raise TTSError("올바르지 않은 캐시 경로예요.", 500)
 
-    with _CACHE_LOCK:
-        if cache_file.is_file():
-            try:
-                data = cache_file.read_bytes()
-                if data:
-                    os.utime(cache_file, None)
-                    return data, content_type, True
-            except OSError:
-                pass
-
-    try:
-        if prov == "elevenlabs":
-            url = f"{_ELEVENLABS_BASE}/v1/text-to-speech/{urllib.parse.quote(vid, safe='')}?output_format=mp3_44100_128"
-            payload: dict[str, Any] = {
-                "text": clean,
-                "model_id": cache_spec["model"],
-                "voice_settings": {
-                    "stability": cache_spec["stability"],
-                    "similarity_boost": cache_spec["similarity"],
-                    "style": cache_spec["style"],
-                    "use_speaker_boost": cache_spec["boost"],
-                    "speed": speed,
-                },
-                "apply_text_normalization": cache_spec["norm"],
-            }
-            if resolved_lang in ("ja", "ko", "en"):
-                payload["language_code"] = resolved_lang
-            resp = requests.post(
-                url,
-                headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
-                json=payload,
-                timeout=timeout,
-                stream=True,
-            )
-            if resp.status_code >= 400:
-                err_txt = _extract_http_error(resp, secrets)
-                _close_resp(resp)
-                raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
-            audio = _read_bounded_audio(resp, "ElevenLabs")
-        elif prov == "openai_tts":
-            headers = {"Content-Type": "application/json"}
-            if key:
-                headers["Authorization"] = f"Bearer {key}"
-            payload = {
-                "model": cache_spec["model"],
-                "input": clean,
-                "voice": cache_spec["voice"],
-                "response_format": "mp3",
-                "speed": speed,
-            }
-            resp = requests.post(f"{cache_spec['base']}/audio/speech", headers=headers, json=payload, timeout=timeout, stream=True)
-            if resp.status_code >= 400:
-                err_txt = _extract_http_error(resp, secrets)
-                _close_resp(resp)
-                raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
-            audio = _read_bounded_audio(resp, "OpenAI TTS")
-        else:
-            q_resp = requests.post(
-                f"{cache_spec['base']}/audio_query",
-                params={"text": clean, "speaker": cache_spec["voice"]},
-                timeout=timeout,
-                allow_redirects=False,
-            )
-            if 300 <= q_resp.status_code < 400:
-                raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
-            if q_resp.status_code >= 400:
-                raise TTSError(f"VOICEVOX 쿼리 실패 ({q_resp.status_code}): {_extract_http_error(q_resp, secrets)}", q_resp.status_code)
-            query_obj = q_resp.json()
-            if not isinstance(query_obj, dict):
-                raise TTSError("VOICEVOX 쿼리 응답 형식이 올바르지 않아요.", 502)
-            query_obj["speedScale"] = speed
-            s_resp = requests.post(
-                f"{cache_spec['base']}/synthesis",
-                params={"speaker": cache_spec["voice"]},
-                json=query_obj,
-                timeout=timeout,
-                allow_redirects=False,
-                stream=True,
-            )
-            if 300 <= s_resp.status_code < 400:
-                _close_resp(s_resp)
-                raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
-            if s_resp.status_code >= 400:
-                err_txt = _extract_http_error(s_resp, secrets)
-                _close_resp(s_resp)
-                raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {err_txt}", s_resp.status_code)
-            audio = _read_bounded_audio(s_resp, "VOICEVOX")
-    except TTSError:
-        raise
-    except requests.Timeout as exc:
-        raise TTSError(llm_client.redact(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", secrets), 504) from exc
-    except requests.RequestException as exc:
-        raise TTSError(llm_client.redact(f"TTS 네트워크 오류: {exc}", secrets), 502) from exc
-    except Exception as exc:
-        raise TTSError(llm_client.redact(f"TTS 처리 중 오류가 발생했어요: {exc}", secrets), 502) from exc
-
-    if not audio:
-        raise TTSError("TTS 서버가 빈 오디오를 반환했어요.", 502)
-
-    with _CACHE_LOCK:
-        tmp: Path | None = None
-        try:
-            tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_bytes(audio)
-            os.replace(tmp, cache_file)
-            tmp = None
-            _prune_cache_locked(cache_dir)
-        except OSError:
-            if tmp is not None:
+    flight_key = str(cache_file)
+    my_flight: dict[str, Any] | None = None
+    while True:
+        wait_flight: dict[str, Any] | None = None
+        with _CACHE_LOCK:
+            if cache_file.is_file():
                 try:
-                    tmp.unlink(missing_ok=True)
+                    data = cache_file.read_bytes()
+                    if data:
+                        os.utime(cache_file, None)
+                        return data, content_type, True
                 except OSError:
                     pass
+            existing = _IN_FLIGHT.get(flight_key)
+            if existing is not None:
+                wait_flight = existing
+            else:
+                my_flight = {"event": threading.Event(), "audio": None, "error": None}
+                _IN_FLIGHT[flight_key] = my_flight
+                break
+        wait_flight["event"].wait(timeout=max(5.0, float(timeout) + 5.0))
+        if wait_flight["event"].is_set():
+            if wait_flight["error"] is not None:
+                err = wait_flight["error"]
+                if isinstance(err, TTSError):
+                    raise TTSError(str(err), err.status_code) from None
+                raise TTSError(str(err), 502) from None
+            if wait_flight["audio"] is not None:
+                return wait_flight["audio"], content_type, True
+        else:
+            raise TTSError(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", 504)
 
-    return audio, content_type, False
+    try:
+        try:
+            if prov == "elevenlabs":
+                url = f"{_ELEVENLABS_BASE}/v1/text-to-speech/{urllib.parse.quote(vid, safe='')}?output_format=mp3_44100_128"
+                payload: dict[str, Any] = {
+                    "text": clean,
+                    "model_id": cache_spec["model"],
+                    "voice_settings": {
+                        "stability": cache_spec["stability"],
+                        "similarity_boost": cache_spec["similarity"],
+                        "style": cache_spec["style"],
+                        "use_speaker_boost": cache_spec["boost"],
+                        "speed": speed,
+                    },
+                    "apply_text_normalization": cache_spec["norm"],
+                }
+                if resolved_lang in ("ja", "ko", "en"):
+                    payload["language_code"] = resolved_lang
+                resp = requests.post(
+                    url,
+                    headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                    json=payload,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                if 300 <= resp.status_code < 400:
+                    _close_resp(resp)
+                    raise TTSError("ElevenLabs 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+                if resp.status_code >= 400:
+                    err_txt = _extract_http_error(resp, secrets)
+                    _close_resp(resp)
+                    raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
+                audio = _read_bounded_audio(resp, "ElevenLabs")
+            elif prov == "openai_tts":
+                headers = {"Content-Type": "application/json"}
+                if key:
+                    headers["Authorization"] = f"Bearer {key}"
+                payload = {
+                    "model": cache_spec["model"],
+                    "input": clean,
+                    "voice": cache_spec["voice"],
+                    "response_format": "mp3",
+                    "speed": speed,
+                }
+                resp = requests.post(
+                    f"{cache_spec['base']}/audio/speech",
+                    headers=headers,
+                    json=payload,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                if 300 <= resp.status_code < 400:
+                    _close_resp(resp)
+                    raise TTSError("OpenAI TTS 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+                if resp.status_code >= 400:
+                    err_txt = _extract_http_error(resp, secrets)
+                    _close_resp(resp)
+                    raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
+                audio = _read_bounded_audio(resp, "OpenAI TTS")
+            else:
+                q_resp = requests.post(
+                    f"{cache_spec['base']}/audio_query",
+                    params={"text": clean, "speaker": cache_spec["voice"]},
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+                if 300 <= q_resp.status_code < 400:
+                    raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+                if q_resp.status_code >= 400:
+                    raise TTSError(f"VOICEVOX 쿼리 실패 ({q_resp.status_code}): {_extract_http_error(q_resp, secrets)}", q_resp.status_code)
+                query_obj = q_resp.json()
+                if not isinstance(query_obj, dict):
+                    raise TTSError("VOICEVOX 쿼리 응답 형식이 올바르지 않아요.", 502)
+                query_obj["speedScale"] = speed
+                s_resp = requests.post(
+                    f"{cache_spec['base']}/synthesis",
+                    params={"speaker": cache_spec["voice"]},
+                    json=query_obj,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                if 300 <= s_resp.status_code < 400:
+                    _close_resp(s_resp)
+                    raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+                if s_resp.status_code >= 400:
+                    err_txt = _extract_http_error(s_resp, secrets)
+                    _close_resp(s_resp)
+                    raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {err_txt}", s_resp.status_code)
+                audio = _read_bounded_audio(s_resp, "VOICEVOX")
+        except TTSError:
+            raise
+        except requests.Timeout as exc:
+            raise TTSError(llm_client.redact(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", secrets), 504) from exc
+        except requests.RequestException as exc:
+            raise TTSError(llm_client.redact(f"TTS 네트워크 오류: {exc}", secrets), 502) from exc
+        except Exception as exc:
+            raise TTSError(llm_client.redact(f"TTS 처리 중 오류가 발생했어요: {exc}", secrets), 502) from exc
+
+        if not audio:
+            raise TTSError("TTS 서버가 빈 오디오를 반환했어요.", 502)
+
+        with _CACHE_LOCK:
+            tmp: Path | None = None
+            try:
+                tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_bytes(audio)
+                os.replace(tmp, cache_file)
+                tmp = None
+                _prune_cache_locked(cache_dir)
+            except OSError:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        assert my_flight is not None
+        my_flight["audio"] = audio
+        return audio, content_type, False
+    except BaseException as exc:
+        if my_flight is not None:
+            my_flight["error"] = exc
+        raise
+    finally:
+        if my_flight is not None:
+            with _CACHE_LOCK:
+                if _IN_FLIGHT.get(flight_key) is my_flight:
+                    _IN_FLIGHT.pop(flight_key, None)
+            my_flight["event"].set()

@@ -509,7 +509,7 @@ def _list_st_cards(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             ext = p.suffix.lower()
             if ext not in card_loader.SUPPORTED_CARD_EXTS:
                 continue
-            if p.name.lower() == "secrets.json":
+            if p.name.lower() in _BLOCKED_CARD_FILENAMES:
                 continue
             try:
                 resolved = p.resolve()
@@ -575,7 +575,15 @@ def _parse_multipart_file(content_type: str, body: bytes) -> tuple[str, bytes]:
 
 class GameBuddyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
     def __init__(
         self,
@@ -695,7 +703,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         early_close = (
             getattr(self, "command", "") == "POST"
             and not getattr(self, "_body_consumed", False)
-            and int(status) in (400, 403, 413)
+            and int(status) in (400, 403, 411, 413)
         )
         if early_close:
             self.close_connection = True
@@ -718,6 +726,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
     def _read_body(self, max_bytes: int) -> bytes:
+        te_raw = str(self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te_raw and te_raw != "identity":
+            raise ValueError("Transfer-Encoding(chunked 등) 요청은 지원하지 않습니다. Content-Length 헤더를 사용해 주세요.")
         cl_raw = self.headers.get("Content-Length")
         if cl_raw is None:
             self._body_consumed = True
@@ -969,6 +980,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             while not self.server.engine._shutdown_event.is_set():  # noqa: SLF001
                 try:
                     ev, data = q.get(timeout=SSE_PING_INTERVAL)
+                    if ev is None:
+                        break
                     body = json.dumps(data, ensure_ascii=False)
                     self.wfile.write(f"event: {ev}\ndata: {body}\n\n".encode("utf-8"))
                     self.wfile.flush()
@@ -1060,6 +1073,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/watcher/stop":
+                self._read_body(MAX_JSON_BYTES)
                 state = self.server.engine.stop()
                 self._send_json({"ok": True, "state": state})
                 return
@@ -1072,11 +1086,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/watcher/reset-count":
+                self._read_body(MAX_JSON_BYTES)
                 state = self.server.engine.reset_count()
                 self._send_json({"ok": True, "state": state})
                 return
 
             if path == "/api/watcher/capture-now":
+                self._read_body(MAX_JSON_BYTES)
                 res = self.server.engine.capture_now()
                 self._send_json(res)
                 return
@@ -1090,11 +1106,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/chat/clear":
+                self._read_body(MAX_JSON_BYTES)
                 self.server.engine.clear_messages()
                 self._send_json({"ok": True})
                 return
 
             if path == "/api/chat/save":
+                self._read_body(MAX_JSON_BYTES)
                 res = self.server.engine.save_log(self.server.logs_dir)
                 self._send_json(res)
                 return
@@ -1317,6 +1335,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                         dark=bool(pal["dark"]),
                         caption_hex=str(pal["caption"]),
                         text_hex=str(pal["text"]),
+                        border_hex=str(pal.get("border") or ""),
                         icon_provider=lambda sz, _t=norm_theme: render_favicon_png(_t, sz),
                     )
                 )
@@ -1383,6 +1402,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 tts_playing: bool | None = None
                 tts_pending: int | None = None
                 typing: bool | None = None
+                seq: int | None = None
+                turn_id: str | None = None
+                is_lead: bool | None = None
                 if "tts_playing" in body and body["tts_playing"] is not None:
                     if not isinstance(body["tts_playing"], bool):
                         raise ValueError("tts_playing 값은 불리언(true/false)이어야 합니다.")
@@ -1396,10 +1418,26 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     if not isinstance(body["typing"], bool):
                         raise ValueError("typing 값은 불리언(true/false)이어야 합니다.")
                     typing = body["typing"]
+                if "seq" in body and body["seq"] is not None:
+                    raw_seq = body["seq"]
+                    if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 0:
+                        raise ValueError("seq 값은 0 이상의 정수여야 합니다.")
+                    seq = raw_seq
+                if "turn_id" in body and body["turn_id"] is not None:
+                    if not isinstance(body["turn_id"], str):
+                        raise ValueError("turn_id 값은 문자열이어야 합니다.")
+                    turn_id = body["turn_id"].strip()[:64]
+                if "is_lead" in body and body["is_lead"] is not None:
+                    if not isinstance(body["is_lead"], bool):
+                        raise ValueError("is_lead 값은 불리언(true/false)이어야 합니다.")
+                    is_lead = body["is_lead"]
                 res = self.server.engine.update_pilot_client_state(
                     tts_playing=tts_playing,
                     tts_pending=tts_pending,
                     typing=typing,
+                    seq=seq,
+                    turn_id=turn_id,
+                    is_lead=is_lead,
                 )
                 self._send_json({"ok": True, **res})
                 return
@@ -1629,15 +1667,24 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 req_speaker = str(body.get("speaker") or "").strip()
                 req_voice_id = str(body.get("voice_id") or "").strip()
                 req_lang = str(body.get("lang") or "").strip()
-                if req_speaker and (not req_voice_id or not req_lang):
+                if req_speaker:
                     vmap = cfg.get("tts_voice_map") or {}
-                    if req_speaker not in vmap:
-                        resolved_entry = self.server.config_store.get_tts_voice(req_speaker)
-                        if isinstance(resolved_entry, dict):
-                            if not req_voice_id:
-                                req_voice_id = str(resolved_entry.get("voice_id") or "").strip()
-                            if not req_lang:
-                                req_lang = str(resolved_entry.get("lang") or "").strip()
+                    resolved_entry = (
+                        vmap.get(req_speaker)
+                        if (isinstance(vmap, dict) and req_speaker in vmap)
+                        else self.server.config_store.get_tts_voice(req_speaker)
+                    )
+                    if isinstance(resolved_entry, dict):
+                        if bool(resolved_entry.get("muted", False)):
+                            self._send_json(
+                                {"ok": False, "error": "음소거된 화자는 음성을 합성하지 않아요."},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        if not req_voice_id:
+                            req_voice_id = str(resolved_entry.get("voice_id") or "").strip()
+                        if not req_lang:
+                            req_lang = str(resolved_entry.get("lang") or "").strip()
                 try:
                     audio, ctype, hit = tts_mod.synthesize_speech(
                         cfg=cfg,

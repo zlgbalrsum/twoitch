@@ -12,6 +12,7 @@ from typing import Any, Callable
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 PM_NOREMOVE = 0x0000
+MOD_NOREPEAT = 0x4000
 VK_F8 = 0x77
 VK_F9 = 0x78
 HOTKEY_ID_F8 = 1
@@ -134,8 +135,8 @@ class HotkeyManager:
             msg = _MSG()
             user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
 
-            reg_f8 = bool(user32.RegisterHotKey(None, HOTKEY_ID_F8, 0, VK_F8))
-            reg_f9 = bool(user32.RegisterHotKey(None, HOTKEY_ID_F9, 0, VK_F9))
+            reg_f8 = bool(user32.RegisterHotKey(None, HOTKEY_ID_F8, MOD_NOREPEAT, VK_F8))
+            reg_f9 = bool(user32.RegisterHotKey(None, HOTKEY_ID_F9, MOD_NOREPEAT, VK_F9))
             self._status = {"f8": reg_f8, "f9": reg_f9}
             self._ready.set()
 
@@ -154,7 +155,15 @@ class HotkeyManager:
                     self._last_fire[hid] = now
                     try:
                         if hid == HOTKEY_ID_F8 and self._on_f8 is not None:
-                            self._on_f8()
+                            cb = self._on_f8
+
+                            def _run_f8(fn: Callable[[], None] = cb) -> None:
+                                try:
+                                    fn()
+                                except Exception:
+                                    pass
+
+                            threading.Thread(target=_run_f8, name="hotkey-f8", daemon=True).start()
                         elif hid == HOTKEY_ID_F9 and self._on_f9 is not None:
                             self._on_f9()
                     except Exception:

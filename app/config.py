@@ -7,17 +7,21 @@ import copy
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import threading
+import time
 from typing import Any
+import urllib.parse
 import uuid
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_USER_NOTE = "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마."
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "provider": "openai_compat",  # "openai_compat" | "gemini_native"
@@ -49,7 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "active_session_id": "",
     "prompt_mode": "compact",  # "compact" | "full"
     "output_lang": "ko",  # "ko" | "ja" | "en" | "card"
-    "user_note": "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마.",
+    "user_note": DEFAULT_USER_NOTE,
     "card_path": "",
     "selected_entries": [],
     "preview_enabled": True,
@@ -462,8 +466,38 @@ def parse_vertex_sa_json(raw: Any) -> dict[str, str]:
 
     project_id = str(obj.get("project_id") or "").strip()
     token_uri = str(obj.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
-    if not (token_uri.startswith("https://") or token_uri.startswith("http://")):
-        raise ValueError("서비스 계정 JSON의 token_uri는 http(s) 주소여야 합니다.")
+    parsed_uri = urllib.parse.urlsplit(token_uri)
+    if parsed_uri.scheme.lower() != "https" or not parsed_uri.netloc or not parsed_uri.hostname:
+        raise ValueError("서비스 계정 JSON의 token_uri는 https:// 주소여야 합니다.")
+    if parsed_uri.username is not None or parsed_uri.password is not None:
+        raise ValueError("서비스 계정 JSON의 token_uri에는 인증 정보를 포함할 수 없습니다.")
+    host = parsed_uri.hostname.strip().lower().rstrip(".")
+    if (
+        not host
+        or host in ("localhost", "localhost.localdomain", "metadata", "metadata.google.internal")
+        or host.endswith(".localhost")
+        or host.endswith(".internal")
+    ):
+        raise ValueError("서비스 계정 JSON의 token_uri 호스트가 허용되지 않습니다.")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        checks = [ip_obj]
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped is not None:
+            checks.append(mapped)
+        for cand_ip in checks:
+            if (
+                cand_ip.is_private
+                or cand_ip.is_loopback
+                or cand_ip.is_link_local
+                or cand_ip.is_multicast
+                or cand_ip.is_reserved
+                or cand_ip.is_unspecified
+            ):
+                raise ValueError("서비스 계정 JSON의 token_uri에 내부·예약 IP는 사용할 수 없습니다.")
 
     out = {
         "type": str(obj.get("type") or "service_account").strip(),
@@ -827,11 +861,17 @@ class ConfigStore:
             "openai_tts": "",
         }
         self._load_backup_failed = False
+        self._startup_warning: str = ""
         self._load()
 
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def startup_warning(self) -> str:
+        with self._lock:
+            return self._startup_warning
 
     def _backup_corrupt_file_locked(self) -> bool:
         try:
@@ -860,16 +900,22 @@ class ConfigStore:
             except Exception:
                 if not self._backup_corrupt_file_locked():
                     self._load_backup_failed = True
+                    self._startup_warning = "설정 파일이 손상되었고 백업에도 실패해 덮어쓰기를 중단했어요. config.json을 먼저 확인해 주세요."
+                else:
+                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요."
                 return
             if not isinstance(raw, dict):
                 if not self._backup_corrupt_file_locked():
                     self._load_backup_failed = True
+                    self._startup_warning = "설정 파일이 손상되었고 백업에도 실패해 덮어쓰기를 중단했어요. config.json을 먼저 확인해 주세요."
+                else:
+                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요."
                 return
             self._config = _sanitize_config(raw)
             for field in _SECRET_FIELDS:
                 val = raw.get(field, "")
                 self._secrets_enc[field] = val if isinstance(val, str) else ""
-            # 힌트 계산 (복호화 실패 시 빈 힌트)
+            # 힌트 계산 (DPAPI 복호화 실패 시 암호문 보존 + 경고)
             oa_plain = unprotect_secret(self._secrets_enc["openai_api_key_enc"])
             gm_plain = unprotect_secret(self._secrets_enc["gemini_api_key_enc"])
             vp_plain = unprotect_secret(self._secrets_enc["vertex_proxy_key_enc"])
@@ -882,24 +928,25 @@ class ConfigStore:
             self._key_hints["elevenlabs"] = mask_key_hint(el_plain)
             self._key_hints["openai_tts"] = mask_key_hint(ot_plain)
             self._key_hints["vertex_sa_email"] = ""
-            if self._secrets_enc["openai_api_key_enc"] and not oa_plain:
-                self._secrets_enc["openai_api_key_enc"] = ""
-            if self._secrets_enc["gemini_api_key_enc"] and not gm_plain:
-                self._secrets_enc["gemini_api_key_enc"] = ""
-            if self._secrets_enc["vertex_proxy_key_enc"] and not vp_plain:
-                self._secrets_enc["vertex_proxy_key_enc"] = ""
-            if self._secrets_enc["elevenlabs_api_key_enc"] and not el_plain:
-                self._secrets_enc["elevenlabs_api_key_enc"] = ""
-            if self._secrets_enc["openai_tts_api_key_enc"] and not ot_plain:
-                self._secrets_enc["openai_tts_api_key_enc"] = ""
+            dpapi_failed = False
+            sa_invalid = False
+            for field, plain in (
+                ("openai_api_key_enc", oa_plain),
+                ("gemini_api_key_enc", gm_plain),
+                ("vertex_proxy_key_enc", vp_plain),
+                ("elevenlabs_api_key_enc", el_plain),
+                ("openai_tts_api_key_enc", ot_plain),
+            ):
+                if self._secrets_enc[field] and not plain:
+                    dpapi_failed = True
             if sa_plain:
                 try:
                     sa_obj = parse_vertex_sa_json(sa_plain)
                     self._key_hints["vertex_sa_email"] = mask_email_hint(sa_obj["client_email"])
                 except Exception:
-                    self._secrets_enc["vertex_sa_enc"] = ""
+                    sa_invalid = True
             elif self._secrets_enc["vertex_sa_enc"]:
-                self._secrets_enc["vertex_sa_enc"] = ""
+                dpapi_failed = True
 
             # 저장된 API 연결 프로필 복원
             raw_profiles = raw.get("api_profiles")
@@ -923,17 +970,18 @@ class ConfigStore:
                     sa_enc = str(item.get("sa_json_enc") or "") if isinstance(item.get("sa_json_enc"), str) else ""
                     api_plain = unprotect_secret(api_enc) if api_enc else ""
                     if api_enc and not api_plain:
-                        api_enc = ""
+                        dpapi_failed = True
                     if px_enc and not unprotect_secret(px_enc):
-                        px_enc = ""
+                        dpapi_failed = True
                     if sa_enc:
                         sp = unprotect_secret(sa_enc)
-                        try:
-                            if not sp:
-                                raise ValueError()
-                            parse_vertex_sa_json(sp)
-                        except Exception:
-                            sa_enc = ""
+                        if not sp:
+                            dpapi_failed = True
+                        else:
+                            try:
+                                parse_vertex_sa_json(sp)
+                            except Exception:
+                                sa_invalid = True
                     b_url_raw = str(item.get("base_url") or "").strip()
                     b_url = "" if not b_url_raw else _sanitize_url(b_url_raw, "")
                     prof = {
@@ -954,6 +1002,10 @@ class ConfigStore:
             self._profiles = loaded_profiles
             if self._config["active_profile_id"] and self._config["active_profile_id"] not in seen_pids:
                 self._config["active_profile_id"] = ""
+            if dpapi_failed:
+                self._startup_warning = "일부 저장된 API 키를 복호화하지 못했어요(암호문은 보존됨). 다른 Windows 계정으로 옮겼다면 키를 다시 입력해 주세요."
+            elif sa_invalid:
+                self._startup_warning = "일부 저장된 서비스 계정 설정을 확인하지 못했어요(원본은 보존됨). 설정을 다시 확인해 주세요."
 
     def _public_profile(self, prof: dict[str, str]) -> dict[str, Any]:
         pid = prof["id"]
@@ -972,13 +1024,20 @@ class ConfigStore:
             "updated_at": prof.get("updated_at", ""),
         }
 
-    def _save_locked(self) -> None:
+    def _save_locked(
+        self,
+        *,
+        config: dict[str, Any] | None = None,
+        secrets_enc: dict[str, str] | None = None,
+    ) -> None:
         if self._load_backup_failed:
             if not self._backup_corrupt_file_locked():
                 raise OSError("손상된 기존 config.json 백업에 실패해 덮어쓰기를 중단했습니다.")
             self._load_backup_failed = False
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = copy.deepcopy(self._config)
+        cfg_src = self._config if config is None else config
+        enc_src = self._secrets_enc if secrets_enc is None else secrets_enc
+        payload = copy.deepcopy(cfg_src)
         payload["api_profiles"] = [
             {
                 "id": p["id"],
@@ -996,8 +1055,8 @@ class ConfigStore:
             for p in self._profiles
         ]
         for field in _SECRET_FIELDS:
-            if self._secrets_enc.get(field):
-                payload[field] = self._secrets_enc[field]
+            if enc_src.get(field):
+                payload[field] = enc_src[field]
         # 절대 평문 키 키명이 포함되지 않도록 보장
         for forbidden in (
             "openai_api_key",
@@ -1014,11 +1073,27 @@ class ConfigStore:
             payload.pop(forbidden, None)
         tmp = self._path.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")
         text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        with tmp.open("w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self._path)
+        replaced = False
+        try:
+            with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, self._path)
+                    replaced = True
+                    break
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != 5 or attempt >= 3:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            if not replaced:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def get_config(self) -> dict[str, Any]:
         """내부용 설정 사본(시크릿 미포함)을 반환합니다."""
@@ -1221,10 +1296,10 @@ class ConfigStore:
                     new_enc["openai_tts_api_key_enc"] = protect_secret(raw_ot)
                     new_hints["openai_tts"] = mask_key_hint(raw_ot)
 
+            self._save_locked(config=new_cfg, secrets_enc=new_enc)
             self._config = new_cfg
             self._secrets_enc = new_enc
             self._key_hints = new_hints
-            self._save_locked()
             return self.to_public_dict()
 
     def _apply_profile_to_active_locked(self, prof: dict[str, str]) -> None:

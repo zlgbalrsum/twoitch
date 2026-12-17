@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from typing import Any
 import uuid
@@ -95,16 +96,83 @@ class SessionStore:
             raise ValueError("올바르지 않은 세션 경로입니다.")
         return cand
 
+    def _backup_corrupt_index_locked(self) -> None:
+        try:
+            if not self._index_path.is_file() or self._index_path.stat().st_size <= 0:
+                return
+        except OSError:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        cand = self._index_path.with_name(f"index.json.corrupt.{stamp}.bak")
+        seq = 1
+        while cand.exists() and seq < 1000:
+            cand = self._index_path.with_name(f"index.json.corrupt.{stamp}.{seq}.bak")
+            seq += 1
+        try:
+            shutil.copy2(self._index_path, cand)
+        except OSError:
+            pass
+
+    def _rebuild_index_from_files_locked(self) -> list[dict[str, Any]]:
+        base = self._dir.resolve()
+        recovered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        try:
+            paths = sorted(base.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return []
+        for p in paths:
+            if p.suffix.lower() != ".json":
+                continue
+            sid = p.stem.lower()
+            if not SESSION_ID_RE.fullmatch(sid) or sid in seen:
+                continue
+            try:
+                if p.is_symlink() or not p.is_file() or p.resolve().parent != base:
+                    continue
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            seen.add(sid)
+            msgs = raw.get("messages")
+            if isinstance(msgs, list):
+                msg_count = sum(1 for m in msgs if isinstance(m, dict))
+            else:
+                try:
+                    msg_count = max(0, int(raw.get("message_count") or 0))
+                except (TypeError, ValueError):
+                    msg_count = 0
+            recovered.append(
+                {
+                    "id": sid,
+                    "title": _sanitize_title(raw.get("title"), "새 대화"),
+                    "game_title": _sanitize_game_title(raw.get("game_title")),
+                    "message_count": min(MAX_SESSION_MESSAGES, msg_count),
+                    "updated_at": str(raw.get("updated_at") or ""),
+                }
+            )
+        recovered.sort(key=lambda x: x["updated_at"], reverse=True)
+        recovered = recovered[:MAX_SESSIONS]
+        try:
+            self._write_index_locked(recovered)
+        except OSError:
+            pass
+        return recovered
+
     def _read_index_locked(self) -> list[dict[str, Any]]:
         if not self._index_path.is_file():
             return []
         try:
             raw = json.loads(self._index_path.read_text(encoding="utf-8"))
         except Exception:
-            return []
+            self._backup_corrupt_index_locked()
+            return self._rebuild_index_from_files_locked()
         items = raw.get("sessions") if isinstance(raw, dict) else None
         if not isinstance(items, list):
-            return []
+            self._backup_corrupt_index_locked()
+            return self._rebuild_index_from_files_locked()
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
         for item in items:

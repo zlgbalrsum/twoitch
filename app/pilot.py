@@ -124,6 +124,8 @@ _VK_MAP: dict[str, int] = {
 }
 _EXTENDED_VKS = {0x25, 0x26, 0x27, 0x28}
 _MODIFIER_VKS = (0x11, 0x12, 0x5B, 0x5C, 0x10)  # CTRL, ALT, LWIN, RWIN, SHIFT
+_MOUSE_BUTTON_VKS = (0x01, 0x02, 0x04)  # LBUTTON, RBUTTON, MBUTTON
+_RECENT_INPUT_DEFER_SEC = 1.5
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -158,6 +160,10 @@ class _RECT(ctypes.Structure):
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -338,16 +344,16 @@ def draw_coord_grid_on_image(img: Image.Image) -> Image.Image:
     return Image.alpha_composite(base, overlay).convert("RGB")
 
 
-def encode_pilot_jpeg(img: Image.Image, quality: int = 85) -> bytes:
+def encode_pilot_jpeg(img: Image.Image, quality: int = 80) -> bytes:
     """PIL.Image를 4:4:4(subsampling=0) 단일 고가독성 JPEG 바이트로 인코딩합니다."""
-    q = max(20, min(95, int(quality or 85)))
+    q = max(20, min(95, int(quality or 80)))
     rgb = img if img.mode == "RGB" else _flatten_to_rgba(img).convert("RGB")
     buf = io.BytesIO()
     rgb.save(buf, format="JPEG", quality=q, subsampling=0)
     return buf.getvalue()
 
 
-def overlay_coord_grid(img_bytes: bytes, quality: int = 85) -> bytes:
+def overlay_coord_grid(img_bytes: bytes, quality: int = 80) -> bytes:
     """JPEG/PNG 사본 위에 고가독성 10x10 정규화 좌표 격자(0.1..0.9)를 그려 반환합니다."""
     if not img_bytes:
         return img_bytes
@@ -372,6 +378,18 @@ def _parse_norm_coord(val: Any) -> float | None:
     if not math.isfinite(fv) or not (0.0 <= fv <= 1.0):
         return None
     return round(max(0.01, min(0.99, fv)), 4)
+
+
+def _is_zero_coord(val: Any) -> bool:
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, str) and not val.strip():
+        return False
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(fv) and fv == 0.0
 
 
 def validate_action(raw: Any) -> dict[str, Any] | None:
@@ -427,21 +445,27 @@ def validate_action(raw: Any) -> dict[str, Any] | None:
             if not math.isfinite(f_amt):
                 return None
             i_amt = int(round(f_amt))
+            if i_amt < 0:
+                direction = "up" if direction == "down" else "down"
+                i_amt = abs(i_amt)
             amount = 3 if i_amt == 0 else max(1, min(10, i_amt))
         rx = raw.get("x")
         ry = raw.get("y")
-        if rx is None or (isinstance(rx, str) and not rx.strip()):
-            cx = 0.5
+        if _is_zero_coord(rx) and _is_zero_coord(ry):
+            cx, cy = 0.5, 0.5
         else:
-            cx = _parse_norm_coord(rx)
-            if cx is None:
-                return None
-        if ry is None or (isinstance(ry, str) and not ry.strip()):
-            cy = 0.5
-        else:
-            cy = _parse_norm_coord(ry)
-            if cy is None:
-                return None
+            if rx is None or (isinstance(rx, str) and not rx.strip()):
+                cx = 0.5
+            else:
+                cx = _parse_norm_coord(rx)
+                if cx is None:
+                    return None
+            if ry is None or (isinstance(ry, str) and not ry.strip()):
+                cy = 0.5
+            else:
+                cy = _parse_norm_coord(ry)
+                if cy is None:
+                    return None
         return {
             "type": "scroll",
             "x": cx,
@@ -553,6 +577,11 @@ class _Win32PilotApi:
         u.MapVirtualKeyW.restype = wintypes.UINT
         u.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
         u.SendInput.restype = wintypes.UINT
+        try:
+            u.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+            u.GetLastInputInfo.restype = wintypes.BOOL
+        except Exception:
+            pass
         self._user32 = u
         return u
 
@@ -571,6 +600,11 @@ class _Win32PilotApi:
         k.QueryFullProcessImageNameW.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
         k.CloseHandle.restype = wintypes.BOOL
+        try:
+            k.GetTickCount.argtypes = []
+            k.GetTickCount.restype = wintypes.DWORD
+        except Exception:
+            pass
         self._kernel32 = k
         return k
 
@@ -642,6 +676,24 @@ class _Win32PilotApi:
         u = self._u()
         return any(bool(u.GetAsyncKeyState(vk) & 0x8000) for vk in _MODIFIER_VKS)
 
+    def is_mouse_button_pressed(self) -> bool:
+        u = self._u()
+        return any(bool(u.GetAsyncKeyState(vk) & 0x8000) for vk in _MOUSE_BUTTON_VKS)
+
+    def get_idle_seconds(self) -> float | None:
+        try:
+            u = self._u()
+            k = self._k()
+            lii = _LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+            if not u.GetLastInputInfo(ctypes.byref(lii)):
+                return None
+            now_ms = int(k.GetTickCount()) & 0xFFFFFFFF
+            last_ms = int(lii.dwTime) & 0xFFFFFFFF
+            return ((now_ms - last_ms) & 0xFFFFFFFF) / 1000.0
+        except Exception:
+            return None
+
     def get_client_rect_screen(self, hwnd: int) -> tuple[int, int, int, int] | None:
         if not hwnd:
             return None
@@ -649,12 +701,17 @@ class _Win32PilotApi:
         r = _RECT()
         if not u.GetClientRect(int(hwnd), ctypes.byref(r)):
             return None
-        pt = _POINT(0, 0)
-        if not u.ClientToScreen(int(hwnd), ctypes.byref(pt)):
+        pt_tl = _POINT(int(r.left), int(r.top))
+        pt_br = _POINT(int(r.right), int(r.bottom))
+        if not u.ClientToScreen(int(hwnd), ctypes.byref(pt_tl)):
             return None
-        w = max(0, int(r.right - r.left))
-        h = max(0, int(r.bottom - r.top))
-        return int(pt.x), int(pt.y), int(pt.x + w), int(pt.y + h)
+        if not u.ClientToScreen(int(hwnd), ctypes.byref(pt_br)):
+            return None
+        left, top = int(pt_tl.x), int(pt_tl.y)
+        right, bottom = int(pt_br.x), int(pt_br.y)
+        if right < left or bottom < top:
+            return None
+        return left, top, right, bottom
 
     def get_foreground_window(self) -> int:
         return int(self._u().GetForegroundWindow() or 0)
@@ -792,6 +849,12 @@ class GamePilot:
             orig_pos: tuple[int, int] | None = None
             orig_was_outside = False
             if is_pointer:
+                mb_fn = getattr(api, "is_mouse_button_pressed", None)
+                if callable(mb_fn) and bool(mb_fn()):
+                    raise PilotError("마우스 버튼이 눌려 있어 입력을 건너뛰었어요.")
+                mod_fn = getattr(api, "is_modifier_pressed", None)
+                if callable(mod_fn) and bool(mod_fn()):
+                    raise PilotError("보조키(Ctrl/Alt/Shift/Win)가 눌려 있어 입력을 건너뛰었어요.")
                 try:
                     raw_orig = api.get_cursor_pos()
                     if raw_orig is not None:
@@ -809,6 +872,14 @@ class GamePilot:
                 fg = 0
                 fg_root = 0
             if fg != h and fg_root != target_root:
+                idle_fn = getattr(api, "get_idle_seconds", None)
+                if callable(idle_fn):
+                    try:
+                        idle_sec = idle_fn()
+                    except Exception:
+                        idle_sec = None
+                    if idle_sec is not None and float(idle_sec) < _RECENT_INPUT_DEFER_SEC:
+                        raise PilotError("다른 창에서 방금 입력 중이라 잠시 대기했어요.")
                 try:
                     api.set_foreground_window(h)
                 except Exception:
@@ -829,6 +900,7 @@ class GamePilot:
                         "게임 창이 다른 창에 가려져 있어 클릭할 수 없어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
                     )
                 moved = False
+                sent_input = False
                 restored_pos: tuple[int, int] | None = None
                 try:
                     if not api.set_cursor_pos(px, py):
@@ -846,13 +918,17 @@ class GamePilot:
                         )
 
                     if atype == "scroll":
-                        amt = int(clean.get("amount") or 3)
+                        amt = max(1, int(clean.get("amount") or 3))
                         direction = str(clean.get("direction") or "down")
-                        signed_delta = (amt * WHEEL_DELTA) if direction == "up" else -(amt * WHEEL_DELTA)
-                        mouse_data = ctypes.c_uint32(signed_delta & 0xFFFFFFFF).value
-                        sent = int(api.send_mouse(MOUSEEVENTF_WHEEL, mouse_data))
-                        if sent <= 0:
-                            raise PilotError("마우스 스크롤 입력 전송에 실패했습니다.")
+                        step_delta = WHEEL_DELTA if direction == "up" else -WHEEL_DELTA
+                        mouse_data = ctypes.c_uint32(step_delta & 0xFFFFFFFF).value
+                        for s_idx in range(amt):
+                            if s_idx > 0:
+                                self._sleep(0.01)
+                            sent_input = True
+                            sent = int(api.send_mouse(MOUSEEVENTF_WHEEL, mouse_data))
+                            if sent <= 0:
+                                raise PilotError("마우스 스크롤 입력 전송에 실패했습니다.")
                     else:
                         down_flag = MOUSEEVENTF_RIGHTDOWN if atype == "right_click" else MOUSEEVENTF_LEFTDOWN
                         up_flag = MOUSEEVENTF_RIGHTUP if atype == "right_click" else MOUSEEVENTF_LEFTUP
@@ -860,6 +936,7 @@ class GamePilot:
                         for c_idx in range(clicks):
                             if c_idx > 0:
                                 self._sleep(0.06)
+                            sent_input = True
                             sent_down = int(api.send_mouse(down_flag))
                             if sent_down <= 0:
                                 raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
@@ -875,6 +952,11 @@ class GamePilot:
                                 raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
                 finally:
                     if moved and orig_was_outside and orig_pos is not None:
+                        if sent_input:
+                            try:
+                                self._sleep(0.04)
+                            except Exception:
+                                pass
                         try:
                             if api.set_cursor_pos(orig_pos[0], orig_pos[1]):
                                 restored_pos = orig_pos

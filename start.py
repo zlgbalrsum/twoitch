@@ -371,6 +371,8 @@ def sync_browser_profile_theme(profile_dir: Path | str, theme: str) -> bool:
         fd, tmp_name = tempfile.mkstemp(prefix=".Preferences.", suffix=".tmp", dir=str(default_dir))
         with os.fdopen(fd, "wb") as f:
             f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_name, prefs_path)
         tmp_name = None
         return True

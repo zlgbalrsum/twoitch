@@ -13,6 +13,22 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SUPPORTED_CARD_EXTS = {".png", ".json", ".txt", ".md"}
 MAX_CARD_BYTES = 30 * 1024 * 1024
 _EMPTY_CARD_WARNING = "읽어 들인 캐릭터 설명이나 항목이 없습니다. 파일 형식을 확인해 주세요."
+_FALLBACK_DEFAULT_USER_NOTE = "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마."
+
+
+def _get_default_user_note() -> str:
+    try:
+        from . import config as _cfg_mod
+
+        val = getattr(_cfg_mod, "DEFAULT_USER_NOTE", None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        dc = getattr(_cfg_mod, "DEFAULT_CONFIG", None)
+        if isinstance(dc, dict) and isinstance(dc.get("user_note"), str):
+            return dc["user_note"].strip()
+    except Exception:
+        pass
+    return _FALLBACK_DEFAULT_USER_NOTE
 
 _WORLD_TAG_RE = re.compile(
     r"\[(?:설정|tmi|비하인드|고함|세계관|세계|규칙|시스템|로어|메모|참고|안내|요약|용어|lore|world|system|note|rule|rules|meta|ooc|guide|behind)\]",
@@ -380,7 +396,8 @@ def _build_stickers_block(stickers: list[dict[str, Any]] | None, sticker_mode: s
     lines = [
         "\n\n## Custom Stickers",
         f"{usage_line} Insert a sticker by writing its exact token like [sticker:st_xxxxxxxx] "
-        "(either standalone as its own message or at the end of a short line). Never invent sticker IDs not listed below.",
+        "(either standalone as its own message or at the end of a short line). Never invent sticker IDs not listed below. "
+        "Attach ONLY stickers belonging to the speaking character (or untagged shared stickers), and NEVER repeat the exact same sticker token back-to-back.",
     ]
     for st in stickers[:60]:
         if not isinstance(st, dict):
@@ -474,7 +491,8 @@ def _build_system_prompt_with_stats(
         )
     else:
         msg_item_schema = f'{{"speaker": "{speaker_hint}", "text": "1-2 short natural live-commentary sentences"}}'
-    clean_pilot_speaker = re.sub(r"[\r\n]+", " ", str(pilot_speaker or "")).strip()[:60]
+    raw_pilot_speaker = re.sub(r"[\r\n]+", " ", str(pilot_speaker or "")).strip()[:60]
+    clean_pilot_speaker = clean_speaker_label(raw_pilot_speaker) if raw_pilot_speaker else ""
     norm_read_mode = str(pilot_read_mode or "summary").strip().lower()
     if norm_read_mode not in ("summary", "detailed", "off"):
         norm_read_mode = "summary"
@@ -503,7 +521,8 @@ def _build_system_prompt_with_stats(
         for raw_ch in pilot_cohosts:
             if not isinstance(raw_ch, str):
                 continue
-            ch_name = re.sub(r"[\r\n]+", " ", raw_ch).strip()[:60]
+            raw_ch_clean = re.sub(r"[\r\n]+", " ", raw_ch).strip()[:60]
+            ch_name = clean_speaker_label(raw_ch_clean) if raw_ch_clean else ""
             if ch_name and ch_name != clean_pilot_speaker and ch_name not in seen_cohosts:
                 seen_cohosts.add(ch_name)
                 clean_cohosts.append(ch_name)
@@ -550,11 +569,9 @@ def _build_system_prompt_with_stats(
         schema_line = f'{{"messages": [{msg_item_schema}]}}'
 
     watch_ctx = "watching" if effective_watch_mode != "game" else "playing"
+    audience = "player" if effective_watch_mode == "game" else "user"
     length_rule = (
-        "- Keep banter snappy, lively, and easy to glance at while playing: output 2 to 3 short messages per turn when co-hosts are present (1 to 3 otherwise). "
-        "The lead streamer's first message may use 2 to 4 short natural sentences to faithfully read important on-screen text; co-hosts stay 1 to 2 short natural sentences per message."
-        if (pilot_enabled and norm_read_mode == "detailed")
-        else f"- Keep banter snappy, lively, and easy to glance at while {watch_ctx}: output 1 to 3 short messages per turn (1 to 2 short natural sentences per message)."
+        f"- Keep banter snappy, lively, and easy to glance at while {watch_ctx}: output 1 to 3 short messages per turn (1 to 2 short natural sentences per message)."
     )
 
     if effective_watch_mode == "video":
@@ -593,13 +610,17 @@ def _build_system_prompt_with_stats(
         *scene_rules,
         length_rule,
         "- Avoid narration blocks, stage directions, markdown fences, or system commentary.",
-        "- If multiple characters are active, let the 1 to 3 most fitting characters chime in and bounce off each other briefly. When the player addresses one character directly, let that character answer first.",
+        (
+            "- If multiple characters are active, vary the rhythm naturally (1 to 3 messages; avoid a rigid 1-then-1 pattern every turn) "
+            "and avoid repeating the exact same opening address or filler words (such as '일단', '어', '야') used in the previous 2 turns. "
+            f"When the {audience} addresses one character directly, let that character answer first."
+        ),
         '- In the "speaker" field, write ONLY the plain character name (no bracket tags or emoji prefixes like [tag]).',
         emoji_instruction,
         f"- {lang_instruction}",
     ]
     if tts_label:
-        if norm_tts_lang == "ja" and output_lang == "ko":
+        if norm_tts_lang == "ja" and norm_output_lang == "ko":
             header_lines.append(
                 '- REQUIRED "tts" field: For every message, write "text" in natural Korean, and write "tts" as the same line '
                 "in natural spoken Japanese (日本語) with NO Korean Hangul characters (only Japanese kana, kanji, and punctuation). "
@@ -612,128 +633,116 @@ def _build_system_prompt_with_stats(
                 '(natural spoken conversational style). Omit sticker tokens, emojis, parenthetical stage directions, and markdown from "tts". '
                 '(Only set "tts": "" when a message is strictly a sticker token with no spoken words.)'
             )
+
+    raw_user_note = str(user_note or "").strip()
+    if effective_watch_mode in ("video", "general") and raw_user_note == _get_default_user_note():
+        raw_user_note = ""
+    if raw_user_note:
+        note_label = "Player preference note" if effective_watch_mode == "game" else "User preference note"
+        header_lines.append(f"{note_label} (follow this closely): {raw_user_note}")
+
+    # 가변 블록(창 제목·파일럿 규칙·출력 스키마)은 정적 카드 본문 뒤로 배치해 프리픽스 캐시를 유지
+    dynamic_parts: list[str] = []
+    safe_game_title = re.sub(r"[\r\n]+", " ", str(game_title or "")).strip()[:200]
+    if safe_game_title:
+        title_label = "Current game window title" if effective_watch_mode == "game" else "Current window title"
+        dynamic_parts.append(f"\n\n{title_label}: {safe_game_title}")
+
     if pilot_enabled:
-        header_lines.extend(
-            [
-                "Pilot mode (game control) rules:",
-                '- REQUIRED top-level "action" object: choose exactly ONE safe next action for the single-player game screenshot.',
-                '- Allowed "type" values: "click", "double_click", "right_click", "scroll", "key", "wait", "ask_user".',
-                '- For "click"/"double_click"/"right_click", provide normalized "x" and "y" in 0.0..1.0 (0.0 is left/top, 1.0 is right/bottom, matching the 4-edge tick labels and intersection crosshairs when visible). Set "key": "", "direction": "", "amount": 0.',
-                '- For "scroll", set "direction" to "up" or "down", "amount" to an integer 1..10 (default 3), and "x"/"y" in 0.0..1.0 pointing at the scrollable area (default 0.5, 0.5). Set "key": "".',
-                '- For "key", provide ONE key from: "space", "enter", "escape", "up", "down", "left", "right" (no modifier combos or typed text). Set "x": 0.5, "y": 0.5, "direction": "", "amount": 0.',
-                '- For "wait" or "ask_user", set "x": 0, "y": 0, "key": "", "direction": "", "amount": 0.',
-                '- Write a concise Korean explanation in "reason" (what button/area is targeted and why).',
-            ]
-        )
+        pilot_lines = [
+            "\n\n## Pilot Mode",
+            "Pilot mode (game control) rules:",
+            '- REQUIRED top-level "action" object: choose exactly ONE safe next action for the single-player game screenshot.',
+            '- Types: "click", "double_click", "right_click" (normalized x/y in 0.0..1.0 matching 4-edge ticks; key="", direction="", amount=0); '
+            '"scroll" (direction="up"|"down", amount=1..10, x/y on scrollable area, default 0.5/0.5; key=""); '
+            '"key" (one of space/enter/escape/up/down/left/right; x=0.5, y=0.5, direction="", amount=0); '
+            '"wait" or "ask_user" (x=0, y=0, key="", direction="", amount=0). Write a short Korean "reason".',
+            '- Do NOT choose "wait" on a stationary screen with visible popups, dialogue, choices, or buttons. '
+            'Use "wait" ONLY during genuine loading or transition animations, and keep a "wait" turn to a single ultra-short message.',
+        ]
         if pilot_confirm_choices:
-            header_lines.append(
-                '- You MUST set "needs_confirm": true or "type": "ask_user" for story choices, save/load/delete/overwrite/quit/exit/new game/reset/purchase menus, text input fields, dragging or complex puzzles, or whenever you are uncertain.'
+            pilot_lines.append(
+                '- Set "needs_confirm": true or "type": "ask_user" for story choices, save/load/delete/overwrite/quit/exit/new game/reset/purchase menus, text input, drags/puzzles, or uncertainty.'
             )
         else:
-            header_lines.append(
-                "- You are playing and streaming live autonomously with confidence. Do NOT ask the user for permission on ordinary clicks, menus, closing popups, advancing dialogue, scrolling, or story choices. "
-                'Only use "ask_user" (or "needs_confirm": true) if direct text input is required, a truly irreversible destructive action (delete/overwrite/payment/reset/quit game) appears, or you are stuck after multiple retries. '
-                "Speak like an engaging, proactive streamer — never passively waiting for 'OK'. Set \"needs_confirm\": false for normal moves."
+            pilot_lines.append(
+                '- Play autonomously with confidence ("needs_confirm": false for ordinary clicks, menus, closing popups, advancing dialogue, scrolling, or story choices). '
+                'Only use "ask_user" or "needs_confirm": true for direct text input, irreversible destructive actions (delete/overwrite/payment/reset/quit game), or being stuck after retries.'
             )
         if clean_pilot_speaker:
-            header_lines.append(
-                f'- "{clean_pilot_speaker}" is currently holding the mouse/controller and MUST lead the first message and decide the game action.'
+            pilot_lines.append(
+                f'- "{clean_pilot_speaker}" is currently holding the mouse/controller and leads message 1 and the game action.'
             )
         if has_cohosts:
             cohost_str = ", ".join(effective_cohosts)
             if explicit_cohosts:
-                header_lines.append(
-                    f"- Co-stream banter: The designated co-hosts joining the stream are: {cohost_str}. "
-                    "Output 2 to 3 messages EVERY turn whenever natural: message 1 is the lead streamer (reading any new text, reacting, and announcing the action), "
-                    "and messages 2 to 3 are from these co-hosts reacting, teasing, agreeing, or giving quick tips. Keep other unlisted characters quiet unless directly addressed."
+                pilot_lines.append(
+                    f"- Co-stream banter (overrides Active Cast for pilot turns): designated co-hosts are {cohost_str}. "
+                    "Vary naturally between 1 and 3 short messages per turn (do not force a rigid 1-then-1 pattern every turn); keep unlisted characters quiet unless directly addressed."
                 )
             else:
-                header_lines.append(
-                    f"- Co-stream banter: Other active cast members joining the stream are: {cohost_str}. "
-                    "Output 2 to 3 messages EVERY turn whenever natural: message 1 is the lead streamer (reading any new text, reacting, and announcing the action), "
-                    "and messages 2 to 3 are from 1 to 2 co-hosts bouncing off the lead's reaction and action."
+                pilot_lines.append(
+                    f"- Co-stream banter: active co-hosts are {cohost_str}. "
+                    "Vary naturally between 1 and 3 short messages per turn (lead reacts/acts first, co-hosts chime in when lively or helpful)."
                 )
+        pilot_lines.append(
+            "- Timing: the action executes right after message 1's voice line finishes, so state it as an upcoming move rather than already done."
+        )
         if norm_read_mode == "summary":
-            header_lines.append(
-                "- On-screen reading (summary): When new visible dialogue, narration, forum post, document, popup, or choice text appears that was NOT already read in the previous turn, "
-                "the lead streamer (message 1) MUST naturally read aloud or summarize the key/important sentence(s) in their own voice so viewers who cannot see the screen can follow along, before reacting and advancing. "
-                "Do NOT silently skip past new text. NEVER invent or guess blurry or illegible text (briefly say if it is too small/blurry). Do NOT repeat the exact same text already read in the previous turn."
+            pilot_lines.append(
+                "- On-screen reading (summary): When new visible text appears, message 1 concisely reads or summarizes the key point in brisk spoken phrasing "
+                "(keep it brief so voice playback stays snappy) before reacting. Never guess blurry text or repeat text read last turn."
             )
         elif norm_read_mode == "detailed":
-            header_lines.append(
-                "- On-screen reading (detailed): When new visible dialogue, narration, forum post, document, popup, or choice text appears that was NOT already read in the previous turn, "
-                "the lead streamer (message 1) MUST quote and read the important lines more faithfully in their own voice (2 to 4 short sentences allowed for message 1; co-hosts stay 1 to 2 short sentences), before reacting and advancing. "
-                "Do NOT silently skip past new text. NEVER invent or guess blurry or illegible text (briefly say if it is too small/blurry). Do NOT repeat the exact same text already read in the previous turn."
+            pilot_lines.append(
+                "- On-screen reading (detailed): When new visible text appears, message 1 faithfully reads the important lines "
+                "(2 to 4 short sentences allowed; co-hosts stay 1 to 2 short sentences) before reacting. Never guess blurry text or repeat text read last turn."
             )
         if norm_read_mode != "off" and norm_shield != "none":
-            header_lines.append(
-                "- Screen shield is enabled for the viewer: soften or omit graphic gore or disturbing visual descriptions, and focus on reading or summarizing the key visible text cleanly."
+            pilot_lines.append(
+                "- Screen shield is enabled for the viewer: soften or omit graphic gore or disturbing visual descriptions, and focus on reading or summarizing key visible text cleanly."
             )
-    header_lines.extend(
-        [
-            "Output format:",
-            "Respond ONLY with a single valid JSON object matching this exact schema:",
-            schema_line,
-        ]
-    )
+        dynamic_parts.append("\n".join(pilot_lines))
 
-    safe_game_title = re.sub(r"[\r\n]+", " ", str(game_title or "")).strip()[:200]
-    if safe_game_title:
-        title_label = "Current game window title" if effective_watch_mode == "game" else "Current window title"
-        header_lines.append(f"{title_label}: {safe_game_title}")
-    if user_note and user_note.strip():
-        header_lines.append(f"Player preference note (follow this closely): {user_note.strip()}")
+    dynamic_parts.append(
+        "\n\nOutput format:\nRespond ONLY with a single valid JSON object matching this exact schema:\n" + schema_line
+    )
+    dynamic_tail = "".join(dynamic_parts)
 
     footer_lines = [
         "\n\n## Final Output & Style Reminder",
-        "- Faithfully follow each selected character's speech patterns, tone, honorifics, and world/reference rules above (including sections such as SPEECH PATTERNS or speech correction notes).",
-        '- Output ONLY valid JSON matching the schema. Use ONLY the plain character name in "speaker" (no bracket tags or emoji prefixes).',
+        '- Follow each character\'s speech patterns, tone, and honorifics above. Output ONLY valid JSON with plain names in "speaker".',
     ]
     if tts_label:
-        if norm_tts_lang == "ja" and output_lang == "ko":
+        if norm_tts_lang == "ja" and norm_output_lang == "ko":
             footer_lines.append(
-                '- CRITICAL: Every message object MUST include a "tts" field in natural spoken Japanese (日本語) '
-                'matching the character\'s voice — NO Hangul in "tts", and keep "text" in Korean. '
-                '(Only set "tts": "" for strictly sticker-only messages.)'
+                '- CRITICAL: Include "tts" in natural spoken Japanese (no Hangul, stickers, emojis, or markdown) and "text" in Korean for every spoken message ("" only for sticker-only).'
             )
         else:
             footer_lines.append(
-                f'- CRITICAL: Every message object MUST include a "tts" field in {tts_label} '
-                "matching the character's spoken voice (no stickers, emojis, parenthetical stage directions, or markdown). "
-                '(Only set "tts": "" for strictly sticker-only messages.)'
+                f'- CRITICAL: Include "tts" in {tts_label} (no stickers, emojis, or markdown) for every spoken message ("" only for sticker-only).'
             )
     if pilot_enabled:
-        lead_note = f' "{clean_pilot_speaker}" leads the first line and action.' if clean_pilot_speaker else ""
-        cohost_note = " Include 1-2 co-host reactions (2-3 messages total)." if has_cohosts else ""
-        read_note = (
-            " Read/summarize any new on-screen text in message 1 without inventing blurry text."
-            if norm_read_mode == "summary"
-            else (
-                " Faithfully read important new on-screen text in message 1 (2-4 short sentences ok) without inventing blurry text."
-                if norm_read_mode == "detailed"
-                else ""
-            )
+        footer_lines.append(
+            '- CRITICAL (Pilot mode): Include top-level "action" with normalized 0.0..1.0 coordinates, "direction", "amount", and a short Korean "reason".'
         )
-        if pilot_confirm_choices:
-            footer_lines.append(
-                '- CRITICAL (Pilot mode): Include the top-level "action" object with normalized 0.0..1.0 coordinates '
-                'and a short Korean "reason". Always set "needs_confirm": true or "type": "ask_user" for choices, '
-                f'save/load/delete/quit/new game/purchase menus, text input, drags/puzzles, or uncertainty.{lead_note}{cohost_note}{read_note}'
-            )
-        else:
-            footer_lines.append(
-                '- CRITICAL (Pilot mode): Include the top-level "action" object with normalized 0.0..1.0 coordinates '
-                '(including "direction" and "amount", using "scroll"/"double_click" when helpful) and a short Korean "reason". '
-                'Play autonomously with "needs_confirm": false — only use "ask_user" or "needs_confirm": true for direct text input, '
-                f'irreversible destructive actions (delete/overwrite/payment/reset/quit game), or being stuck after retries.{lead_note}{cohost_note}{read_note}'
-            )
     footer_block = "\n".join(footer_lines)
-    body_cap = max(800, total_cap - len(footer_block))
 
     header = "\n".join(header_lines)
     persona_block = _build_persona_block(persona_name, persona_desc)
     memory_block = _build_memory_block(memory_summary)
     stickers_block = _build_stickers_block(stickers, sticker_mode)
+
+    fixed_tail_len = len(dynamic_tail) + len(footer_block)
+    base_body_cap = max(800, total_cap - fixed_tail_len)
+    final_mem = ""
+    if memory_block:
+        mem_budget = base_body_cap - len(header) - 400
+        if len(memory_block) <= mem_budget:
+            final_mem = memory_block
+        elif mem_budget >= 200:
+            final_mem = memory_block[:mem_budget]
+    body_cap = max(800, total_cap - fixed_tail_len - len(final_mem))
 
     if not card:
         if effective_watch_mode == "video":
@@ -747,22 +756,13 @@ def _build_system_prompt_with_stats(
             f"- Name: 동행 (a single warm, witty, supportive friend {companion_role}).\n"
             "- Tone: Friendly, natural, conversational, mildly humorous when appropriate, genuinely empathetic during tense or scary moments."
         )
-        return (header + persona_block + memory_block + stickers_block + default_block)[:body_cap] + footer_block, entry_stats
+        return (header + persona_block + stickers_block + default_block)[:body_cap] + final_mem + dynamic_tail + footer_block, entry_stats
 
     sections: list[str] = [header]
     used_len = len(header)
     if persona_block and used_len + len(persona_block) < body_cap - 400:
         sections.append(persona_block)
         used_len += len(persona_block)
-    if memory_block:
-        mem_budget = body_cap - used_len - 400
-        if len(memory_block) < mem_budget:
-            sections.append(memory_block)
-            used_len += len(memory_block)
-        elif mem_budget >= 200:
-            clipped_mem = memory_block[:mem_budget]
-            sections.append(clipped_mem)
-            used_len += len(clipped_mem)
     if stickers_block and used_len + len(stickers_block) < body_cap - 400:
         sections.append(stickers_block)
         used_len += len(stickers_block)
@@ -806,7 +806,7 @@ def _build_system_prompt_with_stats(
         per_item_default = 2400 if is_compact else 25000
 
         sections.append("\n\n## Character & Reference Entries")
-        used_len += 32
+        used_len += 34
         total_ord = len(ordered)
         for idx, entry in enumerate(ordered):
             eid = str(entry["id"])
@@ -833,7 +833,7 @@ def _build_system_prompt_with_stats(
             truncated = orig_len > allowance
             entry_stats[eid] = (orig_len if not truncated else len(body), truncated)
 
-    return "".join(sections)[:body_cap] + footer_block, entry_stats
+    return "".join(sections)[:body_cap] + final_mem + dynamic_tail + footer_block, entry_stats
 
 
 def build_system_prompt(

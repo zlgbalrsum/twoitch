@@ -292,6 +292,39 @@ _NODE_RS256_SCRIPT = (
 _token_cache_lock = threading.Lock()
 _token_cache: dict[str, tuple[str, float]] = {}
 
+_SCHEMA_CACHE_MAX = 256
+_schema_cache_lock = threading.Lock()
+_schema_fallback_cache: dict[tuple[str, str, str, str], str] = {}
+_SCHEMA_ERROR_RE = re.compile(
+    r"response_format|response_?schema|json_schema|json_object|structured[\s_]+output|"
+    r"additionalproperties|strict\s+mode|schema|unsupported\s+format|grammar",
+    re.IGNORECASE,
+)
+_JSON_STRUCT_LINE_RE = re.compile(
+    r"""^["']?(?:messages|speaker|text|tts|action|type|x|y|key|direction|amount|reason|needs_confirm)["']?\s*:""",
+    re.IGNORECASE,
+)
+_JSON_PUNCT_ONLY_RE = re.compile(r"^[\s{}\[\],:]+$")
+_EXCLUDED_FALLBACK_SPEAKERS = frozenset(
+    {
+        "http",
+        "https",
+        "speaker",
+        "text",
+        "messages",
+        "action",
+        "type",
+        "reason",
+        "needs_confirm",
+        "key",
+        "direction",
+        "amount",
+        "x",
+        "y",
+        "tts",
+    }
+)
+
 
 class LLMError(RuntimeError):
     """마스킹된 LLM 호출 오류."""
@@ -305,6 +338,30 @@ def clear_token_cache() -> None:
     """메모리에 캐시된 OAuth2 액세스 토큰을 모두 비웁니다."""
     with _token_cache_lock:
         _token_cache.clear()
+
+
+def clear_schema_cache() -> None:
+    """메모리에 캐시된 스키마 폴백 결과를 모두 비웁니다."""
+    with _schema_cache_lock:
+        _schema_fallback_cache.clear()
+
+
+def _schema_cache_base(raw_url: str) -> str:
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(s)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+    except Exception:
+        pass
+    return s.split("?", 1)[0].rstrip("/").lower()
+
+
+def _is_schema_error(resp: requests.Response) -> bool:
+    detail = _extract_error_detail(resp)
+    return bool(detail and _SCHEMA_ERROR_RE.search(detail))
 
 
 def get_cached_tokens() -> list[str]:
@@ -413,27 +470,56 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
             except Exception:
                 pass
 
-    # 코드블록 껍질 제거 후 줄 단위 "화자: 대사" 폴백
+    # 코드블록 껍질 제거 후 잘린 JSON 조각 복구 시도 및 줄 단위 "화자: 대사" 폴백
     plain = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
     if not plain:
         return []
 
+    looks_like_json = plain.startswith(("{", "[{", '["')) or bool(
+        re.search(r'"(?:messages|action)"\s*:', plain)
+    )
+    if looks_like_json:
+        decoder = json.JSONDecoder()
+        salvaged: list[dict[str, str]] = []
+        pos = 0
+        while pos < len(plain):
+            brace = plain.find("{", pos)
+            if brace == -1:
+                break
+            try:
+                obj, end = decoder.raw_decode(plain, brace)
+            except Exception:
+                pos = brace + 1
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("text"), str) and obj.get("text", "").strip():
+                if not any(k in obj for k in ("direction", "amount", "needs_confirm")):
+                    salvaged.extend(_coerce_message_list(obj, default_speaker))
+            pos = max(brace + 1, end)
+        if salvaged:
+            return salvaged
+
     line_msgs: list[dict[str, str]] = []
     for raw_line in plain.splitlines():
         line = raw_line.strip().lstrip("-*•").strip()
-        if not line or line in ("{", "}", "[", "]"):
+        if not line or _JSON_PUNCT_ONLY_RE.match(line):
+            continue
+        if _JSON_STRUCT_LINE_RE.match(line) or line.startswith(('{"', "[{")):
             continue
         m = _LINE_SPEAKER_RE.match(line)
         if m:
             spk = m.group(1).strip().strip('"').strip("'")
             body = m.group(2).strip().strip('"').strip("'")
-            if spk and body and spk.lower() not in ("http", "https", "speaker", "text", "messages", "action", "type", "reason", "needs_confirm", "key", "x", "y", "tts") and "{" not in spk and not spk.startswith("["):
+            if spk and body and spk.lower() not in _EXCLUDED_FALLBACK_SPEAKERS and "{" not in spk and not spk.startswith("["):
                 line_msgs.append({"speaker": spk[:40], "text": body})
                 continue
+        if looks_like_json:
+            continue
         line_msgs.append({"speaker": default_speaker, "text": line})
 
     if line_msgs:
         return line_msgs
+    if looks_like_json:
+        return []
     return [{"speaker": default_speaker, "text": plain}]
 
 
@@ -758,11 +844,15 @@ def get_vertex_access_token(sa: dict[str, Any], timeout: int = 15) -> str:
                 "assertion": assertion,
             },
             timeout=timeout,
+            allow_redirects=False,
         )
     except requests.Timeout as exc:
         raise LLMError(f"Vertex OAuth2 토큰 요청 시간이 초과되었습니다 ({timeout}초).") from exc
     except requests.RequestException as exc:
         raise LLMError(redact(f"Vertex OAuth2 토큰 네트워크 오류: {exc}", secrets)) from exc
+
+    if 300 <= resp.status_code < 400:
+        raise LLMError(f"Vertex OAuth2 토큰 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다.", status_code=resp.status_code)
 
     if resp.status_code >= 400:
         detail_msg = redact(_extract_error_detail(resp), secrets)
@@ -1063,7 +1153,8 @@ def call_llm(
         if reasoning_effort and not _is_test:
             payload["reasoning_effort"] = reasoning_effort
 
-    payload_variants: list[dict[str, Any]] = []
+    payload_variants: list[tuple[str, dict[str, Any]]] = []
+    schema_cache_key: tuple[str, str, str, str] | None = None
     if provider in ("gemini_native", "vertex_sa"):
         gem_schema = gemini_response_schema if gemini_response_schema is not None else (
             _build_gemini_companion_schema(tts_required, pilot_enabled)
@@ -1071,11 +1162,22 @@ def call_llm(
             else None
         )
         if json_mode and gem_schema is not None:
-            p_schema = json.loads(json.dumps(payload))
+            p_schema = dict(payload)
+            p_schema["generationConfig"] = dict(payload["generationConfig"])
             p_schema["generationConfig"]["responseSchema"] = gem_schema
-            payload_variants = [p_schema, payload]
+            payload_variants = [("response_schema", p_schema), ("plain", payload)]
+            g_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or "gemini-2.5-flash").strip()
+            g_base = _schema_cache_base(
+                str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
+            )
+            if gemini_response_schema is not None:
+                props_sig = ",".join(sorted(str(k) for k in (gemini_response_schema.get("properties") or {}).keys()))
+                g_tag = f"gemini_custom:{props_sig}"
+            else:
+                g_tag = "gemini_companion_pilot" if pilot_enabled else "gemini_companion_tts"
+            schema_cache_key = (provider, g_base, g_model.lower(), g_tag)
         else:
-            payload_variants = [payload]
+            payload_variants = [("plain", payload)]
     else:
         oa_fmt = openai_response_format if openai_response_format is not None else (
             _build_openai_companion_schema(tts_required, pilot_enabled)
@@ -1088,18 +1190,34 @@ def call_llm(
             if oa_fmt.get("type") == "json_schema":
                 p_obj = dict(payload)
                 p_obj["response_format"] = {"type": "json_object"}
-                payload_variants = [p_schema, p_obj, dict(payload)]
+                payload_variants = [("json_schema", p_schema), ("json_object", p_obj), ("plain", dict(payload))]
+                oa_tag = str((oa_fmt.get("json_schema") or {}).get("name") or "json_schema")
             else:
-                payload_variants = [p_schema, dict(payload)]
+                oa_tag = str(oa_fmt.get("type") or "custom")
+                payload_variants = [(oa_tag, p_schema), ("plain", dict(payload))]
+            oa_base = _schema_cache_base(str(cfg.get("openai_base_url") or "https://api.openai.com/v1"))
+            oa_model = str(cfg.get("openai_model") or "gpt-4o-mini").strip().lower()
+            schema_cache_key = (provider, oa_base, oa_model, oa_tag)
         else:
-            payload_variants = [payload]
+            payload_variants = [("plain", payload)]
+
+    initial_mode = payload_variants[0][0]
+    if schema_cache_key is not None and len(payload_variants) > 1:
+        with _schema_cache_lock:
+            cached_mode = _schema_fallback_cache.get(schema_cache_key)
+        if cached_mode:
+            mode_names = [m for m, _ in payload_variants]
+            if cached_mode in mode_names:
+                payload_variants = payload_variants[mode_names.index(cached_mode) :]
 
     retries = max(0, int(max_retries))
     resp: requests.Response | None = None
-    for v_idx, active_payload in enumerate(payload_variants):
+    used_mode = payload_variants[0][0]
+    for v_idx, (v_mode, active_payload) in enumerate(payload_variants):
+        used_mode = v_mode
         for attempt in range(retries + 1):
             try:
-                resp = requests.post(url, headers=headers, json=active_payload, timeout=timeout)
+                resp = requests.post(url, headers=headers, json=active_payload, timeout=timeout, allow_redirects=False)
             except requests.Timeout as exc:
                 raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
             except requests.RequestException as exc:
@@ -1109,10 +1227,18 @@ def call_llm(
                 continue
             break
         assert resp is not None
-        if resp.status_code in (400, 422) and v_idx + 1 < len(payload_variants):
+        if 300 <= resp.status_code < 400:
+            raise LLMError(f"API 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다.", status_code=resp.status_code)
+        if resp.status_code in (400, 422) and v_idx + 1 < len(payload_variants) and _is_schema_error(resp):
             continue
         break
     assert resp is not None
+
+    if resp.status_code < 400 and schema_cache_key is not None and used_mode != initial_mode:
+        with _schema_cache_lock:
+            if len(_schema_fallback_cache) >= _SCHEMA_CACHE_MAX and schema_cache_key not in _schema_fallback_cache:
+                _schema_fallback_cache.clear()
+            _schema_fallback_cache[schema_cache_key] = used_mode
 
     if resp.status_code >= 400:
         detail_msg = redact(_extract_error_detail(resp), secrets)
@@ -1285,8 +1411,8 @@ def list_models(
         m_url = v_base if v_base.endswith("/models") else f"{v_base}/models"
         hdrs = {"x-goog-api-key": proxy_key} if proxy_key else {}
         try:
-            resp = requests.get(m_url, headers=hdrs, timeout=timeout)
-            if resp.status_code < 400:
+            resp = requests.get(m_url, headers=hdrs, timeout=timeout, allow_redirects=False)
+            if 200 <= resp.status_code < 300:
                 data = resp.json()
                 remote = _parse_gemini_models_payload(data) or _parse_openai_models_payload(data)
                 if remote:
@@ -1322,7 +1448,7 @@ def list_models(
             if page_token:
                 params["pageToken"] = page_token
             try:
-                resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+                resp = requests.get(url, headers=headers, params=params, timeout=timeout, allow_redirects=False)
             except requests.Timeout as exc:
                 if page_idx > 0 and collected:
                     warning = "일부 모델 페이지 조회 시간이 초과되어 앞선 결과만 표시했어요."
@@ -1333,6 +1459,11 @@ def list_models(
                     warning = "일부 모델 페이지 조회에 실패해 앞선 결과만 표시했어요."
                     break
                 return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 네트워크 오류: {exc}", secrets)}
+            if 300 <= resp.status_code < 400:
+                if page_idx > 0 and collected:
+                    warning = "일부 모델 페이지 리디렉션 응답이 차단되어 앞선 결과만 표시했어요."
+                    break
+                return {"ok": False, "models": [], "source": "error", "error": f"모델 목록 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다."}
             if resp.status_code >= 400:
                 if page_idx > 0 and collected:
                     warning = "일부 모델 페이지 조회에 실패해 앞선 결과만 표시했어요."
@@ -1367,11 +1498,14 @@ def list_models(
     headers = {"Authorization": f"Bearer {key}"}
 
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout)
+        resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
     except requests.Timeout as exc:
         return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 요청 시간이 초과되었습니다 ({timeout}초).", secrets)}
     except requests.RequestException as exc:
         return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 네트워크 오류: {exc}", secrets)}
+
+    if 300 <= resp.status_code < 400:
+        return {"ok": False, "models": [], "source": "error", "error": f"모델 목록 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다."}
 
     if resp.status_code >= 400:
         detail_msg = redact(_extract_error_detail(resp), secrets)

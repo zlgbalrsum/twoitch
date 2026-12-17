@@ -7,6 +7,7 @@ from ctypes import wintypes
 import io
 import math
 import os
+import threading
 from typing import Any
 
 from PIL import Image
@@ -23,6 +24,9 @@ except ImportError:  # pragma: no cover
 
 MIN_WINDOW_W = 200
 MIN_WINDOW_H = 150
+DWMWA_CLOAKED = 14
+GA_ROOT = 2
+_OCCLUSION_POINTS = ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))
 
 _EXCLUDED_TITLES = {
     "Program Manager",
@@ -60,6 +64,8 @@ class _WINDOWPLACEMENT(ctypes.Structure):
 
 
 _user32: Any = None
+_dwmapi: Any = None
+_thread_local = threading.local()
 _ENUM_CALLBACK = (
     ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM) if os.name == "nt" else None
 )
@@ -103,9 +109,102 @@ def _get_user32() -> Any:
     u.GetWindowPlacement.restype = wintypes.BOOL
     u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     u.GetClassNameW.restype = ctypes.c_int
+    u.WindowFromPoint.argtypes = [_POINT]
+    u.WindowFromPoint.restype = wintypes.HWND
+    u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    u.GetAncestor.restype = wintypes.HWND
 
     _user32 = u
     return u
+
+
+def _get_dwmapi() -> Any:
+    global _dwmapi
+    if _dwmapi is not None:
+        return _dwmapi
+    if os.name != "nt":
+        return None
+    try:
+        d = ctypes.WinDLL("dwmapi", use_last_error=True)
+        d.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        d.DwmGetWindowAttribute.restype = ctypes.c_long
+        _dwmapi = d
+        return d
+    except Exception:
+        return None
+
+
+def _is_window_cloaked(hwnd: int) -> bool:
+    d = _get_dwmapi()
+    if d is None or not hwnd:
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = d.DwmGetWindowAttribute(int(hwnd), DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        return int(hr) == 0 and int(cloaked.value) != 0
+    except Exception:
+        return False
+
+
+def _is_window_fully_occluded(u: Any, hwnd: int, left: int, top: int, right: int, bottom: int) -> bool:
+    """중앙 및 4사분면 5점이 모두 다른 PID 창에 가려져 있으면 True를 반환합니다."""
+    cw = right - left
+    ch = bottom - top
+    if cw <= 0 or ch <= 0:
+        return False
+    try:
+        tpid = wintypes.DWORD(0)
+        u.GetWindowThreadProcessId(int(hwnd), ctypes.byref(tpid))
+        target_pid = int(tpid.value)
+        if target_pid == 0:
+            return False
+        for fx, fy in _OCCLUSION_POINTS:
+            px = max(left, min(right - 1, int(round(left + cw * fx))))
+            py = max(top, min(bottom - 1, int(round(top + ch * fy))))
+            hit = int(u.WindowFromPoint(_POINT(px, py)) or 0)
+            if not hit:
+                return False
+            root = int(u.GetAncestor(hit, GA_ROOT) or 0) or hit
+            if hit == hwnd or root == hwnd:
+                return False
+            hpid = wintypes.DWORD(0)
+            u.GetWindowThreadProcessId(root, ctypes.byref(hpid))
+            if int(hpid.value) == 0 or int(hpid.value) == target_pid:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _get_thread_mss() -> Any:
+    factory = mss.mss
+    sct = getattr(_thread_local, "sct", None)
+    if sct is not None and getattr(_thread_local, "sct_factory", None) is factory:
+        return sct
+    if sct is not None:
+        _reset_thread_mss()
+    sct = factory()
+    _thread_local.sct = sct
+    _thread_local.sct_factory = factory
+    return sct
+
+
+def _reset_thread_mss() -> None:
+    sct = getattr(_thread_local, "sct", None)
+    _thread_local.sct = None
+    _thread_local.sct_factory = None
+    if sct is not None:
+        close_fn = getattr(sct, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 def _read_title(u: Any, hwnd: int) -> str:
@@ -214,22 +313,24 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
     try:
         u = _get_user32()
         h_int = int(hwnd)
-        if not u.IsWindow(h_int) or u.IsIconic(h_int):
+        if not u.IsWindow(h_int) or not u.IsWindowVisible(h_int) or u.IsIconic(h_int) or _is_window_cloaked(h_int):
             return None
         rect = _RECT()
         if not u.GetClientRect(h_int, ctypes.byref(rect)):
             return None
-        w = int(rect.right - rect.left)
-        h = int(rect.bottom - rect.top)
+        pt_tl = _POINT(int(rect.left), int(rect.top))
+        pt_br = _POINT(int(rect.right), int(rect.bottom))
+        if not u.ClientToScreen(h_int, ctypes.byref(pt_tl)) or not u.ClientToScreen(h_int, ctypes.byref(pt_br)):
+            return None
+        left, top = int(pt_tl.x), int(pt_tl.y)
+        right, bottom = int(pt_br.x), int(pt_br.y)
+        w = right - left
+        h = bottom - top
         if w <= 0 or h <= 0:
             return None
-        pt = _POINT(0, 0)
-        if not u.ClientToScreen(h_int, ctypes.byref(pt)):
-            return None
-        left, top = int(pt.x), int(pt.y)
-        right, bottom = left + w, top + h
 
-        with mss.mss() as sct:
+        try:
+            sct = _get_thread_mss()
             virt = sct.monitors[0]
             v_left = int(virt["left"])
             v_top = int(virt["top"])
@@ -245,8 +346,17 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
             if cw < 16 or ch < 16:
                 return None
 
+            if _is_window_fully_occluded(u, h_int, c_left, c_top, c_right, c_bottom):
+                return None
+
             shot = sct.grab({"left": c_left, "top": c_top, "width": cw, "height": ch})
-            img = Image.frombytes("RGB", shot.size, shot.rgb)
+            if hasattr(shot, "bgra") and shot.bgra is not None:
+                img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1).copy()
+            else:
+                img = Image.frombytes("RGB", shot.size, shot.rgb)
+        except Exception:
+            _reset_thread_mss()
+            return None
 
         mw = max(64, int(max_width or 1280))
         if img.width > mw:
