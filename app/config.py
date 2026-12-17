@@ -46,6 +46,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "temperature": 0.85,
     "top_p": None,
     "reasoning_effort": "",  # "" | "minimal" | "low" | "medium" | "high"
+    "stream_enabled": True,
     "notify_sound": "soft",  # "off" | "soft" | "pop"
     "notify_volume": 0.5,
     "memory_enabled": True,
@@ -684,6 +685,7 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
             cfg["top_p"] = None
     re_val = str(raw.get("reasoning_effort") or "").strip().lower()
     cfg["reasoning_effort"] = re_val if re_val in VALID_REASONING_EFFORTS else ""
+    cfg["stream_enabled"] = _to_bool(raw.get("stream_enabled"), cfg["stream_enabled"])
     ns_val = str(raw.get("notify_sound", cfg["notify_sound"])).strip().lower()
     if ns_val in VALID_NOTIFY_SOUNDS:
         cfg["notify_sound"] = ns_val

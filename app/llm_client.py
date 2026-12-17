@@ -310,7 +310,16 @@ _THINKING_ERROR_RE = re.compile(
 )
 _ORIG_REQUESTS_POST = requests.post
 _ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_SESSION = requests.Session
 _http_local = threading.local()
+_stream_cache_lock = threading.Lock()
+_stream_unsupported_cache: set[tuple[str, str, str]] = set()
+_STREAM_ERROR_RE = re.compile(
+    r"\bstream(?:ing)?\b.*(?:not\s+supported|unsupported|invalid|disabled|unknown|denied|not\s+allowed)|"
+    r"(?:not\s+supported|unsupported|unknown\s+name|invalid).*\bstream(?:ing)?\b|"
+    r"streamGenerateContent|alt=sse",
+    re.IGNORECASE,
+)
 _SCHEMA_ERROR_RE = re.compile(
     r"response_format|response_?schema|json_schema|json_object|structured[\s_]+output|"
     r"additionalproperties|strict\s+mode|schema|unsupported\s+format|grammar",
@@ -368,9 +377,17 @@ def clear_thinking_cache() -> None:
         _thinking_unsupported_cache.clear()
 
 
+def clear_stream_cache() -> None:
+    """스트리밍 미지원 엔드포인트 캐시를 초기화합니다."""
+    with _stream_cache_lock:
+        _stream_unsupported_cache.clear()
+
+
 def _get_http_session() -> requests.Session:
+    if requests.Session is not _ORIG_REQUESTS_SESSION:
+        return requests.Session()
     sess = getattr(_http_local, "session", None)
-    if sess is None:
+    if sess is None or not isinstance(sess, _ORIG_REQUESTS_SESSION):
         sess = requests.Session()
         _http_local.session = sess
     return sess
@@ -386,6 +403,197 @@ def _http_get(url: str, **kwargs: Any) -> requests.Response:
     if requests.get is not _ORIG_REQUESTS_GET:
         return requests.get(url, **kwargs)
     return _get_http_session().get(url, **kwargs)
+
+
+def _close_resp(resp: Any) -> None:
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _get_header_ci(resp: Any, name: str) -> str:
+    hdrs = getattr(resp, "headers", None)
+    if hdrs is None:
+        return ""
+    target = name.lower()
+    if hasattr(hdrs, "items"):
+        try:
+            for k, v in hdrs.items():
+                if str(k).lower() == target and isinstance(v, str):
+                    return v.strip()
+        except Exception:
+            pass
+    if hasattr(hdrs, "get"):
+        val = hdrs.get(name) or hdrs.get(target) or ""
+        return val.strip() if isinstance(val, str) else ""
+    return ""
+
+
+def _is_stream_error(resp: requests.Response) -> bool:
+    if resp.status_code == 501:
+        return True
+    detail = _extract_error_detail(resp)
+    return bool(detail and _STREAM_ERROR_RE.search(detail))
+
+
+def _to_gemini_stream_url(url: str) -> str:
+    out = url.replace(":generateContent", ":streamGenerateContent", 1) if ":generateContent" in url else url
+    parts = urllib.parse.urlsplit(out)
+    qs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if not any(k.lower() == "alt" for k, _ in qs):
+        sep = "&" if parts.query else "?"
+        out = f"{out}{sep}alt=sse"
+    return out
+
+
+class IncrementalMessageExtractor:
+    """스트리밍 JSON 청크에서 루트 "messages" 배열의 완성된 객체 1개를 즉시 추출합니다."""
+
+    def __init__(self, on_message: Any = None) -> None:
+        self._on_message = on_message if callable(on_message) else None
+        self._root_seen = False
+        self._done = False
+        self._depth = 0
+        self._top_arr_depth = 0
+        self._in_str = False
+        self._escape = False
+        self._expect_root_key = False
+        self._capturing_key = False
+        self._key_buf: list[str] = []
+        self._last_key = ""
+        self._after_root_colon = False
+        self._in_messages_array = False
+        self._msg_arr_depth = 0
+        self._capturing_obj = False
+        self._obj_depth = 0
+        self._obj_buf: list[str] = []
+        self.count = 0
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        if not chunk or self._done:
+            return []
+        emitted: list[dict[str, Any]] = []
+        for ch in chunk:
+            if not self._root_seen:
+                if ch == "{":
+                    self._root_seen = True
+                    self._depth = 1
+                    self._expect_root_key = True
+                continue
+            if self._capturing_obj:
+                self._obj_buf.append(ch)
+                if self._in_str:
+                    if self._escape:
+                        self._escape = False
+                    elif ch == "\\":
+                        self._escape = True
+                    elif ch == '"':
+                        self._in_str = False
+                else:
+                    if ch == '"':
+                        self._in_str = True
+                    elif ch == "{":
+                        self._obj_depth += 1
+                    elif ch == "}":
+                        self._obj_depth -= 1
+                        if self._obj_depth == 0:
+                            raw_obj = "".join(self._obj_buf)
+                            self._obj_buf.clear()
+                            self._capturing_obj = False
+                            try:
+                                parsed = json.loads(raw_obj)
+                            except Exception:
+                                parsed = None
+                            if isinstance(parsed, dict):
+                                self.count += 1
+                                emitted.append(parsed)
+                                if self._on_message is not None:
+                                    try:
+                                        self._on_message(parsed)
+                                    except Exception:
+                                        pass
+                continue
+            if self._in_str:
+                if self._escape:
+                    if self._capturing_key:
+                        self._key_buf.append(ch)
+                    self._escape = False
+                elif ch == "\\":
+                    if self._capturing_key:
+                        self._key_buf.append(ch)
+                    self._escape = True
+                elif ch == '"':
+                    self._in_str = False
+                    if self._capturing_key:
+                        raw_k = "".join(self._key_buf)
+                        self._key_buf.clear()
+                        self._capturing_key = False
+                        try:
+                            dec_k = json.loads(f'"{raw_k}"')
+                        except Exception:
+                            dec_k = raw_k
+                        self._last_key = dec_k if isinstance(dec_k, str) else ""
+                else:
+                    if self._capturing_key:
+                        self._key_buf.append(ch)
+                continue
+            if self._in_messages_array:
+                if ch == '"':
+                    self._in_str = True
+                elif ch == "{" and self._msg_arr_depth == 1:
+                    self._capturing_obj = True
+                    self._obj_depth = 1
+                    self._obj_buf = ["{"]
+                elif ch == "[":
+                    self._msg_arr_depth += 1
+                elif ch == "]":
+                    self._msg_arr_depth -= 1
+                    if self._msg_arr_depth <= 0:
+                        self._in_messages_array = False
+                        self._msg_arr_depth = 0
+                        self._last_key = ""
+                continue
+            if self._depth == 1:
+                if ch == '"':
+                    self._in_str = True
+                    if self._expect_root_key and self._top_arr_depth == 0:
+                        self._capturing_key = True
+                        self._key_buf.clear()
+                        self._expect_root_key = False
+                elif ch == ":" and self._top_arr_depth == 0:
+                    self._after_root_colon = True
+                elif ch == "[":
+                    if self._after_root_colon and self._top_arr_depth == 0 and self._last_key == "messages":
+                        self._in_messages_array = True
+                        self._msg_arr_depth = 1
+                        self._after_root_colon = False
+                    else:
+                        self._top_arr_depth += 1
+                        self._after_root_colon = False
+                elif ch == "]" and self._top_arr_depth > 0:
+                    self._top_arr_depth -= 1
+                elif ch == "," and self._top_arr_depth == 0:
+                    self._expect_root_key = True
+                    self._after_root_colon = False
+                    self._last_key = ""
+                elif ch == "{":
+                    self._depth = 2
+                    self._after_root_colon = False
+                elif ch == "}":
+                    self._depth = 0
+                    self._done = True
+                    break
+            else:
+                if ch == '"':
+                    self._in_str = True
+                elif ch == "{":
+                    self._depth += 1
+                elif ch == "}":
+                    self._depth -= 1
+        return emitted
 
 
 def _is_thinking_error(resp: requests.Response) -> bool:
@@ -1025,6 +1233,9 @@ def call_llm(
     gemini_response_schema: dict[str, Any] | None = None,
     pilot_confirm_choices: bool = False,
     pilot_read_mode: str | None = None,
+    stream: bool = False,
+    on_message: Any = None,
+    should_cancel: Any = None,
 ) -> str:
     """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다."""
     provider = str(cfg.get("provider") or "openai_compat").strip()
@@ -1273,23 +1484,85 @@ def call_llm(
     retries = max(0, int(max_retries))
     resp: requests.Response | None = None
     used_mode = payload_variants[0][0]
+    if provider in ("gemini_native", "vertex_sa"):
+        s_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or "gemini-2.5-flash").strip().lower()
+        s_base = _schema_cache_base(
+            str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
+        )
+    else:
+        s_model = str(cfg.get("openai_model") or "gpt-4o-mini").strip().lower()
+        s_base = _schema_cache_base(str(cfg.get("openai_base_url") or "https://api.openai.com/v1"))
+    stream_cache_key: tuple[str, str, str] | None = (provider, s_base, s_model) if (stream and not _is_test) else None
+    use_stream = False
+    if stream_cache_key is not None:
+        with _stream_cache_lock:
+            use_stream = stream_cache_key not in _stream_unsupported_cache
+
+    def _mark_stream_unsupported() -> None:
+        if stream_cache_key is None:
+            return
+        with _stream_cache_lock:
+            if len(_stream_unsupported_cache) >= _SCHEMA_CACHE_MAX:
+                _stream_unsupported_cache.clear()
+            _stream_unsupported_cache.add(stream_cache_key)
+
+    def _record_schema_mode() -> None:
+        if schema_cache_key is not None and used_mode != initial_mode:
+            with _schema_cache_lock:
+                if len(_schema_fallback_cache) >= _SCHEMA_CACHE_MAX and schema_cache_key not in _schema_fallback_cache:
+                    _schema_fallback_cache.clear()
+                _schema_fallback_cache[schema_cache_key] = used_mode
+
+    cancel_fn = should_cancel if callable(should_cancel) else None
+    stream_result_text: str | None = None
     for v_idx in range(len(payload_variants)):
         v_mode, active_payload = payload_variants[v_idx]
         used_mode = v_mode
         while True:
+            if cancel_fn is not None and cancel_fn():
+                return ""
+            if use_stream:
+                if provider in ("gemini_native", "vertex_sa"):
+                    req_url = _to_gemini_stream_url(url)
+                    req_payload = active_payload
+                else:
+                    req_url = url
+                    req_payload = dict(active_payload)
+                    req_payload["stream"] = True
+                post_kwargs: dict[str, Any] = {
+                    "headers": headers,
+                    "json": req_payload,
+                    "timeout": timeout,
+                    "allow_redirects": False,
+                    "stream": True,
+                }
+            else:
+                req_url = url
+                post_kwargs = {
+                    "headers": headers,
+                    "json": active_payload,
+                    "timeout": timeout,
+                    "allow_redirects": False,
+                }
             for attempt in range(retries + 1):
+                if cancel_fn is not None and cancel_fn():
+                    return ""
                 try:
-                    resp = _http_post(url, headers=headers, json=active_payload, timeout=timeout, allow_redirects=False)
+                    resp = _http_post(req_url, **post_kwargs)
                 except requests.Timeout as exc:
                     raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
                 except requests.RequestException as exc:
                     raise LLMError(redact(f"API 네트워크 오류: {exc}", secrets)) from exc
                 if resp.status_code in (429, 503) and attempt < retries:
+                    if use_stream:
+                        _close_resp(resp)
                     time.sleep(_parse_retry_after(resp, attempt))
                     continue
                 break
             assert resp is not None
             if 300 <= resp.status_code < 400:
+                if use_stream:
+                    _close_resp(resp)
                 raise LLMError(f"API 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다.", status_code=resp.status_code)
             gen_cfg_cur = active_payload.get("generationConfig")
             if (
@@ -1298,6 +1571,8 @@ def call_llm(
                 and "thinkingConfig" in gen_cfg_cur
                 and _is_thinking_error(resp)
             ):
+                if use_stream:
+                    _close_resp(resp)
                 if think_cache_key is not None:
                     with _thinking_cache_lock:
                         if len(_thinking_unsupported_cache) >= _SCHEMA_CACHE_MAX:
@@ -1315,18 +1590,191 @@ def call_llm(
                         payload_variants[r_idx] = (rm, rp_copy)
                 active_payload = payload_variants[v_idx][1]
                 continue
+            if use_stream and resp.status_code in (400, 422, 501) and _is_stream_error(resp):
+                _close_resp(resp)
+                _mark_stream_unsupported()
+                use_stream = False
+                continue
+            if use_stream and resp.status_code < 400:
+                def _try_extract_nonstream_json(r_obj: Any, collected_lines: list[str] | None = None) -> str | None:
+                    cands_obj: list[Any] = []
+                    if collected_lines:
+                        joined_raw = "\n".join(collected_lines).strip()
+                        if joined_raw:
+                            try:
+                                cands_obj.append(json.loads(joined_raw))
+                            except Exception:
+                                pass
+                    try:
+                        cands_obj.append(r_obj.json())
+                    except Exception:
+                        pass
+                    raw_txt = getattr(r_obj, "text", None)
+                    if isinstance(raw_txt, str) and raw_txt.strip():
+                        try:
+                            cands_obj.append(json.loads(raw_txt))
+                        except Exception:
+                            pass
+                    for d_obj in cands_obj:
+                        if isinstance(d_obj, dict):
+                            try:
+                                return (
+                                    _extract_gemini_text(d_obj)
+                                    if provider in ("gemini_native", "vertex_sa")
+                                    else _extract_openai_text(d_obj)
+                                )
+                            except Exception:
+                                continue
+                    return None
+
+                ctype_low = _get_header_ci(resp, "content-type").lower()
+                is_sse_ctype = "text/event-stream" in ctype_low
+                has_iter = callable(getattr(resp, "iter_lines", None))
+                if "application/json" in ctype_low or (not is_sse_ctype and not has_iter):
+                    _mark_stream_unsupported()
+                    use_stream = False
+                    # 이미 유효한 200 JSON 본문이 왔으면 중복 과금 없이 비-스트리밍 파싱으로 폴백
+                    parsed_direct = _try_extract_nonstream_json(resp)
+                    _close_resp(resp)
+                    if parsed_direct is not None:
+                        _record_schema_mode()
+                        return parsed_direct
+                    continue
+                extractor = IncrementalMessageExtractor(on_message=on_message) if callable(on_message) else None
+                chunks: list[str] = []
+                raw_non_sse_lines: list[str] = []
+                raw_non_sse_chars = 0
+                parsed_any = False
+                iter_not_iterable = False
+                fallback_direct: str | None = None
+                has_reasoning = False
+                finish_reason: Any = None
+                block_reason: str = ""
+                cancelled = False
+                try:
+                    try:
+                        line_iter = resp.iter_lines(decode_unicode=False)
+                        for raw_line in line_iter:
+                            if cancel_fn is not None and cancel_fn():
+                                cancelled = True
+                                break
+                            if not raw_line:
+                                continue
+                            line = (
+                                raw_line.decode("utf-8", errors="replace")
+                                if isinstance(raw_line, (bytes, bytearray))
+                                else str(raw_line)
+                            ).strip()
+                            if not line.startswith("data:"):
+                                if not parsed_any and raw_non_sse_chars < 2_000_000:
+                                    raw_non_sse_lines.append(line)
+                                    raw_non_sse_chars += len(line) + 1
+                                continue
+                            data_str = line[5:].strip()
+                            if not data_str:
+                                continue
+                            if data_str == "[DONE]":
+                                parsed_any = True
+                                break
+                            try:
+                                ev_obj = json.loads(data_str)
+                            except Exception:
+                                continue
+                            if not isinstance(ev_obj, dict):
+                                continue
+                            parsed_any = True
+                            if provider in ("gemini_native", "vertex_sa"):
+                                pf = ev_obj.get("promptFeedback")
+                                if isinstance(pf, dict) and pf.get("blockReason"):
+                                    block_reason = str(pf.get("blockReason"))
+                                cands = ev_obj.get("candidates")
+                                if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+                                    c0 = cands[0]
+                                    if c0.get("finishReason"):
+                                        finish_reason = str(c0.get("finishReason"))
+                                    content = c0.get("content") if isinstance(c0.get("content"), dict) else {}
+                                    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+                                    for pt in parts:
+                                        if isinstance(pt, dict):
+                                            if pt.get("thought"):
+                                                has_reasoning = True
+                                                continue
+                                            ptxt = pt.get("text")
+                                            if isinstance(ptxt, str) and ptxt:
+                                                chunks.append(ptxt)
+                                                if extractor is not None:
+                                                    extractor.feed(ptxt)
+                            else:
+                                choices = ev_obj.get("choices")
+                                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                                    c0 = choices[0]
+                                    if c0.get("finish_reason") is not None:
+                                        finish_reason = c0.get("finish_reason")
+                                    delta = c0.get("delta")
+                                    if isinstance(delta, dict):
+                                        if delta.get("reasoning_content") or delta.get("reasoning"):
+                                            has_reasoning = True
+                                        ptxt, list_rsn = _extract_openai_parts(delta.get("content"))
+                                        if list_rsn:
+                                            has_reasoning = True
+                                        if ptxt:
+                                            chunks.append(ptxt)
+                                            if extractor is not None:
+                                                extractor.feed(ptxt)
+                            if cancel_fn is not None and cancel_fn():
+                                cancelled = True
+                                break
+                    except TypeError:
+                        if not parsed_any and not chunks:
+                            iter_not_iterable = True
+                        else:
+                            raise
+                    if not cancelled and not parsed_any and not chunks and (iter_not_iterable or not is_sse_ctype):
+                        fallback_direct = _try_extract_nonstream_json(resp, raw_non_sse_lines)
+                except requests.Timeout as exc:
+                    raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
+                except requests.RequestException as exc:
+                    if not chunks:
+                        raise LLMError(redact(f"API 네트워크 오류: {exc}", secrets)) from exc
+                finally:
+                    _close_resp(resp)
+                if cancelled:
+                    return "".join(chunks)
+                if fallback_direct is not None:
+                    _mark_stream_unsupported()
+                    _record_schema_mode()
+                    return fallback_direct
+                joined = "".join(chunks)
+                if joined.strip():
+                    stream_result_text = joined
+                    break
+                if iter_not_iterable or not parsed_any:
+                    _mark_stream_unsupported()
+                    use_stream = False
+                    continue
+                if provider in ("gemini_native", "vertex_sa"):
+                    if block_reason or str(finish_reason or "") in _GEMINI_SAFETY_REASONS:
+                        raise LLMError(f"안전 필터로 응답이 차단되었습니다 ({block_reason or finish_reason}).")
+                    if has_reasoning or str(finish_reason or "") == "MAX_TOKENS":
+                        raise LLMError(_THINKING_LIMIT_MSG)
+                    raise LLMError(f"AI 응답 본문이 비어 있습니다 ({finish_reason or 'unknown'}).")
+                if has_reasoning or finish_reason == "length":
+                    raise LLMError(_THINKING_LIMIT_MSG)
+                raise LLMError("AI 응답 본문이 비어 있습니다.")
             break
+        if stream_result_text is not None:
+            _record_schema_mode()
+            return stream_result_text
         assert resp is not None
         if resp.status_code in (400, 422) and v_idx + 1 < len(payload_variants) and _is_schema_error(resp):
+            if use_stream:
+                _close_resp(resp)
             continue
         break
     assert resp is not None
 
-    if resp.status_code < 400 and schema_cache_key is not None and used_mode != initial_mode:
-        with _schema_cache_lock:
-            if len(_schema_fallback_cache) >= _SCHEMA_CACHE_MAX and schema_cache_key not in _schema_fallback_cache:
-                _schema_fallback_cache.clear()
-            _schema_fallback_cache[schema_cache_key] = used_mode
+    if resp.status_code < 400:
+        _record_schema_mode()
 
     if resp.status_code >= 400:
         detail_msg = redact(_extract_error_detail(resp), secrets)

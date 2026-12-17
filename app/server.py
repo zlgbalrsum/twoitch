@@ -587,13 +587,22 @@ _PILOT_LOG_ALLOWED_KEYS = frozenset(
         "mean_diff",
         "error",
         "latency_ms",
+        "ttft_ms",
         "llm_ms",
         "tts_repair_ms",
         "tts_wait_ms",
         "settle_ms",
+        "amount",
         "deferred_ts",
     }
 )
+
+_DEFAULT_REQUEST_TIMEOUT = 30.0
+_SLOW_POST_TIMEOUTS: dict[str, float] = {
+    "/api/tts/speak": 120.0,
+    "/api/test-connection": 60.0,
+    "/api/models": 60.0,
+}
 
 
 def _make_default_docker(config_store: ConfigStore) -> WindowDocker:
@@ -1035,13 +1044,16 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
-    def _handle_sse(self) -> None:
+    def _set_request_timeout(self, timeout: float | None) -> None:
         req = getattr(self, "request", None)
         if req is not None and hasattr(req, "settimeout"):
             try:
-                req.settimeout(None)
+                req.settimeout(timeout)
             except OSError:
                 pass
+
+    def _handle_sse(self) -> None:
+        self._set_request_timeout(None)
         self.send_response(int(HTTPStatus.OK))
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1080,6 +1092,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if not self._check_origin_csrf():
             return
         self._req_secrets = []
+        slow_timeout = _SLOW_POST_TIMEOUTS.get(path)
+        if slow_timeout is not None:
+            self._set_request_timeout(slow_timeout)
         try:
             if path == "/api/config":
                 body = self._read_json()
@@ -1193,6 +1208,27 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._read_body(MAX_JSON_BYTES)
                 res = self.server.engine.save_log(self.server.logs_dir)
                 self._send_json(res)
+                return
+
+            if path == "/api/chat/delete":
+                body = self._read_json()
+                msg_id = body.get("id")
+                if msg_id is None or (isinstance(msg_id, str) and not msg_id.strip()):
+                    raise ValueError("삭제할 메시지 id가 필요합니다.")
+                if not self.server.engine.delete_message(msg_id):
+                    self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "id": msg_id})
+                return
+
+            if path == "/api/chat/regenerate":
+                self._read_body(MAX_JSON_BYTES)
+                res = self.server.engine.regenerate_last_turn()
+                if not res.get("ok"):
+                    st = int(res.get("status") or HTTPStatus.BAD_REQUEST)
+                    self._send_json({"ok": False, "error": str(res.get("error") or "재생성에 실패했어요.")}, status=st)
+                    return
+                self._send_json({"ok": True, "removed_ids": list(res.get("removed_ids") or [])})
                 return
 
             if path == "/api/test-connection":
@@ -1618,6 +1654,18 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
+            if path == "/api/sessions/author-note":
+                body = self._read_json()
+                sid = str(body.get("id") or "").strip() or None
+                note = str(body.get("author_note") or "") if "author_note" in body else ""
+                try:
+                    res = self.server.engine.update_session_author_note(sid, note)
+                except FileNotFoundError as exc:
+                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "id": res["id"], "author_note": res["author_note"]})
+                return
+
             if path == "/api/memory/update":
                 body = self._read_json()
                 summary = str(body.get("summary") if "summary" in body else "")
@@ -1822,6 +1870,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
         finally:
+            if slow_timeout is not None:
+                self._set_request_timeout(_DEFAULT_REQUEST_TIMEOUT)
             self._req_secrets = []
 
     def _handle_card_upload(self) -> None:

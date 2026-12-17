@@ -747,7 +747,8 @@ def _build_system_prompt_with_stats(
             )
     if pilot_enabled:
         footer_lines.append(
-            '- CRITICAL (Pilot mode): Include top-level "action" with normalized 0.0..1.0 coordinates, "direction", "amount", and a short Korean "reason".'
+            '- CRITICAL (Pilot mode): ALWAYS place the "messages" array BEFORE "action" in the JSON object (for live streaming), '
+            'and include top-level "action" with normalized 0.0..1.0 coordinates, "direction", "amount", and a short Korean "reason".'
         )
     footer_block = "\n".join(footer_lines)
 

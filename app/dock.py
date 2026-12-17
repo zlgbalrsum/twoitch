@@ -545,12 +545,28 @@ class WindowDocker:
             atexit.register(_atexit_shutdown, weakref.ref(self))
 
     @staticmethod
-    def _normalize_state_file(raw: Path | str | None) -> Path | None:
+    def _is_link_or_junction(path: Path) -> bool:
+        try:
+            if path.is_symlink():
+                return True
+        except OSError:
+            return True
+        jfn = getattr(path, "is_junction", None)
+        if callable(jfn):
+            try:
+                if bool(jfn()):
+                    return True
+            except OSError:
+                return True
+        return False
+
+    @classmethod
+    def _normalize_state_file(cls, raw: Path | str | None) -> Path | None:
         if not raw:
             return None
         try:
             p = Path(raw)
-            if p.is_symlink():
+            if cls._is_link_or_junction(p) or cls._is_link_or_junction(p.parent):
                 return None
             resolved = p.resolve()
             if resolved.is_relative_to(_PROJECT_ROOT):
@@ -564,7 +580,8 @@ class WindowDocker:
         if not callable(fn) or not hwnd:
             return ""
         try:
-            return Path(str(fn(int(hwnd)) or "").strip()).name.lower() if str(fn(int(hwnd)) or "").strip() else ""
+            raw_name = str(fn(int(hwnd)) or "").strip()
+            return Path(raw_name).name.lower() if raw_name else ""
         except Exception:
             return ""
 
@@ -573,7 +590,7 @@ class WindowDocker:
         if sf is None or not hwnd:
             return
         try:
-            if sf.is_symlink():
+            if self._is_link_or_junction(sf) or self._is_link_or_junction(sf.parent):
                 return
             sf.parent.mkdir(parents=True, exist_ok=True)
             exe = self._safe_process_name(hwnd)
@@ -601,7 +618,7 @@ class WindowDocker:
         if sf is None:
             return
         try:
-            if sf.is_symlink() or not sf.is_file():
+            if self._is_link_or_junction(sf) or self._is_link_or_junction(sf.parent) or not sf.is_file():
                 return
             if sf.resolve().is_relative_to(_PROJECT_ROOT):
                 return
@@ -615,7 +632,10 @@ class WindowDocker:
         if sf is None or not self._is_windows():
             return
         try:
-            if sf.is_symlink() or not sf.is_file():
+            if self._is_link_or_junction(sf) or self._is_link_or_junction(sf.parent) or not sf.is_file():
+                return
+            if sf.stat().st_size > 16384:
+                self._clear_state_file_locked()
                 return
             data = json.loads(sf.read_text(encoding="utf-8"))
         except Exception:
@@ -623,8 +643,12 @@ class WindowDocker:
             return
         try:
             if isinstance(data, dict):
-                hwnd = int(data.get("hwnd") or 0)
-                saved_exe = str(data.get("exe") or "").strip().lower()
+                raw_h = data.get("hwnd")
+                if isinstance(raw_h, bool):
+                    return
+                hwnd = int(raw_h or 0)
+                raw_exe = data.get("exe")
+                saved_exe = raw_exe.strip().lower() if isinstance(raw_exe, str) else ""
                 if hwnd > 0 and self._api.is_window(hwnd):
                     cur_exe = self._safe_process_name(hwnd)
                     if (not saved_exe) or (cur_exe and cur_exe == saved_exe):
@@ -1201,7 +1225,7 @@ class WindowDocker:
                     l, t, r, b = rect
                     w = max(100, r - l)
                     h = max(80, b - t)
-                    self._safe_set_window_pos(hwnd, 0, l, t, w, h, SWP_NOACTIVATE | SWP_NOZORDER)
+                    self._move_with_lock(hwnd, 0, l, t, w, h, SWP_NOACTIVATE | SWP_NOZORDER)
         except Exception:
             pass
 

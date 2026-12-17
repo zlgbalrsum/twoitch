@@ -7,7 +7,15 @@
 
 최신 버전은 이 저장소의 Releases 페이지에서 내려받을 수 있습니다.
 
-- `Assets` 항목에서 **`twoitch-share-v3.3.0.zip`** 파일을 내려받아 원하는 폴더에 압축 해제합니다.
+- `Assets` 항목에서 **`twoitch-share-v3.4.0.zip`** 파일을 내려받아 원하는 폴더에 압축 해제합니다.
+
+### v3.4.0 변경 사항
+
+- **실시간 첫 줄 먼저 받기 (증분 스트리밍 `stream_enabled`)**: OpenAI 호환 및 Gemini/Vertex SSE 스트리밍으로 `"messages"` 배열의 첫 번째 말풍선이 닫히는 즉시 화면에 표시하고 TTS 합성을 먼저 시작해 체감 응답 지연을 줄입니다. 미지원·비-SSE(`application/json` · `text/plain`) 중계서버는 자동 캐시 후 중복 과금 없이 비-스트리밍으로 폴백하며, 선방출 메시지의 `tts` 누락은 `message_updated` 이벤트로 보정합니다.
+- **대화방별 작가 노트**: `이 대화방만` / `전체 기본` 범위 전환(`POST /api/sessions/author-note`)을 추가해 방마다 독립적인 방송 상황을 유지합니다(방 전용 메모가 비어 있으면 전체 기본값을 사용합니다).
+- **메시지 개별 삭제 · 마지막 턴 다시 말하기 · 채팅 검색**: 각 말풍선 2단계 삭제(`POST /api/chat/delete`, 재생 중 TTS 중단), 마지막 AI 턴 안전 재생성(`POST /api/chat/regenerate`, `is_pilot=False`로 의도치 않은 재클릭 방지), 화자 바 우측 접이식 채팅 검색창을 추가했습니다.
+- **상단 원클릭 `가림` 버튼 · 빠른 1탭 `빠른 말` 칩**: 상단 바에서 `그대로 → 흐리게 → 숨기기`를 한 번에 순환하며, 입력창 위 접이식 `빠른 말` 칩(게임/영상 모드 자동 전환, 기본 닫힘)으로 한 손 응답·훈수가 가능합니다.
+- **안정성 · 디버깅 보강**: Windows UIPI 탐지 누락(`OpenProcessToken` `ERROR_ACCESS_DENIED(5)`) 수정, `tts-cache` 디스크 LRU 상한(`300`파일/`150 MB`) 및 브라우저 `ttsBlobCache` 상한(`40`건), SSE 재연결 지수 백오프(지터), 느린 `/api/tts/speak`(`120초`) · `/api/models`(`60초`) 소켓 타임아웃 보호, `dock.disable()` 락 보호 및 `dock_state.json` `16 KB` · 정션 가드, 비동기 잡 중 대화방 전환 시 `source_mode` 오염 방지, 로그 모달 `scroll` `amount` · `ttft_ms` 표시, `F9` 중단 시 `cancelled` 상태 기록을 반영했습니다.
 
 ### v3.3.0 변경 사항
 
@@ -109,7 +117,7 @@
 - **게임별 대화방 분리**: 최대 100개의 대화방을 생성하고 이름 변경·전환·삭제할 수 있습니다. 대화 내용과 요약은 `%LOCALAPPDATA%\game-buddy\sessions\`에 자동 저장되며, 앱을 다시 열어도 마지막 방을 복원합니다.
 - **장기 기억 자동 요약**: 설정한 간격(`memory_interval`, 기본 `20`)마다 최근 대화 창 밖의 이전 기록을 백그라운드에서 요약해 시스템 프롬프트에 반영합니다. 요약 문구는 직접 수정하거나 수동 요약할 수 있습니다.
 - **답장 알림음 및 고급 생성 설정**: 답장 알림음(`off` · `soft` · `pop`)과 음량(`0.0~1.0`), `temperature`(`0.0~2.0`), `top_p`(`0.0~1.0`, 비우면 미전송), `reasoning_effort`(`minimal` · `low` · `medium` · `high`, 현재 OpenAI 호환 공급자에 적용)를 설정할 수 있습니다.
-- **다국어 TTS (4종 지원)**: 브라우저 내장 음성(`browser`), **ElevenLabs**, **OpenAI 호환 TTS**, 로컬 **VOICEVOX**를 지원합니다. `tts_lang`을 `ja` · `ko` · `en`으로 설정하면 화면 대사와 함께 낭독용 `tts` 텍스트를 생성하며, 화자별 보이스 매핑(최대 120명)과 로컬 오디오 캐시(`%LOCALAPPDATA%\game-buddy\tts-cache\`, 최대 100개 LRU)를 사용합니다. 응답에서 낭독용 `tts`가 누락되거나 다른 언어로 작성되면 텍스트 전용 보정 호출 1회가 추가로 수행될 수 있습니다.
+- **다국어 TTS (4종 지원)**: 브라우저 내장 음성(`browser`), **ElevenLabs**, **OpenAI 호환 TTS**, 로컬 **VOICEVOX**를 지원합니다. `tts_lang`을 `ja` · `ko` · `en`으로 설정하면 화면 대사와 함께 낭독용 `tts` 텍스트를 생성하며, 화자별 보이스 매핑(최대 120명)과 로컬 오디오 캐시(`%LOCALAPPDATA%\game-buddy\tts-cache\`, 최대 300개·150 MB LRU)를 사용합니다. 응답에서 낭독용 `tts`가 누락되거나 다른 언어로 작성되면 텍스트 전용 보정 호출 1회가 추가로 수행될 수 있습니다.
 - **공유용 ZIP 빌드**: `build-share.bat`을 실행하면 개인 키·로컬 설정·아바타·스티커·대화방·캐시를 제외한 배포용 ZIP을 `dist/`에 생성합니다.
 
 ## AI 대리 플레이 (실험 기능)

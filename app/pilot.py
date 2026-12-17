@@ -716,15 +716,15 @@ class _Win32PilotApi:
         except Exception:
             return False
 
-    def _is_handle_elevated(self, hproc: int) -> bool | None:
+    def _is_handle_elevated(self, hproc: int) -> tuple[bool | None, int]:
         if not hproc:
-            return None
+            return None, 0
         try:
             a = self._a()
             k = self._k()
             htok = wintypes.HANDLE(0)
             if not a.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htok)):
-                return None
+                return None, int(ctypes.get_last_error() or 0)
             try:
                 elev = _TOKEN_ELEVATION(0)
                 ret_len = wintypes.DWORD(0)
@@ -735,12 +735,12 @@ class _Win32PilotApi:
                     ctypes.sizeof(elev),
                     ctypes.byref(ret_len),
                 ):
-                    return None
-                return bool(int(elev.TokenIsElevated) != 0)
+                    return None, int(ctypes.get_last_error() or 0)
+                return bool(int(elev.TokenIsElevated) != 0), 0
             finally:
                 k.CloseHandle(htok)
         except Exception:
-            return None
+            return None, 0
 
     def is_target_elevated_over_current(self, hwnd: int) -> bool:
         """대상이 관리자 권한이고 현재 프로세스가 일반 권한이면 True를 반환합니다."""
@@ -749,14 +749,16 @@ class _Win32PilotApi:
             if not pid_val or pid_val == os.getpid():
                 return False
             k = self._k()
-            cur_elev = self._is_handle_elevated(int(k.GetCurrentProcess() or 0))
+            cur_elev, _ = self._is_handle_elevated(int(k.GetCurrentProcess() or 0))
             if cur_elev is not False:
                 return False
             hproc = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
             if not hproc:
                 return False
             try:
-                return self._is_handle_elevated(int(hproc)) is True
+                tgt_elev, err = self._is_handle_elevated(int(hproc))
+                # 비승격 프로세스가 상위 무결성(관리자) 토큰을 조회하면 ERROR_ACCESS_DENIED(5) 발생
+                return tgt_elev is True or err == 5
             finally:
                 k.CloseHandle(hproc)
         except Exception:

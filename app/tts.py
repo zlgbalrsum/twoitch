@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any
 import urllib.parse
 
@@ -16,8 +17,10 @@ import requests
 from . import llm_client
 
 _MAX_TTS_TEXT_CHARS = 500
-_MAX_CACHE_FILES = 100
+_MAX_CACHE_FILES = 300
+_MAX_CACHE_BYTES = 150 * 1024 * 1024
 _MAX_AUDIO_BYTES = 25 * 1024 * 1024
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ELEVENLABS_BASE = "https://api.elevenlabs.io"
 _ELEVENLABS_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _VOICEVOX_SPEAKER_RE = re.compile(r"^\d{1,6}$")
@@ -501,22 +504,63 @@ def list_tts_voices(
     raise TTSError("지원하지 않는 TTS 공급자예요.", 400)
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    jfn = getattr(path, "is_junction", None)
+    if callable(jfn):
+        try:
+            if bool(jfn()):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _prune_cache_locked(cache_dir: Path) -> None:
-    base = cache_dir.resolve()
-    files: list[tuple[float, Path]] = []
+    if _is_link_or_junction(cache_dir):
+        return
+    try:
+        base = cache_dir.resolve()
+    except OSError:
+        return
+    if base.is_relative_to(_PROJECT_ROOT):
+        return
+    files: list[tuple[float, int, Path]] = []
+    total_bytes = 0
     for p in base.iterdir():
-        if p.is_file() and p.suffix.lower() in (".mp3", ".wav") and p.resolve().parent == base:
-            try:
-                files.append((p.stat().st_mtime, p))
-            except OSError:
-                pass
-    if len(files) <= _MAX_CACHE_FILES:
+        if _is_link_or_junction(p) or p.suffix.lower() not in (".mp3", ".wav"):
+            continue
+        try:
+            if not p.is_file():
+                continue
+            rp = p.resolve()
+            if rp.parent != base or rp.is_relative_to(_PROJECT_ROOT):
+                continue
+            st = p.stat()
+            sz = max(0, int(st.st_size))
+            files.append((float(st.st_mtime), sz, p))
+            total_bytes += sz
+        except OSError:
+            pass
+    if len(files) <= _MAX_CACHE_FILES and total_bytes <= _MAX_CACHE_BYTES:
         return
     files.sort(key=lambda x: x[0])
-    for _, old_p in files[: len(files) - _MAX_CACHE_FILES]:
+    remaining = len(files)
+    for _, sz, old_p in files:
+        if remaining <= _MAX_CACHE_FILES and total_bytes <= _MAX_CACHE_BYTES:
+            break
         try:
-            if old_p.resolve().parent == base:
+            if _is_link_or_junction(old_p):
+                continue
+            rp = old_p.resolve()
+            if rp.parent == base and not rp.is_relative_to(_PROJECT_ROOT):
                 old_p.unlink(missing_ok=True)
+                remaining -= 1
+                total_bytes = max(0, total_bytes - sz)
         except OSError:
             pass
 
@@ -615,18 +659,24 @@ def synthesize_speech(
 
     digest = hashlib.sha256(json.dumps(cache_spec, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
     cache_dir = Path(data_dir) / "tts-cache"
+    if _is_link_or_junction(cache_dir):
+        raise TTSError("올바르지 않은 캐시 경로예요.", 500)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_base = cache_dir.resolve()
-    cache_file = (cache_base / f"{digest}.{ext}").resolve()
+    raw_cache_file = cache_base / f"{digest}.{ext}"
+    if _is_link_or_junction(raw_cache_file):
+        raise TTSError("올바르지 않은 캐시 경로예요.", 500)
+    cache_file = raw_cache_file.resolve()
     if cache_file.parent != cache_base:
         raise TTSError("올바르지 않은 캐시 경로예요.", 500)
 
     flight_key = str(cache_file)
+    wait_limit = max(5.0, float(timeout) + 5.0)
     my_flight: dict[str, Any] | None = None
     while True:
         wait_flight: dict[str, Any] | None = None
         with _CACHE_LOCK:
-            if cache_file.is_file():
+            if not _is_link_or_junction(raw_cache_file) and cache_file.is_file():
                 try:
                     data = cache_file.read_bytes()
                     if data:
@@ -634,23 +684,35 @@ def synthesize_speech(
                         return data, content_type, True
                 except OSError:
                     pass
+            now_m = time.monotonic()
             existing = _IN_FLIGHT.get(flight_key)
+            if existing is not None and not existing["event"].is_set() and now_m > float(existing.get("deadline", 0.0)):
+                _IN_FLIGHT.pop(flight_key, None)
+                existing = None
             if existing is not None:
                 wait_flight = existing
             else:
-                my_flight = {"event": threading.Event(), "audio": None, "error": None}
+                my_flight = {
+                    "event": threading.Event(),
+                    "audio": None,
+                    "error": None,
+                    "deadline": now_m + wait_limit + 5.0,
+                }
                 _IN_FLIGHT[flight_key] = my_flight
                 break
-        wait_flight["event"].wait(timeout=max(5.0, float(timeout) + 5.0))
+        wait_flight["event"].wait(timeout=wait_limit)
         if wait_flight["event"].is_set():
             if wait_flight["error"] is not None:
                 err = wait_flight["error"]
                 if isinstance(err, TTSError):
                     raise TTSError(str(err), err.status_code) from None
-                raise TTSError(str(err), 502) from None
+                raise TTSError(llm_client.redact(str(err) or "TTS 합성이 중단되었어요.", secrets), 502) from None
             if wait_flight["audio"] is not None:
                 return wait_flight["audio"], content_type, True
         else:
+            with _CACHE_LOCK:
+                if _IN_FLIGHT.get(flight_key) is wait_flight and not wait_flight["event"].is_set() and time.monotonic() > float(wait_flight.get("deadline", 0.0)):
+                    _IN_FLIGHT.pop(flight_key, None)
             raise TTSError(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", 504)
 
     try:

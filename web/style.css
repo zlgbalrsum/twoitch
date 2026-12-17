@@ -869,7 +869,9 @@ html[data-theme="folklore"] .counter-badge {
 .topbar #btnTheater[aria-pressed="true"],
 .topbar #btnTheater[aria-pressed="true"]:hover:not(:disabled),
 .topbar #btnTtsToggle[aria-pressed="true"],
-.topbar #btnTtsToggle[aria-pressed="true"]:hover:not(:disabled) {
+.topbar #btnTtsToggle[aria-pressed="true"]:hover:not(:disabled),
+.topbar #btnQuickShield.active,
+.topbar #btnQuickShield.active:hover:not(:disabled) {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-on);
@@ -2418,6 +2420,36 @@ html[data-theme="folklore"] .avatar-thumb {
   margin: 2px 0 4px;
 }
 
+.note-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.note-scope-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.note-scope-group .pill-btn.is-active {
+  background: var(--seg-active-bg);
+  border-color: var(--seg-active-border);
+  color: var(--seg-active-text);
+  font-weight: 700;
+}
+
+.note-scope-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  background: var(--badge-bg);
+  border: 1px solid var(--badge-border);
+  color: var(--badge-text);
+  white-space: nowrap;
+}
+
 .pilot-last-row {
   display: flex;
   align-items: center;
@@ -3047,6 +3079,47 @@ html[data-theme="halo_dark"] .halo-bar::after {
   align-items: center;
   gap: 5px;
   flex-wrap: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.speaker-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-search-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.chat-search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chat-search-input {
+  width: 148px;
+  max-width: 34vw;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  height: 24px;
+}
+
+.chat-search-count {
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.chat-search-clear {
+  padding: 0 5px;
+  min-width: 20px;
+  height: 22px;
+  line-height: 1;
 }
 
 .speaker-chip {
@@ -3373,6 +3446,17 @@ html[data-chat-style="bubble"] .msg-ai .msg-speaker::before {
 .msg-copy.is-copied {
   color: var(--success-text);
   border-color: var(--success-border);
+}
+
+.msg-copy.btn-msg-delete.is-confirming {
+  opacity: 1;
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.msg-copy.btn-msg-regen {
+  color: var(--accent-text);
 }
 
 @media (hover: none) {
@@ -3982,6 +4066,16 @@ html[data-theme="folklore"] .msg-system-pill {
 .composer-hint {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.chat-quick-chips {
+  margin-bottom: 6px;
+}
+
+#btnQuickChips.active {
+  background: var(--badge-bg);
+  border-color: var(--badge-border);
+  color: var(--badge-text);
 }
 
 .composer-row {

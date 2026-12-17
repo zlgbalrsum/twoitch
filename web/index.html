@@ -96,6 +96,7 @@
         <button type="button" class="btn btn-sm" id="btnPause">일시정지 <kbd>F9</kbd></button>
         <button type="button" class="btn btn-sm" id="btnTtsToggle" aria-pressed="false" title="음성(TTS) 켜기/끄기">음성</button>
         <button type="button" class="btn btn-danger btn-sm" id="btnTtsStop" title="음성 재생 정지" hidden>정지</button>
+        <button type="button" class="btn btn-sm" id="btnQuickShield" aria-pressed="false" title="안심 미리보기: 그대로 (클릭: 흐리게)">가림</button>
         <button type="button" class="btn btn-sm" id="btnTheater" aria-pressed="false" title="게임 창을 오른쪽 위에 올리고 아래에서 대화해요">극장 모드</button>
         <button type="button" class="btn btn-sm" id="btnToggleSidebar" aria-expanded="true" aria-controls="sidebar" title="설정 사이드바 열기/접기">설정</button>
       </div>
@@ -519,6 +520,13 @@
           <details class="panel" id="panelAuthorNote">
             <summary class="panel-summary">작가 노트 · 상황 메모</summary>
             <div class="panel-body">
+              <div class="note-scope-row">
+                <div class="note-scope-group" role="group" aria-label="작가 노트 적용 범위">
+                  <button type="button" class="pill-btn" id="btnNoteScopeSession" aria-pressed="false">이 대화방만</button>
+                  <button type="button" class="pill-btn is-active" id="btnNoteScopeGlobal" aria-pressed="true">전체 기본</button>
+                </div>
+                <span class="meta-badge note-scope-badge" id="authorNoteScopeBadge" hidden>방 전용</span>
+              </div>
               <div class="field">
                 <div class="field-head">
                   <label class="field-label" for="authorNoteInput">상황 · 분위기 메모</label>
@@ -1090,6 +1098,11 @@
                 <span>검정/단색 전환 화면 건너뛰기</span>
               </label>
 
+              <label class="check-row">
+                <input type="checkbox" id="chkStreamEnabled" checked>
+                <span>실시간 첫 줄 먼저 받기 (스트리밍)</span>
+              </label>
+
               <div class="field">
                 <div class="field-head">
                   <label class="field-label" for="historyTurns">대화 기억 턴 수</label>
@@ -1302,6 +1315,14 @@
           <div class="speaker-bar" id="speakerBar" hidden>
             <span class="meta-badge" id="speakerCount">화자 0명</span>
             <div class="speaker-chips" id="speakerChips" role="group" aria-label="화자 필터"></div>
+            <div class="chat-search-wrap" id="chatSearchWrap">
+              <div class="chat-search-box" id="chatSearchBox" hidden>
+                <input type="search" id="chatSearchInput" class="control control-compact chat-search-input" autocomplete="off" spellcheck="false" placeholder="대화 검색..." aria-label="대화 검색">
+                <span class="hint mono chat-search-count" id="chatSearchCount" hidden></span>
+                <button type="button" class="btn btn-ghost btn-xs chat-search-clear" id="btnChatSearchClear" aria-label="검색어 지우기" hidden>×</button>
+              </div>
+              <button type="button" class="btn btn-xs chat-search-toggle" id="btnChatSearchToggle" aria-expanded="false" aria-controls="chatSearchBox" title="채팅 검색">검색</button>
+            </div>
           </div>
 
           <div class="session-mismatch-banner" id="sessionMismatchBanner" role="status" aria-live="polite" hidden>
@@ -1395,9 +1416,11 @@
                     <button type="button" class="btn btn-xs" id="btnQuickPilotAdvance">1칸 넘기기</button>
                     <span class="meta-badge pilot-quick-status" id="pilotQuickStatus" hidden></span>
                   </div>
+                  <button type="button" class="btn btn-xs" id="btnQuickChips" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 칩 열기/닫기">빠른 말</button>
                 </div>
                 <span class="composer-hint">Enter 전송 · Shift+Enter 줄바꿈</span>
               </div>
+              <div class="pill-row chat-quick-chips" id="chatQuickChips" role="group" aria-label="빠른 반응 칩" hidden></div>
               <div class="composer-row">
                 <textarea id="chatInput" class="control composer-input" rows="1" placeholder="지금 장면에 대해 말을 걸어 보세요..."></textarea>
                 <button type="button" class="btn btn-sm composer-sticker-btn" id="btnStickerPicker" aria-expanded="false" aria-controls="stickerPopover" title="스티커 보내기">콘</button>

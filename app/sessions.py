@@ -19,6 +19,7 @@ MAX_TITLE_LEN = 60
 MAX_GAME_TITLE_LEN = 120
 MAX_SOURCE_PROCESS_LEN = 120
 VALID_SOURCE_MODES = {"", "game", "video", "general"}
+MAX_AUTHOR_NOTE_CHARS = 3000
 MAX_MEMORY_CHARS = 6000
 MAX_SESSION_MESSAGES = 400
 _CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
@@ -48,6 +49,10 @@ def _sanitize_source_mode(mode: Any) -> str:
 
 def _sanitize_source_process(proc: Any) -> str:
     return _CTRL_RE.sub(" ", str(proc if proc is not None else "")).strip()[:MAX_SOURCE_PROCESS_LEN]
+
+
+def _sanitize_author_note(raw: Any) -> str:
+    return str(raw if raw is not None else "").replace("\r\n", "\n").replace("\r", "\n").strip()[:MAX_AUTHOR_NOTE_CHARS]
 
 
 def _sanitize_messages(raw: Any) -> list[dict[str, Any]]:
@@ -81,6 +86,7 @@ def _make_summary(data: dict[str, Any]) -> dict[str, Any]:
         "game_title": _sanitize_game_title(data.get("game_title")),
         "source_mode": _sanitize_source_mode(data.get("source_mode")),
         "source_process": _sanitize_source_process(data.get("source_process")),
+        "author_note": _sanitize_author_note(data.get("author_note")),
         "message_count": msg_count,
         "updated_at": str(data.get("updated_at") or _now_iso()),
     }
@@ -164,6 +170,7 @@ class SessionStore:
                     "game_title": _sanitize_game_title(raw.get("game_title")),
                     "source_mode": _sanitize_source_mode(raw.get("source_mode")),
                     "source_process": _sanitize_source_process(raw.get("source_process")),
+                    "author_note": _sanitize_author_note(raw.get("author_note")),
                     "message_count": min(MAX_SESSION_MESSAGES, msg_count),
                     "updated_at": str(raw.get("updated_at") or ""),
                 }
@@ -208,6 +215,7 @@ class SessionStore:
                     "game_title": _sanitize_game_title(item.get("game_title")),
                     "source_mode": _sanitize_source_mode(item.get("source_mode")),
                     "source_process": _sanitize_source_process(item.get("source_process")),
+                    "author_note": _sanitize_author_note(item.get("author_note")),
                     "message_count": cnt,
                     "updated_at": str(item.get("updated_at") or ""),
                 }
@@ -235,6 +243,7 @@ class SessionStore:
         game_title: str = "",
         source_mode: str = "",
         source_process: str = "",
+        author_note: str = "",
     ) -> dict[str, Any]:
         """새 대화방 세션을 생성하고 저장합니다 (최대 100개)."""
         with self._lock:
@@ -256,6 +265,7 @@ class SessionStore:
                 "game_title": _sanitize_game_title(game_title),
                 "source_mode": _sanitize_source_mode(source_mode),
                 "source_process": _sanitize_source_process(source_process),
+                "author_note": _sanitize_author_note(author_note),
                 "messages": [],
                 "memory_summary": "",
                 "summarized_count": 0,
@@ -293,6 +303,7 @@ class SessionStore:
                 "game_title": _sanitize_game_title(raw.get("game_title")),
                 "source_mode": _sanitize_source_mode(raw.get("source_mode")),
                 "source_process": _sanitize_source_process(raw.get("source_process")),
+                "author_note": _sanitize_author_note(raw.get("author_note")),
                 "messages": _sanitize_messages(raw.get("messages")),
                 "memory_summary": _sanitize_memory(raw.get("memory_summary")),
                 "summarized_count": sum_cnt,
@@ -312,19 +323,23 @@ class SessionStore:
         with self._lock:
             has_sm = "source_mode" in data
             has_sp = "source_process" in data
+            has_an = "author_note" in data
             prev_sm = ""
             prev_sp = ""
-            if not (has_sm and has_sp):
+            prev_an = ""
+            if not (has_sm and has_sp and has_an):
                 existing = self.load_session(sid)
                 if existing is not None:
                     prev_sm = existing.get("source_mode", "")
                     prev_sp = existing.get("source_process", "")
+                    prev_an = existing.get("author_note", "")
             payload = {
                 "id": sid,
                 "title": _sanitize_title(data.get("title"), "새 대화"),
                 "game_title": _sanitize_game_title(data.get("game_title")),
                 "source_mode": _sanitize_source_mode(data.get("source_mode")) if has_sm else prev_sm,
                 "source_process": _sanitize_source_process(data.get("source_process")) if has_sp else prev_sp,
+                "author_note": _sanitize_author_note(data.get("author_note")) if has_an else prev_an,
                 "messages": _sanitize_messages(data.get("messages")),
                 "memory_summary": _sanitize_memory(data.get("memory_summary")),
                 "summarized_count": sum_cnt,
@@ -349,6 +364,22 @@ class SessionStore:
                 return _make_summary(data)
             data["source_mode"] = sm
             data["source_process"] = sp
+            saved = self.save_session(data)
+            return _make_summary(saved)
+
+    def update_session_author_note(self, sid: str, note: Any) -> dict[str, Any] | None:
+        """세션 전용 작가 노트·상황 메모를 갱신합니다."""
+        norm = str(sid or "").strip().lower()
+        if not SESSION_ID_RE.fullmatch(norm):
+            raise ValueError("올바르지 않은 세션 ID입니다.")
+        cleaned = _sanitize_author_note(note)
+        with self._lock:
+            data = self.load_session(norm)
+            if data is None:
+                return None
+            if data.get("author_note", "") == cleaned:
+                return _make_summary(data)
+            data["author_note"] = cleaned
             saved = self.save_session(data)
             return _make_summary(saved)
 

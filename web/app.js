@@ -116,6 +116,10 @@
   const CHAT_DOM_MAX = 500;
   const CHAT_INPUT_PLACEHOLDER_DEFAULT = "지금 장면에 대해 말을 걸어 보세요...";
   const CHAT_INPUT_PLACEHOLDER_PENDING = "확인 대기 중인 동작이 있어요 · 대답하거나 위 버튼으로 진행하세요...";
+  const SSE_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000];
+  const MSG_DELETE_CONFIRM_MS = 3000;
+  const QUICK_CHIPS_MEDIA = ["ㅋㅋㅋ", "오 예쁘다", "방금 뭐야?", "분위기 좋다", "내용 요약해줘"];
+  const QUICK_CHIPS_GAME = ["화이팅!", "무서워...", "스크롤 내려봐", "뒤로 가봐", "잠깐 멈춰", "자세히 읽어줘"];
   const VALID_NOTIFY_SOUNDS = new Set(["off", "soft", "pop"]);
   const VALID_REASONING_EFFORTS = new Set(["", "minimal", "low", "medium", "high"]);
   const VALID_TTS_PROVIDERS = new Set(["browser", "elevenlabs", "openai_tts", "voicevox"]);
@@ -152,6 +156,7 @@
     theaterRatio: "gb_theater_ratio",
     dockAspect: "gb_dock_aspect",
     previewShield: "gb_preview_shield",
+    quickChipsOpen: "gb_quick_chips_open",
   };
   const THEATER_RATIO_MIN = 45;
   const THEATER_RATIO_MAX = 78;
@@ -184,6 +189,7 @@
     btnPause: $("btnPause"),
     btnTtsToggle: $("btnTtsToggle"),
     btnTtsStop: $("btnTtsStop"),
+    btnQuickShield: $("btnQuickShield"),
     btnTheater: $("btnTheater"),
     btnToggleSidebar: $("btnToggleSidebar"),
     btnCloseSidebar: $("btnCloseSidebar"),
@@ -377,6 +383,9 @@
     personaCount: $("personaCount"),
     btnSavePersona: $("btnSavePersona"),
     panelAuthorNote: $("panelAuthorNote"),
+    btnNoteScopeSession: $("btnNoteScopeSession"),
+    btnNoteScopeGlobal: $("btnNoteScopeGlobal"),
+    authorNoteScopeBadge: $("authorNoteScopeBadge"),
     authorNoteInput: $("authorNoteInput"),
     authorNoteCount: $("authorNoteCount"),
     btnSaveAuthorNote: $("btnSaveAuthorNote"),
@@ -408,6 +417,7 @@
     maxCalls: $("maxCalls"),
     btnResetCount: $("btnResetCount"),
     skipFlat: $("skipFlat"),
+    chkStreamEnabled: $("chkStreamEnabled"),
     historyTurns: $("historyTurns"),
     historyTurnsVal: $("historyTurnsVal"),
     maxTokens: $("maxTokens"),
@@ -465,6 +475,12 @@
     speakerBar: $("speakerBar"),
     speakerCount: $("speakerCount"),
     speakerChips: $("speakerChips"),
+    chatSearchWrap: $("chatSearchWrap"),
+    chatSearchBox: $("chatSearchBox"),
+    chatSearchInput: $("chatSearchInput"),
+    chatSearchCount: $("chatSearchCount"),
+    btnChatSearchClear: $("btnChatSearchClear"),
+    btnChatSearchToggle: $("btnChatSearchToggle"),
     sessionMismatchBanner: $("sessionMismatchBanner"),
     sessionMismatchText: $("sessionMismatchText"),
     btnMismatchNewSession: $("btnMismatchNewSession"),
@@ -477,6 +493,8 @@
     btnScrollBottom: $("btnScrollBottom"),
     composerForm: $("composerForm"),
     chkAttachScreen: $("chkAttachScreen"),
+    btnQuickChips: $("btnQuickChips"),
+    chatQuickChips: $("chatQuickChips"),
     chatInput: $("chatInput"),
     btnStickerPicker: $("btnStickerPicker"),
     stickerPopover: $("stickerPopover"),
@@ -567,6 +585,16 @@
     pilotLogPrevFocus: null,
     authorNotePresetConfirmKey: "",
     authorNotePresetConfirmTimer: null,
+    authorNoteScope: "global",
+    globalAuthorNote: "",
+    sessionAuthorNote: "",
+    streamEnabled: true,
+    chatSearchOpen: false,
+    chatSearchQuery: "",
+    regeneratingChat: false,
+    quickChipsOpen: false,
+    quickChipsSig: "",
+    lastUnhandledRejectionAt: 0,
     sessionContextMismatch: false,
     sessionSourceMode: "",
     dismissedMismatchKeys: new Set(),
@@ -687,7 +715,8 @@
     autoFollow: true,
     sse: null,
     sseDisconnected: false,
-    sseRetryMs: 1500,
+    sseRetryMs: 1000,
+    sseRetryAttempt: 0,
     sseRetryTimer: null,
     previewTimer: null,
     previewUrl: null,
@@ -783,7 +812,9 @@
         (payload && typeof payload === "object" && (payload.error || payload.detail || payload.message)) ||
         (typeof payload === "string" && payload.trim()) ||
         `HTTP ${res.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
     }
     return payload;
   }
@@ -1341,6 +1372,7 @@
     if (storedShield && VALID_PREVIEW_SHIELDS.has(storedShield)) {
       applyPreviewShield(storedShield, { persistLocal: false });
     }
+    state.quickChipsOpen = readStorage(LS_KEYS.quickChipsOpen) === "1";
   }
 
   async function loadPcFonts(notifyError = false) {
@@ -1959,6 +1991,7 @@
       renderStickerPopover();
       refreshAllMessageStickers();
     }
+    const prevSessionId = state.activeSessionId;
     if (Array.isArray(data.sessions)) {
       state.sessions = data.sessions;
     }
@@ -1967,6 +2000,15 @@
     }
     if (Array.isArray(data.sessions) || typeof data.active_session_id === "string") {
       renderSessions();
+    }
+    const sessionChanged = state.activeSessionId !== prevSessionId;
+    if (typeof data.session_author_note === "string") {
+      state.sessionAuthorNote = data.session_author_note;
+      syncAuthorNoteUi({ autoPickScope: sessionChanged || !state.authorNoteScopeInitialized });
+      state.authorNoteScopeInitialized = true;
+    } else if (sessionChanged) {
+      state.sessionAuthorNote = "";
+      syncAuthorNoteUi({ autoPickScope: true });
     }
     if (data.memory_summary !== undefined && el.memorySummary && document.activeElement !== el.memorySummary) {
       el.memorySummary.value = String(data.memory_summary || "");
@@ -2005,6 +2047,8 @@
       renderPilotUi();
     }
 
+    if (typeof data.busy === "boolean") syncRegenerateButtons();
+
     syncPreviewPolling();
   }
 
@@ -2025,6 +2069,7 @@
     if (el.watchModeVideoHint) {
       el.watchModeVideoHint.hidden = !(mode === "video" || (mode === "auto" && det === "video"));
     }
+    renderQuickChips();
   }
 
   /* ---------- Preview Polling ---------- */
@@ -2305,10 +2350,16 @@
       }
       updatePersonaCount();
     }
-    const typingAuthorNote = !opts.syncAuthorNote && !force && document.activeElement === el.authorNoteInput;
-    if (!typingAuthorNote && cfg.author_note !== undefined && el.authorNoteInput) {
-      el.authorNoteInput.value = String(cfg.author_note || "");
-      updateAuthorNoteCount();
+    if (cfg.author_note !== undefined) {
+      state.globalAuthorNote = String(cfg.author_note || "");
+      if (state.authorNoteScope === "global") {
+        const typingAuthorNote = !opts.syncAuthorNote && !force && document.activeElement === el.authorNoteInput;
+        if (!typingAuthorNote && el.authorNoteInput) {
+          el.authorNoteInput.value = state.globalAuthorNote;
+          updateAuthorNoteCount();
+        }
+      }
+      syncAuthorNoteUi({ skipInput: true });
     }
     if (cfg.cooldown_sec !== undefined) setControlValueIfIdle(el.cooldownSec, String(cfg.cooldown_sec), force);
     if (cfg.threshold !== undefined) setControlValueIfIdle(el.diffThreshold, String(cfg.threshold), force);
@@ -2328,6 +2379,10 @@
       if (Number.isFinite(mc) && mc > 0) state.maxCalls = mc;
     }
     if (cfg.skip_flat !== undefined) setCheckboxIfIdle(el.skipFlat, Boolean(cfg.skip_flat), force);
+    if (cfg.stream_enabled !== undefined) {
+      state.streamEnabled = Boolean(cfg.stream_enabled);
+      setCheckboxIfIdle(el.chkStreamEnabled, state.streamEnabled, force);
+    }
     if (cfg.max_history !== undefined) setControlValueIfIdle(el.historyTurns, String(cfg.max_history), force);
     if (cfg.max_tokens !== undefined && el.maxTokens) setControlValueIfIdle(el.maxTokens, String(cfg.max_tokens), force);
     if (cfg.temperature !== undefined && el.tempRange && el.tempInput) {
@@ -2466,13 +2521,18 @@
       user_note: el.extraInstruction.value.trim(),
       persona_name: el.personaName ? el.personaName.value.trim() : "",
       persona_desc: el.personaDesc ? el.personaDesc.value.trim() : "",
-      author_note: el.authorNoteInput ? el.authorNoteInput.value.trim().slice(0, AUTHOR_NOTE_MAX) : "",
+      author_note: (
+        state.authorNoteScope === "global" && el.authorNoteInput
+          ? el.authorNoteInput.value
+          : state.globalAuthorNote
+      ).trim().slice(0, AUTHOR_NOTE_MAX),
       cooldown_sec: Number(el.cooldownSec.value),
       threshold: Number(el.diffThreshold.value),
       stability_sec: Number(el.settleSec.value),
       max_width: Number(el.sendWidth.value),
       max_calls: maxCallsNum,
       skip_flat: Boolean(el.skipFlat.checked),
+      stream_enabled: Boolean(state.streamEnabled),
       max_history: Number(el.historyTurns.value),
       max_tokens: maxTokensNum,
       temperature: clampTemperature(el.tempInput ? el.tempInput.value : 0.85),
@@ -3253,6 +3313,42 @@
     await saveAuthorNote(presetText);
   }
 
+  function syncAuthorNoteUi(opts = {}) {
+    const autoPick = Boolean(opts && opts.autoPickScope);
+    const hasSessionNote = String(state.sessionAuthorNote || "").trim().length > 0;
+    if (autoPick) {
+      state.authorNoteScope = hasSessionNote ? "session" : "global";
+    }
+    const isSession = state.authorNoteScope === "session";
+    if (el.btnNoteScopeSession) {
+      el.btnNoteScopeSession.classList.toggle("is-active", isSession);
+      el.btnNoteScopeSession.setAttribute("aria-pressed", isSession ? "true" : "false");
+    }
+    if (el.btnNoteScopeGlobal) {
+      el.btnNoteScopeGlobal.classList.toggle("is-active", !isSession);
+      el.btnNoteScopeGlobal.setAttribute("aria-pressed", !isSession ? "true" : "false");
+    }
+    if (el.authorNoteScopeBadge) {
+      el.authorNoteScopeBadge.hidden = !hasSessionNote;
+    }
+    if (!opts.skipInput && el.authorNoteInput) {
+      const forceInput = Boolean(opts && opts.forceInput);
+      if (forceInput || document.activeElement !== el.authorNoteInput) {
+        el.authorNoteInput.value = isSession ? String(state.sessionAuthorNote || "") : String(state.globalAuthorNote || "");
+        updateAuthorNoteCount();
+      }
+    }
+  }
+
+  function setAuthorNoteScope(scope) {
+    const next = scope === "session" ? "session" : "global";
+    if (state.authorNoteScope === next) return;
+    resetAuthorNotePresetConfirm();
+    state.authorNoteScope = next;
+    state.authorNoteScopeInitialized = true;
+    syncAuthorNoteUi({ forceInput: true });
+  }
+
   async function saveAuthorNote(explicitValue) {
     if (!el.authorNoteInput) return false;
     if (el.btnSaveAuthorNote) el.btnSaveAuthorNote.disabled = true;
@@ -3260,20 +3356,43 @@
     const sentValue = String(el.authorNoteInput.value || "");
     const raw = explicitValue !== undefined ? String(explicitValue) : sentValue;
     const authorNote = raw.trim().slice(0, AUTHOR_NOTE_MAX);
+    const scope = state.authorNoteScope === "session" ? "session" : "global";
     try {
-      const updated = await apiFetch("/api/config", {
-        method: "POST",
-        body: { author_note: authorNote },
-      });
-      if (explicitValue !== undefined || el.authorNoteInput.value === sentValue) {
-        if (updated && typeof updated === "object" && updated.author_note !== undefined) {
-          el.authorNoteInput.value = String(updated.author_note || "");
-        } else {
-          el.authorNoteInput.value = authorNote;
+      let updated = null;
+      if (scope === "session") {
+        const body = { author_note: authorNote };
+        if (state.activeSessionId) body.id = state.activeSessionId;
+        updated = await apiFetch("/api/sessions/author-note", { method: "POST", body });
+        const saved = updated && typeof updated === "object" && updated.author_note !== undefined
+          ? String(updated.author_note || "")
+          : authorNote;
+        state.sessionAuthorNote = saved;
+        if (state.authorNoteScope === "session" && (explicitValue !== undefined || el.authorNoteInput.value === sentValue)) {
+          el.authorNoteInput.value = saved;
+          updateAuthorNoteCount();
         }
-        updateAuthorNoteCount();
+        syncAuthorNoteUi({ skipInput: true });
+      } else {
+        updated = await apiFetch("/api/config", {
+          method: "POST",
+          body: { author_note: authorNote },
+        });
+        const saved = updated && typeof updated === "object" && updated.author_note !== undefined
+          ? String(updated.author_note || "")
+          : authorNote;
+        state.globalAuthorNote = saved;
+        if (state.authorNoteScope === "global" && (explicitValue !== undefined || el.authorNoteInput.value === sentValue)) {
+          el.authorNoteInput.value = saved;
+          updateAuthorNoteCount();
+        }
+        syncAuthorNoteUi({ skipInput: true });
       }
-      showToast(explicitValue === "" ? "작가 노트를 비웠어요." : "작가 노트를 저장했어요.", "ok");
+      showToast(
+        explicitValue === ""
+          ? (scope === "session" ? "이 대화방 작가 노트를 비웠어요." : "작가 노트를 비웠어요.")
+          : (scope === "session" ? "이 대화방 작가 노트를 저장했어요." : "작가 노트를 저장했어요."),
+        "ok"
+      );
       return true;
     } catch (err) {
       showToast(`작가 노트 저장 실패: ${formatError(err)}`, "err");
@@ -5630,6 +5749,15 @@
         setControlValueIfIdle(el.pilotShieldSelect, val);
       }
     }
+    if (el.btnQuickShield) {
+      const active = val === "blur" || val === "hide";
+      el.btnQuickShield.classList.toggle("active", active);
+      el.btnQuickShield.setAttribute("aria-pressed", active ? "true" : "false");
+      el.btnQuickShield.textContent = val === "hide" ? "가림:숨김" : (val === "blur" ? "가림:흐림" : "가림");
+      el.btnQuickShield.title = val === "hide"
+        ? "안심 미리보기: 완전 가리기 (클릭: 그대로)"
+        : (val === "blur" ? "안심 미리보기: 흐리게 (클릭: 완전 가리기)" : "안심 미리보기: 그대로 (클릭: 흐리게)");
+    }
     if (opts.persistLocal !== false) {
       writeStorage(LS_KEYS.previewShield, val);
     }
@@ -6252,6 +6380,7 @@
       const n = Number(val);
       if (Number.isFinite(n) && n >= 0) parts.push(`${label} ${Math.round(n)}ms`);
     };
+    pushMs("TTFT", b.ttft_ms);
     pushMs("LLM", b.llm_ms);
     pushMs("보정", b.tts_repair_ms);
     pushMs("음성", b.tts_wait_ms);
@@ -6263,7 +6392,14 @@
     if (!entry || typeof entry !== "object") return "";
     const rawTs = String(entry.ts || "").trim();
     const tsShort = rawTs.includes("T") ? rawTs.split("T")[1].slice(0, 8) : rawTs;
-    const type = String(entry.type || "-").trim() || "-";
+    const rawType = String(entry.type || "-").trim() || "-";
+    let type = rawType;
+    if (rawType.toLowerCase() === "scroll") {
+      const dir = String(entry.direction || "").trim().toLowerCase();
+      const amtNum = Number(entry.amount);
+      const amtStr = Number.isFinite(amtNum) && amtNum !== 0 ? ` ×${Math.abs(Math.round(amtNum))}` : "";
+      type = dir ? `scroll ${dir}${amtStr}` : `scroll${amtStr}`;
+    }
     const detail = formatPilotActionDetail(entry);
     const status = String(entry.status || "-").trim() || "-";
     const meta = [];
@@ -6272,6 +6408,7 @@
       const n = Number(val);
       if (Number.isFinite(n) && n >= 0) meta.push(`${label} ${Math.round(n)}ms`);
     };
+    pushMs("ttft", entry.ttft_ms);
     pushMs("llm", entry.llm_ms);
     pushMs("repair", entry.tts_repair_ms);
     pushMs("tts", entry.tts_wait_ms);
@@ -7570,23 +7707,56 @@
 
   function applySpeakerFilter() {
     const target = state.activeSpeaker;
-    const rows = el.chatList.querySelectorAll(".msg-ai");
+    const q = String(state.chatSearchQuery || "").trim().toLowerCase();
+    const rows = Array.from(el.chatList.children || []);
+    let matched = 0;
     for (const row of rows) {
-      row.hidden = Boolean(target) && normalizeSpeakerName(row.dataset.speaker) !== target;
+      const isAi = row.classList && row.classList.contains("msg-ai");
+      const speakerHide = isAi && Boolean(target) && normalizeSpeakerName(row.dataset.speaker) !== target;
+      const searchHide = Boolean(q) && !String(row.textContent || "").toLowerCase().includes(q);
+      row.hidden = speakerHide || searchHide;
+      if (!row.hidden && q) matched += 1;
+    }
+    if (el.chatSearchCount) {
+      el.chatSearchCount.hidden = !q;
+      if (q) el.chatSearchCount.textContent = `${matched}건`;
+    }
+    if (el.btnChatSearchClear) {
+      el.btnChatSearchClear.hidden = !q;
+    }
+  }
+
+  function syncChatSearchUi() {
+    const open = Boolean(state.chatSearchOpen || state.chatSearchQuery);
+    if (el.chatSearchBox) el.chatSearchBox.hidden = !open;
+    if (el.btnChatSearchToggle) {
+      el.btnChatSearchToggle.setAttribute("aria-expanded", open ? "true" : "false");
+      el.btnChatSearchToggle.classList.toggle("active", open);
     }
   }
 
   function renderSpeakerBar() {
-    if (state.speakers.length < 2) {
+    const hasMessages = Boolean(el.chatList && el.chatList.children.length > 0);
+    const hasMultiSpeakers = state.speakers.length >= 2;
+    const hasSearch = Boolean(state.chatSearchOpen || state.chatSearchQuery);
+    syncChatSearchUi();
+    if (!hasMultiSpeakers && !hasSearch && !hasMessages) {
       state.activeSpeaker = "";
       el.speakerBar.hidden = true;
       clearChildren(el.speakerChips);
       return;
     }
+    el.speakerBar.hidden = false;
+    if (!hasMultiSpeakers) {
+      state.activeSpeaker = "";
+      if (el.speakerCount) el.speakerCount.hidden = true;
+      clearChildren(el.speakerChips);
+      return;
+    }
+    if (el.speakerCount) el.speakerCount.hidden = false;
     if (state.activeSpeaker && !state.speakers.includes(state.activeSpeaker)) {
       state.activeSpeaker = "";
     }
-    el.speakerBar.hidden = false;
     el.speakerCount.textContent = `화자 ${state.speakers.length}명`;
     clearChildren(el.speakerChips);
 
@@ -7613,6 +7783,208 @@
     for (const sp of state.speakers) {
       el.speakerChips.appendChild(makeChip(sp, sp));
     }
+  }
+
+  function findMessageRowByKey(msgKey) {
+    if (!msgKey || !el.chatList) return null;
+    const key = String(msgKey);
+    for (const row of Array.from(el.chatList.children || [])) {
+      if (row && row.dataset && row.dataset.msgKey === key) return row;
+    }
+    return null;
+  }
+
+  function syncRegenerateButtons() {
+    if (!el.chatList) return;
+    const rows = Array.from(el.chatList.children || []);
+    let lastAi = null;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const r = rows[i];
+      if (r && r.classList && r.classList.contains("msg-ai")) {
+        lastAi = r;
+        break;
+      }
+    }
+    const disabled = Boolean(state.regeneratingChat || state.busy);
+    for (const r of rows) {
+      const btn = r && typeof r.querySelector === "function" ? r.querySelector(".btn-msg-regen") : null;
+      if (!btn) continue;
+      const isLast = r === lastAi;
+      btn.hidden = !isLast;
+      btn.disabled = !isLast || disabled;
+    }
+  }
+
+  function removeMessageNodeById(rawId) {
+    const id = rawId !== null && rawId !== undefined ? String(rawId) : "";
+    if (!id) return false;
+    state.seenMsgIds.delete(id);
+    if (state.ttsPlaying && state.ttsCurrentKey === id) {
+      stopTts();
+    } else if (Array.isArray(state.ttsQueue) && state.ttsQueue.length > 0) {
+      const kept = [];
+      let droppedAny = false;
+      for (const item of state.ttsQueue) {
+        if (item && String(item.key || "") === id) {
+          cleanupDroppedTtsItem(item);
+          droppedAny = true;
+        } else {
+          kept.push(item);
+        }
+      }
+      if (droppedAny) {
+        state.ttsQueue = kept;
+        syncTtsPlayButtons();
+        reportPilotTtsState();
+      }
+    }
+    const row = findMessageRowByKey(id);
+    if (!row) return false;
+    if (row.parentNode === el.chatList) el.chatList.removeChild(row);
+    state.lastRenderedMsg = null;
+    const nextSpeakers = [];
+    for (const child of Array.from(el.chatList.children || [])) {
+      if (child && child.classList && child.classList.contains("msg-ai")) {
+        const clean = normalizeSpeakerName(child.dataset && child.dataset.speaker);
+        if (clean && !nextSpeakers.includes(clean)) nextSpeakers.push(clean);
+      }
+    }
+    state.speakers = nextSpeakers;
+    renderSpeakerBar();
+    applySpeakerFilter();
+    syncRegenerateButtons();
+    updateEmptyBanner();
+    return true;
+  }
+
+  function updateMessageTtsById(rawId, nextTts) {
+    const id = rawId !== null && rawId !== undefined ? String(rawId) : "";
+    if (!id || typeof nextTts !== "string") return false;
+    const row = findMessageRowByKey(id);
+    const trimmed = nextTts.trim();
+    if (row && row.dataset) {
+      row.dataset.ttsText = trimmed.length > 0 ? nextTts : String(row.dataset.rawText || "");
+      row.dataset.hasMsgTts = trimmed.length > 0 ? "1" : "0";
+    }
+    if (Array.isArray(state.ttsQueue) && trimmed.length > 0) {
+      const clean = stripForTts(nextTts);
+      if (clean) {
+        for (const item of state.ttsQueue) {
+          if (item && String(item.key || "") === id) {
+            item.text = clean;
+          }
+        }
+      }
+    }
+    return Boolean(row);
+  }
+
+  async function regenerateLastTurn() {
+    if (state.regeneratingChat || state.busy) return false;
+    state.regeneratingChat = true;
+    syncRegenerateButtons();
+    try {
+      const res = await apiFetch("/api/chat/regenerate", { method: "POST", body: {} });
+      if (res && res.ok === false) {
+        throw new Error(res.error || "다시 말하기에 실패했어요.");
+      }
+      if (res && Array.isArray(res.removed_ids)) {
+        for (const rid of res.removed_ids) removeMessageNodeById(rid);
+      }
+      return true;
+    } catch (err) {
+      if (err && err.status === 409) {
+        showToast("다른 응답을 처리 중이에요. 잠시 뒤 다시 시도해 주세요.", "warn");
+      } else {
+        showToast(`다시 말하기 실패: ${formatError(err)}`, "err");
+      }
+      return false;
+    } finally {
+      state.regeneratingChat = false;
+      syncRegenerateButtons();
+    }
+  }
+
+  function createDeleteMessageButton(rawId, msgKey) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "msg-copy btn-msg-delete";
+    btn.dataset.msgKey = msgKey;
+    btn.textContent = "삭제";
+    btn.setAttribute("aria-label", "메시지 삭제");
+    let confirming = false;
+    let timer = null;
+    let deleting = false;
+    const reset = () => {
+      if (timer) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      confirming = false;
+      btn.textContent = "삭제";
+      btn.classList.remove("is-confirming");
+    };
+    btn.addEventListener("click", async () => {
+      if (deleting) return;
+      if (!confirming) {
+        confirming = true;
+        btn.textContent = "삭제?";
+        btn.classList.add("is-confirming");
+        timer = window.setTimeout(reset, MSG_DELETE_CONFIRM_MS);
+        return;
+      }
+      reset();
+      deleting = true;
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/chat/delete", {
+          method: "POST",
+          body: { id: String(rawId) },
+        });
+        if (res && res.ok === false) {
+          throw new Error(res.error || "메시지를 삭제하지 못했어요.");
+        }
+        removeMessageNodeById(msgKey);
+      } catch (err) {
+        showToast(`메시지 삭제 실패: ${formatError(err)}`, "err");
+        btn.disabled = false;
+      } finally {
+        deleting = false;
+      }
+    });
+    return btn;
+  }
+
+  function renderQuickChips() {
+    const open = Boolean(state.quickChipsOpen);
+    if (el.btnQuickChips) {
+      el.btnQuickChips.setAttribute("aria-expanded", open ? "true" : "false");
+      el.btnQuickChips.classList.toggle("active", open);
+    }
+    const box = el.chatQuickChips;
+    if (!box) return;
+    box.hidden = !open;
+    if (open) {
+      const eff = state.watchMode === "auto" ? state.detectedWatchMode : state.watchMode;
+      const isMedia = eff === "video" || eff === "general";
+      const list = isMedia ? QUICK_CHIPS_MEDIA : QUICK_CHIPS_GAME;
+      const sig = isMedia ? "media" : "game";
+      if (sig !== state.quickChipsSig || box.children.length === 0) {
+        clearChildren(box);
+        const frag = document.createDocumentFragment();
+        for (const phrase of list) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "pill-btn";
+          btn.textContent = phrase;
+          btn.addEventListener("click", () => dispatchChatText(phrase, phrase));
+          frag.appendChild(btn);
+        }
+        box.appendChild(frag);
+        state.quickChipsSig = sig;
+      }
+    }
+    syncComposerStackHeight();
   }
 
   function parseMessageTimeMs(msg) {
@@ -7727,7 +8099,12 @@
     copyBtn.setAttribute("aria-label", "메시지 복사");
     copyBtn.addEventListener("click", () => copyTextToClipboard(text, copyBtn));
 
+    const hasServerId = msg.id !== undefined && msg.id !== null;
+    row.dataset.rawText = text;
+    row.dataset.ttsText = ttsRaw;
+    row.dataset.hasMsgTts = hasMsgTts ? "1" : "0";
     if (role === "user") {
+      if (hasServerId) head.appendChild(createDeleteMessageButton(msg.id, msgKey));
       head.appendChild(copyBtn);
       if (msg.has_image) {
         const badge = document.createElement("span");
@@ -7769,9 +8146,23 @@
       ttsBtn.textContent = "듣기";
       ttsBtn.setAttribute("aria-label", "음성으로 듣기");
       const aiSpeaker = String(msg.speaker || "동행");
-      ttsBtn.addEventListener("click", () => speakMessageManually(msgKey, aiSpeaker, ttsRaw, hasMsgTts));
+      ttsBtn.addEventListener("click", () => {
+        const curTts = row.dataset.ttsText !== undefined ? row.dataset.ttsText : ttsRaw;
+        const curHasTts = row.dataset.hasMsgTts === "1";
+        speakMessageManually(msgKey, aiSpeaker, curTts, curHasTts);
+      });
+      const regenBtn = document.createElement("button");
+      regenBtn.type = "button";
+      regenBtn.className = "msg-copy btn-msg-regen";
+      regenBtn.dataset.msgKey = msgKey;
+      regenBtn.textContent = "다시 말하기";
+      regenBtn.setAttribute("aria-label", "마지막 응답 다시 말하기");
+      regenBtn.hidden = true;
+      regenBtn.addEventListener("click", () => regenerateLastTurn());
       head.appendChild(copyBtn);
       head.appendChild(ttsBtn);
+      head.appendChild(regenBtn);
+      if (hasServerId) head.appendChild(createDeleteMessageButton(msg.id, msgKey));
     }
 
     const bubble = document.createElement("div");
@@ -7826,6 +8217,9 @@
       el.chatList.removeChild(removed);
     }
     recordLastRenderedMsg(msg);
+    if (el.chatList.children.length === 1) renderSpeakerBar();
+    if (state.chatSearchQuery) applySpeakerFilter();
+    syncRegenerateButtons();
     updateEmptyBanner();
     if (shouldScroll) {
       if (follow) scrollToBottom(false);
@@ -7873,6 +8267,7 @@
     renderSpeakerBar();
     renderAvatarPanel();
     applySpeakerFilter();
+    syncRegenerateButtons();
     updateEmptyBanner();
     syncTtsPlayButtons();
     if (wasFollowing) {
@@ -8002,8 +8397,11 @@
 
   function scheduleSseReconnect() {
     if (state.sseRetryTimer) return;
-    const delay = state.sseRetryMs;
-    state.sseRetryMs = Math.min(5000, Math.round(state.sseRetryMs * 1.6));
+    const base = SSE_BACKOFF_STEPS_MS[Math.min(state.sseRetryAttempt, SSE_BACKOFF_STEPS_MS.length - 1)];
+    state.sseRetryAttempt += 1;
+    const jitter = base * (Math.random() * 0.4 - 0.2);
+    const delay = Math.max(200, Math.round(base + jitter));
+    state.sseRetryMs = delay;
     state.sseRetryTimer = window.setTimeout(() => {
       state.sseRetryTimer = null;
       connectSse(true);
@@ -8028,7 +8426,8 @@
     state.sse = es;
 
     es.onopen = () => {
-      state.sseRetryMs = 1500;
+      state.sseRetryAttempt = 0;
+      state.sseRetryMs = SSE_BACKOFF_STEPS_MS[0];
       state.sseDisconnected = false;
       if (isReconnect) {
         syncState();
@@ -8054,6 +8453,19 @@
     es.addEventListener("messages_cleared", () => {
       stopTts();
       clearMessageList();
+    });
+
+    es.addEventListener("message_deleted", (ev) => {
+      const data = parseEventData(ev.data);
+      const id = data && typeof data === "object" ? data.id : data;
+      removeMessageNodeById(id);
+    });
+
+    es.addEventListener("message_updated", (ev) => {
+      const data = parseEventData(ev.data);
+      if (data && typeof data === "object" && typeof data.tts === "string") {
+        updateMessageTtsById(data.id, data.tts);
+      }
     });
 
     es.addEventListener("notice", (ev) => {
@@ -8108,6 +8520,72 @@
       });
     }
     if (el.btnTtsStop) el.btnTtsStop.addEventListener("click", stopTts);
+    if (el.btnQuickShield) {
+      el.btnQuickShield.addEventListener("click", () => {
+        const cur = state.previewShield || "none";
+        const next = cur === "blur" ? "hide" : (cur === "hide" ? "none" : "blur");
+        applyPreviewShield(next, { forceSync: true, persistLocal: true });
+        savePartialConfig({ preview_shield: next }, null);
+      });
+    }
+    if (el.chkStreamEnabled) {
+      el.chkStreamEnabled.addEventListener("change", () => {
+        state.streamEnabled = Boolean(el.chkStreamEnabled.checked);
+        savePartialConfig({ stream_enabled: state.streamEnabled }, null);
+      });
+    }
+    if (el.btnNoteScopeSession) {
+      el.btnNoteScopeSession.addEventListener("click", () => setAuthorNoteScope("session"));
+    }
+    if (el.btnNoteScopeGlobal) {
+      el.btnNoteScopeGlobal.addEventListener("click", () => setAuthorNoteScope("global"));
+    }
+    if (el.btnChatSearchToggle) {
+      el.btnChatSearchToggle.addEventListener("click", () => {
+        state.chatSearchOpen = !state.chatSearchOpen;
+        if (!state.chatSearchOpen && state.chatSearchQuery) {
+          state.chatSearchQuery = "";
+          if (el.chatSearchInput) el.chatSearchInput.value = "";
+          applySpeakerFilter();
+        }
+        renderSpeakerBar();
+        if (state.chatSearchOpen && el.chatSearchInput && typeof el.chatSearchInput.focus === "function") {
+          el.chatSearchInput.focus();
+        }
+      });
+    }
+    if (el.chatSearchInput) {
+      el.chatSearchInput.addEventListener("input", () => {
+        state.chatSearchQuery = String(el.chatSearchInput.value || "");
+        applySpeakerFilter();
+      });
+      el.chatSearchInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          state.chatSearchQuery = "";
+          state.chatSearchOpen = false;
+          el.chatSearchInput.value = "";
+          applySpeakerFilter();
+          renderSpeakerBar();
+        }
+      });
+    }
+    if (el.btnChatSearchClear) {
+      el.btnChatSearchClear.addEventListener("click", () => {
+        state.chatSearchQuery = "";
+        if (el.chatSearchInput) {
+          el.chatSearchInput.value = "";
+          if (typeof el.chatSearchInput.focus === "function") el.chatSearchInput.focus();
+        }
+        applySpeakerFilter();
+      });
+    }
+    if (el.btnQuickChips) {
+      el.btnQuickChips.addEventListener("click", () => {
+        state.quickChipsOpen = !state.quickChipsOpen;
+        writeStorage(LS_KEYS.quickChipsOpen, state.quickChipsOpen ? "1" : "0");
+        renderQuickChips();
+      });
+    }
     if (el.chkTtsEnabled) {
       el.chkTtsEnabled.addEventListener("change", () => {
         state.ttsEnabled = Boolean(el.chkTtsEnabled.checked);
@@ -8861,6 +9339,18 @@
       }
     });
 
+    window.addEventListener("unhandledrejection", (ev) => {
+      const reason = ev && ev.reason;
+      if (reason && (reason.name === "AbortError" || /abort/i.test(String(reason.message || "")))) {
+        if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+        return;
+      }
+      const now = Date.now();
+      if (now - state.lastUnhandledRejectionAt >= 5000) {
+        state.lastUnhandledRejectionAt = now;
+        showToast(`예기치 않은 오류: ${formatError(reason)}`, "err");
+      }
+    });
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && shouldPollPreview()) {
         refreshPreviewOnce();
@@ -8876,7 +9366,10 @@
     syncProviderView();
     MODEL_PROVIDERS.forEach(syncModelControls);
     updatePersonaCount();
+    syncAuthorNoteUi({ skipInput: true });
     updateAuthorNoteCount();
+    if (el.chkStreamEnabled) el.chkStreamEnabled.checked = Boolean(state.streamEnabled);
+    renderQuickChips();
     renderAvatarPanel();
     renderStickerPanel();
     renderStickerPopover();

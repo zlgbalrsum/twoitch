@@ -588,6 +588,7 @@ class WatcherEngine:
         self._last_sent_sig: Any = None
         self._stable_since: float | None = None
         self._latest_preview: bytes | None = None
+        self._latest_send_jpeg: bytes | None = None
         self._warned_no_key = False
         self._warned_limit = False
 
@@ -602,6 +603,7 @@ class WatcherEngine:
         self._session_game_title: str = ""
         self._session_source_mode: str = ""
         self._session_source_process: str = ""
+        self._session_author_note: str = ""
         self._last_commented_ts: float = 0.0
         self._last_commented_sig: Any = None
         self._memory_summary: str = ""
@@ -650,6 +652,7 @@ class WatcherEngine:
         self._pilot_first_auto_turn: bool = False
         self._pilot_pipeline_active: bool = False
         self._pilot_last_latency_breakdown: dict[str, int | None] = {
+            "ttft_ms": None,
             "llm_ms": None,
             "tts_repair_ms": None,
             "tts_wait_ms": None,
@@ -704,6 +707,8 @@ class WatcherEngine:
         raw_sm = str(sess.get("source_mode") or "").strip().lower()
         self._session_source_mode = raw_sm if raw_sm in ("game", "video", "general") else ""
         self._session_source_process = str(sess.get("source_process") or "").strip().lower()[:80]
+        self._session_author_note = str(sess.get("author_note") or "").replace("\r\n", "\n").replace("\r", "\n").strip()[:3000]
+        self._latest_send_jpeg = None
         msgs = [m for m in (sess.get("messages") or []) if isinstance(m, dict)]
         if len(msgs) > _MAX_STORED_MESSAGES:
             msgs = msgs[-_MAX_STORED_MESSAGES:]
@@ -729,21 +734,53 @@ class WatcherEngine:
         self._pilot_pending_action = None
         self._reset_pilot_session_state_locked()
 
-    def _save_active_session_locked(self) -> None:
+    def _save_active_session_locked(
+        self,
+        expected_sid: str | None = None,
+        source_mode_override: str | None = None,
+        source_process_override: str | None = None,
+    ) -> None:
+        if expected_sid is not None and expected_sid != self._active_session_id:
+            if expected_sid and source_mode_override in ("game", "video", "general"):
+                try:
+                    existing = self._sessions.load_session(expected_sid)
+                except Exception:
+                    existing = None
+                if isinstance(existing, dict) and not str(existing.get("source_mode") or "").strip():
+                    sp_val = str(source_process_override or "").strip().lower()[:80]
+                    upd_fn = getattr(self._sessions, "update_session_source", None)
+                    try:
+                        if callable(upd_fn):
+                            upd_fn(expected_sid, source_mode=source_mode_override, source_process=sp_val)
+                        else:
+                            existing["source_mode"] = source_mode_override
+                            if sp_val:
+                                existing["source_process"] = sp_val
+                            self._sessions.save_session(existing)
+                        self._sessions_cache = None
+                    except Exception:
+                        pass
+            return
         if not self._active_session_id:
             return
         game_title = self._target_title or self._session_game_title
         if self._target_title:
             self._session_game_title = self._target_title
         if not self._session_source_mode and any(m.get("role") in ("user", "assistant") for m in self._messages):
-            eff_sm = self._detected_watch_mode
-            if eff_sm not in ("game", "video", "general"):
-                _, eff_sm = self._resolve_watch_mode_locked(self._store.get_config())
+            if source_mode_override in ("game", "video", "general"):
+                eff_sm = source_mode_override
+            else:
+                eff_sm = self._detected_watch_mode
+                if eff_sm not in ("game", "video", "general"):
+                    _, eff_sm = self._resolve_watch_mode_locked(self._store.get_config())
             if eff_sm in ("game", "video", "general"):
                 self._session_source_mode = eff_sm
-                h_cur = int(self._target_hwnd or self._pilot_hwnd or 0)
-                if h_cur and self._proc_name_cache_hwnd == h_cur:
-                    self._session_source_process = str(self._proc_name_cache_val or "").strip().lower()[:80]
+                if source_process_override is not None:
+                    self._session_source_process = str(source_process_override or "").strip().lower()[:80]
+                else:
+                    h_cur = int(self._target_hwnd or self._pilot_hwnd or 0)
+                    if h_cur and self._proc_name_cache_hwnd == h_cur:
+                        self._session_source_process = str(self._proc_name_cache_val or "").strip().lower()[:80]
         self._sessions.save_session(
             {
                 "id": self._active_session_id,
@@ -751,6 +788,7 @@ class WatcherEngine:
                 "game_title": game_title,
                 "source_mode": self._session_source_mode,
                 "source_process": self._session_source_process,
+                "author_note": self._session_author_note,
                 "messages": list(self._messages),
                 "memory_summary": self._memory_summary,
                 "summarized_count": self._summarized_count,
@@ -1071,6 +1109,7 @@ class WatcherEngine:
                 "config_warning": config_warning,
                 "session_context_mismatch": session_context_mismatch,
                 "session_source_mode": self._session_source_mode,
+                "session_author_note": self._session_author_note,
                 "sent_count": self._sent_count,
                 "max_calls": int(cfg["max_calls"]),
                 "hotkeys": dict(self._hotkeys),
@@ -1395,6 +1434,7 @@ class WatcherEngine:
             self._dropped_ua_total = 0
             self._session_source_mode = ""
             self._session_source_process = ""
+            self._latest_send_jpeg = None
             self._session_epoch += 1
             self._pilot_epoch += 1
             self._pilot_auto_running = False
@@ -1476,6 +1516,171 @@ class WatcherEngine:
             "state": self.get_state(),
             "messages": self.get_messages(),
         }
+
+    def delete_message(self, msg_id: Any) -> bool:
+        """개별 메시지를 삭제하고 요약 카운터·지연 동작을 정리합니다."""
+        if msg_id is None or isinstance(msg_id, bool):
+            return False
+        target_str = str(msg_id).strip()
+        if not target_str:
+            return False
+        removed_id: Any = None
+        cancelled_deferred: dict[str, Any] | None = None
+        with self._lock:
+            found_idx = -1
+            for i, m in enumerate(self._messages):
+                mid = m.get("id")
+                if mid is not None and not isinstance(mid, bool) and (mid == msg_id or str(mid) == target_str):
+                    found_idx = i
+                    break
+            if found_idx < 0:
+                return False
+            removed = self._messages.pop(found_idx)
+            removed_id = removed.get("id")
+            if removed.get("role") in ("user", "assistant"):
+                ua_before = sum(1 for m in self._messages[:found_idx] if m.get("role") in ("user", "assistant"))
+                if ua_before < self._summarized_count:
+                    self._summarized_count = max(0, self._summarized_count - 1)
+                ua_left = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
+                self._summarized_count = min(self._summarized_count, ua_left)
+            deferred = self._pilot_deferred_action
+            if deferred is not None:
+                rem_tid = str(removed.get("pilot_turn_id") or "")
+                def_tid = str(deferred.get("turn_id") or "")
+                if (rem_tid and rem_tid == def_tid) or (not def_tid) or found_idx >= len(self._messages):
+                    cancelled_deferred = deferred
+                    self._pilot_deferred_action = None
+                    self._pilot_epoch += 1
+                    self._pilot_pipeline_active = False
+            self._save_active_session_locked()
+        if cancelled_deferred is not None:
+            self._wake_pilot()
+            self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="message_deleted")
+        self._broadcast("message_deleted", {"id": removed_id})
+        self.broadcast_state()
+        return True
+
+    def regenerate_last_turn(self) -> dict[str, Any]:
+        """마지막 연속 assistant 턴을 삭제하고 안전하게(is_pilot=False) 재실행합니다."""
+        cfg = self._store.get_config()
+        if not self._store.has_credentials(cfg["provider"]):
+            msg = "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요." if cfg["provider"] == "vertex_sa" else "설정에서 API 키를 먼저 저장해 주세요."
+            return {"ok": False, "status": 400, "error": msg}
+        removed_msgs: list[dict[str, Any]] = []
+        removed_ids: list[Any] = []
+        cancelled_deferred: dict[str, Any] | None = None
+        cancelled_pending: dict[str, Any] | None = None
+        prev_summarized = 0
+        prev_epoch = 0
+        new_epoch = 0
+        with self._lock:
+            if self._shutdown_event.is_set() or self._busy or not self._job_queue.empty():
+                return {"ok": False, "status": 409, "error": "이전 응답을 생성 중이에요."}
+            cut = len(self._messages)
+            while cut > 0 and self._messages[cut - 1].get("role") == "assistant":
+                cut -= 1
+            if cut == len(self._messages):
+                return {"ok": False, "status": 400, "error": "다시 생성할 마지막 AI 응답이 없어요."}
+            remaining = self._messages[:cut]
+            last_user: dict[str, Any] | None = None
+            if remaining and remaining[-1].get("role") == "user":
+                last_user = remaining[-1]
+            last_img = self._latest_send_jpeg or self._latest_preview
+            if last_user is None and last_img is None:
+                return {"ok": False, "status": 400, "error": "다시 생성할 이전 메시지나 화면 캡처가 없어요."}
+            removed_msgs = self._messages[cut:]
+            removed_ids = [m.get("id") for m in removed_msgs]
+            prev_summarized = self._summarized_count
+            self._messages = remaining
+            ua_left = sum(1 for m in remaining if m.get("role") in ("user", "assistant"))
+            self._summarized_count = min(self._summarized_count, ua_left)
+            prev_epoch = self._pilot_epoch
+            cancelled_deferred = self._pilot_deferred_action
+            cancelled_pending = self._pilot_pending_action
+            if cancelled_deferred is not None or cancelled_pending is not None or self._pilot_pipeline_active:
+                self._pilot_epoch += 1
+                self._clear_pilot_pending_and_deferred_locked()
+                self._pilot_pipeline_active = False
+            new_epoch = self._pilot_epoch
+            self._busy = True
+            self._pending = False
+            self._refresh_status_locked(cfg)
+            if last_user is not None:
+                raw_u = str(last_user.get("text") or "").strip()
+                llm_u = render_stickers_for_llm(raw_u, _sticker_name_map(cfg)) if raw_u else ""
+                prompt_text = llm_u or "React to the current game screen."
+                img_to_send = last_img if bool(last_user.get("has_image", False)) else None
+                job: dict[str, Any] = {
+                    "trigger": "regenerate",
+                    "pilot": False,
+                    "user_text": prompt_text,
+                    "image_jpeg": img_to_send,
+                    "exclude_msg_id": last_user.get("id"),
+                    "session_id": self._active_session_id,
+                    "session_epoch": self._session_epoch,
+                }
+            else:
+                _, wm_now = self._resolve_watch_mode_locked(cfg, pilot_active=False)
+                if wm_now == "video":
+                    prompt_text = "React freshly to the current video screen."
+                elif wm_now == "general":
+                    prompt_text = "React freshly to the current screen."
+                else:
+                    prompt_text = "React freshly to the current game screen."
+                job = {
+                    "trigger": "regenerate",
+                    "pilot": False,
+                    "user_text": prompt_text,
+                    "image_jpeg": last_img,
+                    "session_id": self._active_session_id,
+                    "session_epoch": self._session_epoch,
+                }
+            self._save_active_session_locked()
+
+        if not self._enqueue_job(job):
+            with self._lock:
+                self._messages.extend(removed_msgs)
+                self._summarized_count = prev_summarized
+                if self._pilot_epoch == new_epoch:
+                    self._pilot_epoch = prev_epoch
+                    self._pilot_deferred_action = cancelled_deferred
+                    self._pilot_pending_action = cancelled_pending
+                self._busy = False
+                self._refresh_status_locked(cfg)
+                self._save_active_session_locked()
+            return {"ok": False, "status": 409, "error": "요청 대기열이 가득 찼어요."}
+
+        if cancelled_deferred is not None:
+            self._wake_pilot()
+            self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="regenerated")
+        for rid in removed_ids:
+            self._broadcast("message_deleted", {"id": rid})
+        self.broadcast_state()
+        return {"ok": True, "removed_ids": removed_ids}
+
+    def update_session_author_note(self, sid: str | None, note: str) -> dict[str, Any]:
+        """세션별 작가 노트를 저장합니다(비면 전역 author_note 사용)."""
+        clean = str(note or "").replace("\r\n", "\n").replace("\r", "\n").strip()[:3000]
+        with self._lock:
+            target_sid = str(sid or "").strip().lower() or self._active_session_id
+            if not target_sid:
+                raise FileNotFoundError("활성 대화방을 찾을 수 없어요.")
+            upd_fn = getattr(self._sessions, "update_session_author_note", None)
+            if callable(upd_fn):
+                res = upd_fn(target_sid, clean)
+                if res is None:
+                    raise FileNotFoundError("해당 대화방을 찾을 수 없어요.")
+            else:
+                sess = self._sessions.load_session(target_sid)
+                if sess is None:
+                    raise FileNotFoundError("해당 대화방을 찾을 수 없어요.")
+                sess["author_note"] = clean
+                self._sessions.save_session(sess)
+            self._sessions_cache = None
+            if target_sid == self._active_session_id:
+                self._session_author_note = clean
+        self.broadcast_state()
+        return {"ok": True, "id": target_sid, "author_note": clean}
 
     def update_memory(self, summary: str) -> str:
         cleaned = str(summary if summary is not None else "").replace("\r\n", "\n").strip()[:MAX_MEMORY_CHARS]
@@ -2299,6 +2504,7 @@ class WatcherEngine:
         tts_repair_ms: int | None = None,
         tts_wait_ms: int | None = None,
         settle_ms: int | None = None,
+        ttft_ms: int | None = None,
         deferred_ts: str = "",
     ) -> None:
         """메타데이터 전용 pilot.jsonl 로그를 기록합니다(대사·키·토큰·이메일 제외, 1MB 로테이션)."""
@@ -2319,6 +2525,13 @@ class WatcherEngine:
             "error": safe_err,
             "latency_ms": latency_ms,
         }
+        if rec["type"] == "scroll" and action.get("amount") is not None:
+            try:
+                rec["amount"] = int(action.get("amount") or 0)
+            except (TypeError, ValueError):
+                pass
+        if ttft_ms is not None:
+            rec["ttft_ms"] = max(0, int(ttft_ms))
         if llm_ms is not None:
             rec["llm_ms"] = max(0, int(llm_ms))
         if tts_repair_ms is not None:
@@ -2529,6 +2742,7 @@ class WatcherEngine:
         cur_cfg = self._store.get_config()
         cur_max_actions = int(cur_cfg.get("pilot_max_actions", 30))
         cur_max_calls = int(cur_cfg.get("max_calls", 60))
+        slot_claimed = False
         user_msg: dict[str, Any] | None = None
         abort_reason = ""
         abort_notice = ""
@@ -2579,6 +2793,7 @@ class WatcherEngine:
                 self._pending = False
                 self._busy = True
                 self._pilot_pipeline_active = bool(_pipeline)
+                slot_claimed = True
                 if _pipeline:
                     self._pilot_last_action_exec_ts = 0.0
                 step_settle_ms = self._pilot_last_settle_ms
@@ -2643,15 +2858,20 @@ class WatcherEngine:
             self.broadcast_state()
             return {"ok": True, "accepted": False, "reason": abort_reason, "state": self.get_state()}
 
-        if user_msg is not None:
-            self._broadcast("message", user_msg)
+        enqueued = False
+        try:
+            if user_msg is not None:
+                self._broadcast("message", user_msg)
 
-        if not self._enqueue_job(job):
-            with self._lock:
-                self._busy = False
-                self._pilot_pipeline_active = False
-                self._refresh_status_locked(cfg)
-            return {"ok": True, "accepted": False, "reason": "요청 대기열이 가득 찼어요.", "state": self.get_state()}
+            if not self._enqueue_job(job):
+                return {"ok": True, "accepted": False, "reason": "요청 대기열이 가득 찼어요.", "state": self.get_state()}
+            enqueued = True
+        finally:
+            if slot_claimed and not enqueued:
+                with self._lock:
+                    self._busy = False
+                    self._pilot_pipeline_active = False
+                    self._refresh_status_locked(cfg)
         self.broadcast_state()
         return {"ok": True, "accepted": True, "reason": "", "state": self.get_state()}
 
@@ -3005,6 +3225,7 @@ class WatcherEngine:
                 tts_repair_ms=deferred_to_exec.get("tts_repair_ms"),
                 tts_wait_ms=tts_wait_ms,
                 settle_ms=deferred_to_exec.get("settle_ms"),
+                ttft_ms=deferred_to_exec.get("ttft_ms"),
                 deferred_ts=deferred_iso,
             )
             self.broadcast_state()
@@ -3238,6 +3459,7 @@ class WatcherEngine:
         tts_repair_ms: int | None = None,
         tts_wait_ms: int | None = None,
         settle_ms: int | None = None,
+        ttft_ms: int | None = None,
         deferred_ts: str = "",
     ) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -3339,8 +3561,9 @@ class WatcherEngine:
             if executed:
                 self._pilot_last_action_exec_ts = time.monotonic()
             eff_llm_ms = llm_ms if llm_ms is not None else latency_ms
-            if any(v is not None for v in (eff_llm_ms, tts_repair_ms, tts_wait_ms, settle_ms)):
+            if any(v is not None for v in (eff_llm_ms, tts_repair_ms, tts_wait_ms, settle_ms, ttft_ms)):
                 self._pilot_last_latency_breakdown = {
+                    "ttft_ms": ttft_ms,
                     "llm_ms": eff_llm_ms,
                     "tts_repair_ms": tts_repair_ms,
                     "tts_wait_ms": tts_wait_ms,
@@ -3377,6 +3600,7 @@ class WatcherEngine:
             tts_repair_ms=tts_repair_ms,
             tts_wait_ms=tts_wait_ms,
             settle_ms=settle_ms,
+            ttft_ms=ttft_ms,
             deferred_ts=deferred_ts,
         )
         if stall_stopped:
@@ -3397,6 +3621,9 @@ class WatcherEngine:
         latency_ms: int | None = None,
         tts_repair_ms: int | None = None,
         settle_ms: int | None = None,
+        ttft_ms: int | None = None,
+        already_emitted_lead: bool = False,
+        lead_emitted_ts: float = 0.0,
     ) -> None:
         cur_cfg = self._store.get_config()
         ts = datetime.now().strftime("%H:%M:%S")
@@ -3443,8 +3670,9 @@ class WatcherEngine:
                 self._pilot_last_wait_sig = w_sig
                 self._pilot_wait_prev_sig = w_sig
                 self._pilot_wait_settled_since = None
-                if any(v is not None for v in (latency_ms, tts_repair_ms, settle_ms)):
+                if any(v is not None for v in (latency_ms, tts_repair_ms, settle_ms, ttft_ms)):
                     self._pilot_last_latency_breakdown = {
+                        "ttft_ms": ttft_ms,
                         "llm_ms": latency_ms,
                         "tts_repair_ms": tts_repair_ms,
                         "tts_wait_ms": None,
@@ -3462,6 +3690,7 @@ class WatcherEngine:
                 llm_ms=latency_ms,
                 tts_repair_ms=tts_repair_ms,
                 settle_ms=settle_ms,
+                ttft_ms=ttft_ms,
             )
             return
 
@@ -3541,30 +3770,40 @@ class WatcherEngine:
                     deadline_span = max(18.0, min(32.0, 6.0 + max(0, int(lead_tts_chars)) * 0.25))
                 else:
                     deadline_span = max(18.0, min(36.0, 6.0 + max(0, int(total_tts_chars)) * 0.25))
+                ref_emit_ts = lead_emitted_ts if (already_emitted_lead and lead_emitted_ts > 0.0) else self._pilot_last_emitted_ts
                 if norm_tid:
                     tts_seen_init = bool(
-                        self._pilot_client_tts_ts >= self._pilot_last_emitted_ts
+                        self._pilot_client_tts_ts >= ref_emit_ts
                         and self._pilot_client_turn_id == norm_tid
                         and (self._pilot_client_tts_playing or self._pilot_client_tts_pending > 0)
                     )
                 else:
                     tts_seen_init = bool(
-                        self._pilot_client_tts_ts >= self._pilot_last_emitted_ts
+                        self._pilot_client_tts_ts >= ref_emit_ts
                         and (self._pilot_client_tts_playing or self._pilot_client_tts_pending > 0)
                     )
                 lead_seen_init = bool(tts_seen_init and self._pilot_client_is_lead is True)
+                lead_done_init = bool(
+                    already_emitted_lead
+                    and wait_lead_only
+                    and norm_tid
+                    and self._pilot_client_turn_id == norm_tid
+                    and self._pilot_client_tts_ts >= ref_emit_ts
+                    and self._pilot_client_is_lead is False
+                )
+                min_exec_span = 0.5 if already_emitted_lead else 2.8
                 self._pilot_deferred_action = {
                     "epoch": self._pilot_epoch,
                     "turn_id": norm_tid,
                     "wait_lead_only": wait_lead_only,
-                    "lead_seen": lead_seen_init,
-                    "lead_done": False,
+                    "lead_seen": lead_seen_init or lead_done_init,
+                    "lead_done": lead_done_init,
                     "action": dict(action),
                     "hwnd": h,
                     "speaker": spk,
                     "created_ts": now,
                     "created_iso": created_iso,
-                    "min_exec_ts": now + 2.8,
+                    "min_exec_ts": now + min_exec_span,
                     "deadline_ts": now + deadline_span,
                     "tts_seen": tts_seen_init,
                     "wait_tts": True,
@@ -3576,6 +3815,7 @@ class WatcherEngine:
                     "llm_ms": latency_ms,
                     "tts_repair_ms": tts_repair_ms,
                     "settle_ms": settle_ms,
+                    "ttft_ms": ttft_ms,
                 }
                 self._pilot_last_action = {**action, "speaker": spk, "status": "deferred", "ts": ts, "ts_ms": ts_ms}
                 deferred_saved = True
@@ -3603,6 +3843,7 @@ class WatcherEngine:
                     "llm_ms": latency_ms,
                     "tts_repair_ms": tts_repair_ms,
                     "settle_ms": settle_ms,
+                    "ttft_ms": ttft_ms,
                 }
                 self._pilot_last_action = {**action, "speaker": spk, "status": "deferred", "ts": ts, "ts_ms": ts_ms}
                 deferred_saved = True
@@ -3623,6 +3864,7 @@ class WatcherEngine:
             llm_ms=latency_ms,
             tts_repair_ms=tts_repair_ms,
             settle_ms=settle_ms,
+            ttft_ms=ttft_ms,
         )
 
     # --- 백그라운드 루프 ---
@@ -3901,9 +4143,20 @@ class WatcherEngine:
                 self._busy = True
                 start_sid = self._active_session_id
                 start_session_epoch = self._session_epoch
+                job_img = job.get("image_jpeg")
+                if isinstance(job_img, (bytes, bytearray)) and job_img:
+                    self._latest_send_jpeg = bytes(job_img)
+                job_session_author_note = self._session_author_note
                 self._refresh_status_locked(cfg)
                 system_prompt = self._build_prompt_locked(pilot_mode=is_pilot)
                 _, screen_watch_mode = self._resolve_watch_mode_locked(cfg, pilot_active=is_pilot)
+                job_source_mode = screen_watch_mode if screen_watch_mode in ("game", "video", "general") else ""
+                h_snap = int(self._target_hwnd or self._pilot_hwnd or 0)
+                job_source_process = (
+                    str(self._proc_name_cache_val or "").strip().lower()[:80]
+                    if (h_snap and self._proc_name_cache_hwnd == h_snap)
+                    else ""
+                )
                 screen_title = self._target_title
                 default_speaker = self._default_speaker_locked(pilot_mode=is_pilot)
                 max_hist = int(cfg.get("max_history", 10))
@@ -3923,7 +4176,7 @@ class WatcherEngine:
 
             raw_user_text = str(job.get("user_text") or "")
             prefix_parts: list[str] = []
-            author_note = str(cfg.get("author_note") or "").strip()
+            author_note = job_session_author_note.strip() or str(cfg.get("author_note") or "").strip()
             if author_note:
                 prefix_parts.append(
                     "[Author's Note / Current Scenario — follow this closely in tone and premise:\n"
@@ -3935,6 +4188,71 @@ class WatcherEngine:
                 prefix_parts.append(screen_ctx)
             if prefix_parts:
                 raw_user_text = "\n\n".join(prefix_parts) + f"\n\n{raw_user_text}"
+
+            # 스티커 오부착(다른 화자 전용/라벨 포함) 및 직전 메시지 연속 중복 필터 상태를 스트리밍/완료 경로에서 공유
+            stickers_by_id: dict[str, dict[str, str]] = {}
+            known_speakers: set[str] = set()
+            for st_item in cfg.get("stickers") or []:
+                if isinstance(st_item, dict) and st_item.get("id"):
+                    st_id = str(st_item["id"]).strip().lower()
+                    st_spk = card_loader.clean_speaker_label(str(st_item.get("speaker") or "")) if str(st_item.get("speaker") or "").strip() else ""
+                    st_name = str(st_item.get("name") or "").strip()
+                    stickers_by_id[st_id] = {"name": st_name, "speaker": st_spk}
+                    if len(st_spk) >= 2:
+                        known_speakers.add(st_spk)
+            last_sticker_ids: set[str] = set()
+            with self._lock:
+                if self._card:
+                    for ce in self._card.get("entries") or []:
+                        if isinstance(ce, dict) and ce.get("is_character") and ce.get("title"):
+                            cn = card_loader.clean_speaker_label(str(ce["title"]))
+                            if len(cn) >= 2:
+                                known_speakers.add(cn)
+                for prev_m in reversed(self._messages):
+                    if prev_m.get("role") == "assistant":
+                        last_sticker_ids = {m.group(1).lower() for m in _STICKER_TOKEN_RE.finditer(str(prev_m.get("text") or ""))}
+                        break
+
+            def _prepare_one_item(item: dict[str, Any]) -> tuple[str, str, str] | None:
+                nonlocal last_sticker_ids
+                raw_spk = str(item.get("speaker") or default_speaker).strip() or default_speaker
+                spk = default_llm.redact(card_loader.clean_speaker_label(raw_spk), secrets)
+                txt = default_llm.redact(str(item.get("text") or "").strip(), secrets)
+                if not txt:
+                    return None
+                if "[sticker:" in txt:
+                    spk_low = spk.strip().lower()
+                    other_spks = [
+                        ks.lower()
+                        for ks in known_speakers
+                        if ks.lower() != spk_low and ks.lower() not in spk_low and len(ks) >= 2
+                    ]
+                    cur_kept_ids: set[str] = set()
+
+                    def _filter_sticker(m: re.Match[str]) -> str:
+                        sid = m.group(1).lower()
+                        if sid in last_sticker_ids or sid in cur_kept_ids:
+                            return ""
+                        meta = stickers_by_id.get(sid)
+                        if meta is not None:
+                            m_spk = meta["speaker"].strip().lower()
+                            if m_spk and spk_low and m_spk != spk_low:
+                                return ""
+                            m_name_low = meta["name"].lower()
+                            if m_name_low and (len(spk_low) < 2 or spk_low not in m_name_low):
+                                if any(os_name in m_name_low for os_name in other_spks):
+                                    return ""
+                        cur_kept_ids.add(sid)
+                        return m.group(0)
+
+                    txt = re.sub(r"[ \t]{2,}", " ", _STICKER_TOKEN_RE.sub(_filter_sticker, txt)).strip()
+                    if not txt:
+                        return None
+                    last_sticker_ids = cur_kept_ids
+                else:
+                    last_sticker_ids = set()
+                tts_txt = default_llm.redact(str(item.get("tts") or "").strip(), secrets)[:600]
+                return (spk, txt, tts_txt)
 
             call_kwargs: dict[str, Any] = {
                 "cfg": cfg,
@@ -3950,6 +4268,14 @@ class WatcherEngine:
                 call_kwargs["tts_required"] = True
                 call_kwargs["tts_lang"] = tts_lang
                 call_kwargs["output_lang"] = output_lang
+            sig_llm_params: Any = None
+            has_llm_var_kw = False
+            try:
+                sig_llm = inspect.signature(self._llm.call_llm)
+                sig_llm_params = sig_llm.parameters
+                has_llm_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_llm_params.values())
+            except (TypeError, ValueError):
+                sig_llm_params = None
             if is_pilot:
                 pilot_re = str(cfg.get("pilot_reasoning_effort") or "").strip().lower()
                 if pilot_re in ("minimal", "low", "medium", "high"):
@@ -3961,14 +4287,12 @@ class WatcherEngine:
                     "pilot_confirm_choices": bool(cfg.get("pilot_confirm_choices", False)),
                     "pilot_read_mode": str(cfg.get("pilot_read_mode") or "summary"),
                 }
-                try:
-                    sig_llm = inspect.signature(self._llm.call_llm)
-                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_llm.parameters.values())
-                    for ek, ev in extra_pilot_kw.items():
-                        if has_var_kw or ek in sig_llm.parameters:
-                            call_kwargs[ek] = ev
-                except (TypeError, ValueError):
+                if sig_llm_params is None:
                     call_kwargs.update(extra_pilot_kw)
+                else:
+                    for ek, ev in extra_pilot_kw.items():
+                        if has_llm_var_kw or ek in sig_llm_params:
+                            call_kwargs[ek] = ev
             if provider == "vertex_sa":
                 call_kwargs["vertex_sa"] = vertex_sa
                 call_kwargs["vertex_proxy_key"] = vertex_proxy_key
@@ -3979,12 +4303,138 @@ class WatcherEngine:
             total_tts_chars = 0
             turn_id = ""
             tts_repair_ms: int | None = None
+            ttft_ms: int | None = None
             pipeline_stale = False
+            stream_cancelled = False
+            streamed_parsed_count = 0
+            streamed_records: list[list[Any]] = []
+            already_emitted_lead = False
+            lead_emitted_ts = 0.0
+            t_llm_start = time.monotonic()
+
+            def _should_cancel_stream() -> bool:
+                nonlocal stream_cancelled, pipeline_stale
+                if stream_cancelled or self._shutdown_event.is_set():
+                    stream_cancelled = True
+                    return True
+                with self._lock:
+                    if self._active_session_id != start_sid or self._session_epoch != start_session_epoch:
+                        stream_cancelled = True
+                        return True
+                    if is_pilot and self._is_pilot_job_stale_locked(job, self._store.get_config()):
+                        stream_cancelled = True
+                        if bool(job.get("pilot_pipeline")):
+                            pipeline_stale = True
+                        return True
+                return False
+
+            def _on_stream_message(raw_msg: Any) -> None:
+                nonlocal ttft_ms, streamed_parsed_count, turn_id, already_emitted_lead, lead_emitted_ts
+                nonlocal stream_cancelled, pipeline_stale
+                if not isinstance(raw_msg, dict):
+                    return
+                if ttft_ms is None:
+                    ttft_ms = int(round(max(0.0, time.monotonic() - t_llm_start) * 1000))
+                if _should_cancel_stream():
+                    return
+                try:
+                    one_parsed = self._llm.parse_llm_messages(
+                        json.dumps({"messages": [raw_msg]}, ensure_ascii=False),
+                        default_speaker=default_speaker,
+                    )
+                except Exception:
+                    one_parsed = []
+                if not one_parsed:
+                    return
+                streamed_parsed_count += 1
+                prep = _prepare_one_item(one_parsed[0])
+                if prep is None:
+                    return
+                spk, txt, tts_txt = prep
+                msg_obj: dict[str, Any] | None = None
+                cur_m_idx = len(streamed_records)
+                now_emit = time.monotonic()
+                with self._lock:
+                    same_s = self._active_session_id == start_sid and self._session_epoch == start_session_epoch
+                    if not same_s:
+                        self._save_active_session_locked(
+                            expected_sid=start_sid,
+                            source_mode_override=job_source_mode or None,
+                            source_process_override=job_source_process if job_source_mode else None,
+                        )
+                        stream_cancelled = True
+                        return
+                    if is_pilot and self._is_pilot_job_stale_locked(job, self._store.get_config()):
+                        stream_cancelled = True
+                        if bool(job.get("pilot_pipeline")):
+                            pipeline_stale = True
+                        return
+                    if is_pilot and not turn_id:
+                        self._pilot_turn_seq += 1
+                        turn_id = f"pt_{self._pilot_turn_seq}"
+                        self._pilot_active_turn_id = turn_id
+                    msg_obj = self._append_message_locked(
+                        role="assistant",
+                        speaker=spk,
+                        text=txt,
+                        has_image=False,
+                        trigger=str(job.get("trigger") or ""),
+                        tts=tts_txt,
+                        pilot_turn_id=turn_id if is_pilot else "",
+                        pilot_msg_idx=cur_m_idx if is_pilot else None,
+                    )
+                    self._pilot_last_emitted_ts = now_emit
+                    self._save_active_session_locked(
+                        expected_sid=start_sid,
+                        source_mode_override=job_source_mode or None,
+                        source_process_override=job_source_process if job_source_mode else None,
+                    )
+                if msg_obj is not None:
+                    streamed_records.append([msg_obj, spk, txt, tts_txt])
+                    if is_pilot and cur_m_idx == 0:
+                        already_emitted_lead = True
+                        lead_emitted_ts = now_emit
+                    self._broadcast("message", msg_obj)
+
+            stream_enabled = bool(cfg.get("stream_enabled", True))
+            if stream_enabled and sig_llm_params is not None and (
+                has_llm_var_kw or {"stream", "on_message", "should_cancel"}.issubset(sig_llm_params.keys())
+            ):
+                call_kwargs["stream"] = True
+                call_kwargs["on_message"] = _on_stream_message
+                call_kwargs["should_cancel"] = _should_cancel_stream
+
             t_llm_start = time.monotonic()
             raw = self._llm.call_llm(**call_kwargs)
             latency_ms = int(round((time.monotonic() - t_llm_start) * 1000))
+            if stream_cancelled or _should_cancel_stream():
+                need_cancel_broadcast = False
+                with self._lock:
+                    if not (self._active_session_id == start_sid and self._session_epoch == start_session_epoch) and job_source_mode:
+                        self._save_active_session_locked(
+                            expected_sid=start_sid,
+                            source_mode_override=job_source_mode,
+                            source_process_override=job_source_process,
+                        )
+                    if is_pilot and not pipeline_stale and not self._shutdown_event.is_set():
+                        spk_cancel = str(job.get("pilot_speaker") or self._default_speaker_locked(pilot_mode=True))
+                        self._pilot_last_action = {
+                            "type": "wait",
+                            "speaker": spk_cancel,
+                            "reason": "중단되어 취소됨",
+                            "status": "cancelled",
+                            "ts": datetime.now().strftime("%H:%M:%S"),
+                            "ts_ms": int(time.time() * 1000),
+                        }
+                        need_cancel_broadcast = True
+                    self._sent_count += 1
+                    self._cooldown_until = time.monotonic() + float(cfg.get("cooldown_sec", 20))
+                if need_cancel_broadcast:
+                    self.broadcast_state()
+                return
             parsed = self._llm.parse_llm_messages(raw, default_speaker=default_speaker)
-            if not parsed:
+            remaining_parsed = parsed[streamed_parsed_count:] if streamed_parsed_count < len(parsed) else []
+            if not streamed_records and not remaining_parsed:
                 is_empty_list = False
                 try:
                     raw_obj = json.loads(str(raw or "").strip())
@@ -4000,70 +4450,11 @@ class WatcherEngine:
                     self._sent_count += 1
                     self._cooldown_until = time.monotonic() + float(cfg.get("cooldown_sec", 20))
             else:
-                # 스티커 오부착(다른 화자 전용/라벨 포함) 및 직전 메시지 연속 중복 드롭
-                stickers_by_id: dict[str, dict[str, str]] = {}
-                known_speakers: set[str] = set()
-                for st_item in cfg.get("stickers") or []:
-                    if isinstance(st_item, dict) and st_item.get("id"):
-                        st_id = str(st_item["id"]).strip().lower()
-                        st_spk = card_loader.clean_speaker_label(str(st_item.get("speaker") or "")) if str(st_item.get("speaker") or "").strip() else ""
-                        st_name = str(st_item.get("name") or "").strip()
-                        stickers_by_id[st_id] = {"name": st_name, "speaker": st_spk}
-                        if len(st_spk) >= 2:
-                            known_speakers.add(st_spk)
-                last_sticker_ids: set[str] = set()
-                with self._lock:
-                    if self._card:
-                        for ce in self._card.get("entries") or []:
-                            if isinstance(ce, dict) and ce.get("is_character") and ce.get("title"):
-                                cn = card_loader.clean_speaker_label(str(ce["title"]))
-                                if len(cn) >= 2:
-                                    known_speakers.add(cn)
-                    for prev_m in reversed(self._messages):
-                        if prev_m.get("role") == "assistant":
-                            last_sticker_ids = {m.group(1).lower() for m in _STICKER_TOKEN_RE.finditer(str(prev_m.get("text") or ""))}
-                            break
-
-                prepared: list[tuple[str, str, str]] = []
-                for item in parsed:
-                    raw_spk = str(item.get("speaker") or default_speaker).strip() or default_speaker
-                    spk = default_llm.redact(card_loader.clean_speaker_label(raw_spk), secrets)
-                    txt = default_llm.redact(str(item.get("text") or "").strip(), secrets)
-                    if not txt:
-                        continue
-                    if "[sticker:" in txt:
-                        spk_low = spk.strip().lower()
-                        other_spks = [
-                            ks.lower()
-                            for ks in known_speakers
-                            if ks.lower() != spk_low and ks.lower() not in spk_low and len(ks) >= 2
-                        ]
-                        cur_kept_ids: set[str] = set()
-
-                        def _filter_sticker(m: re.Match[str]) -> str:
-                            sid = m.group(1).lower()
-                            if sid in last_sticker_ids or sid in cur_kept_ids:
-                                return ""
-                            meta = stickers_by_id.get(sid)
-                            if meta is not None:
-                                m_spk = meta["speaker"].strip().lower()
-                                if m_spk and spk_low and m_spk != spk_low:
-                                    return ""
-                                m_name_low = meta["name"].lower()
-                                if m_name_low and (len(spk_low) < 2 or spk_low not in m_name_low):
-                                    if any(os_name in m_name_low for os_name in other_spks):
-                                        return ""
-                            cur_kept_ids.add(sid)
-                            return m.group(0)
-
-                        txt = re.sub(r"[ \t]{2,}", " ", _STICKER_TOKEN_RE.sub(_filter_sticker, txt)).strip()
-                        if not txt:
-                            continue
-                        last_sticker_ids = cur_kept_ids
-                    else:
-                        last_sticker_ids = set()
-                    tts_txt = default_llm.redact(str(item.get("tts") or "").strip(), secrets)[:600]
-                    prepared.append((spk, txt, tts_txt))
+                remaining_prepared: list[tuple[str, str, str]] = []
+                for item in remaining_parsed:
+                    prep = _prepare_one_item(item)
+                    if prep is not None:
+                        remaining_prepared.append(prep)
 
                 if is_pilot and bool(job.get("pilot_pipeline")):
                     with self._lock:
@@ -4071,27 +4462,43 @@ class WatcherEngine:
                             pipeline_stale = True
 
                 tts_repair_warn = False
-                if tts_required and prepared and not pipeline_stale:
-                    need_items = [
-                        (i, spk, txt)
-                        for i, (spk, txt, tts_txt) in enumerate(prepared)
-                        if _needs_tts_repair(txt, tts_txt, tts_lang, output_lang)
-                    ]
-                    if need_items:
+                updated_stream_events: list[dict[str, Any]] = []
+                stream_tts_dirty = False
+                if tts_required and (streamed_records or remaining_prepared) and not pipeline_stale:
+                    combined_need: list[tuple[str, int, str, str]] = []
+                    for si, rec in enumerate(streamed_records):
+                        if _needs_tts_repair(rec[2], rec[3], tts_lang, output_lang):
+                            combined_need.append(("s", si, rec[1], rec[2]))
+                    for ri, (spk, txt, tts_txt) in enumerate(remaining_prepared):
+                        if _needs_tts_repair(txt, tts_txt, tts_lang, output_lang):
+                            combined_need.append(("r", ri, spk, txt))
+                    if combined_need:
+                        need_items = [(i, spk, txt) for i, (_, _, spk, txt) in enumerate(combined_need)]
                         t_rep_start = time.monotonic()
                         repaired = self._repair_missing_tts(
                             cfg, api_key, vertex_sa, vertex_proxy_key, need_items, tts_lang, secrets
                         )
                         tts_repair_ms = int(round((time.monotonic() - t_rep_start) * 1000))
-                        for idx, _, _ in need_items:
-                            spk, txt, old_tts = prepared[idx]
-                            cand = repaired.get(idx, "")
-                            if cand and not _needs_tts_repair(txt, cand, tts_lang, output_lang):
-                                prepared[idx] = (spk, txt, cand)
+                        for i, (kind, orig_i, spk, txt) in enumerate(combined_need):
+                            cand = repaired.get(i, "")
+                            if kind == "s":
+                                old_tts = streamed_records[orig_i][3]
+                                if cand and not _needs_tts_repair(txt, cand, tts_lang, output_lang):
+                                    new_tts = cand
+                                else:
+                                    tts_repair_warn = True
+                                    new_tts = "" if _needs_tts_repair(txt, old_tts, tts_lang, output_lang) else old_tts
+                                if new_tts != old_tts:
+                                    streamed_records[orig_i][3] = new_tts
+                                    stream_tts_dirty = True
                             else:
-                                tts_repair_warn = True
-                                if _needs_tts_repair(txt, old_tts, tts_lang, output_lang):
-                                    prepared[idx] = (spk, txt, "")
+                                _, _, old_tts = remaining_prepared[orig_i]
+                                if cand and not _needs_tts_repair(txt, cand, tts_lang, output_lang):
+                                    remaining_prepared[orig_i] = (spk, txt, cand)
+                                else:
+                                    tts_repair_warn = True
+                                    if _needs_tts_repair(txt, old_tts, tts_lang, output_lang):
+                                        remaining_prepared[orig_i] = (spk, txt, "")
 
                 new_msgs: list[dict[str, Any]] = []
                 with self._lock:
@@ -4102,11 +4509,20 @@ class WatcherEngine:
                     if is_pilot and bool(job.get("pilot_pipeline")) and self._is_pilot_job_stale_locked(job, self._store.get_config()):
                         pipeline_stale = True
                     if same_session and not pipeline_stale:
-                        if is_pilot and prepared:
+                        if stream_tts_dirty:
+                            msg_by_id = {m.get("id"): m for m in self._messages}
+                            for rec in streamed_records:
+                                mid = rec[0].get("id")
+                                target_m = msg_by_id.get(mid)
+                                if target_m is not None and target_m.get("tts") != rec[3]:
+                                    target_m["tts"] = rec[3]
+                                    updated_stream_events.append({"id": mid, "tts": rec[3]})
+                        if is_pilot and remaining_prepared and not turn_id:
                             self._pilot_turn_seq += 1
                             turn_id = f"pt_{self._pilot_turn_seq}"
                             self._pilot_active_turn_id = turn_id
-                        for m_idx, (spk, txt, tts_txt) in enumerate(prepared):
+                        base_idx = len(streamed_records)
+                        for r_idx, (spk, txt, tts_txt) in enumerate(remaining_prepared):
                             new_msgs.append(
                                 self._append_message_locked(
                                     role="assistant",
@@ -4116,23 +4532,37 @@ class WatcherEngine:
                                     trigger=str(job.get("trigger") or ""),
                                     tts=tts_txt,
                                     pilot_turn_id=turn_id if is_pilot else "",
-                                    pilot_msg_idx=m_idx if is_pilot else None,
+                                    pilot_msg_idx=(base_idx + r_idx) if is_pilot else None,
                                 )
                             )
+                    elif not same_session and (streamed_records or remaining_prepared) and job_source_mode:
+                        self._save_active_session_locked(
+                            expected_sid=start_sid,
+                            source_mode_override=job_source_mode,
+                            source_process_override=job_source_process,
+                        )
                     self._sent_count += 1
                     self._cooldown_until = time.monotonic() + float(cfg.get("cooldown_sec", 20))
-                    if new_msgs:
+                    if streamed_records or new_msgs:
                         trig = str(job.get("trigger") or "")
-                        if trig in ("auto", "user", "pilot", "pilot_auto", "manual"):
+                        if trig in ("auto", "user", "pilot", "pilot_auto", "manual", "regenerate"):
                             self._last_commented_ts = time.monotonic()
                             if job.get("pilot_before_sig") is not None:
                                 self._last_commented_sig = job.get("pilot_before_sig")
                             elif self._last_sent_sig is not None:
                                 self._last_commented_sig = self._last_sent_sig
-                        self._save_active_session_locked()
-                if is_pilot and new_msgs:
+                    if same_session and (new_msgs or updated_stream_events):
+                        self._save_active_session_locked(
+                            expected_sid=start_sid,
+                            source_mode_override=job_source_mode or None,
+                            source_process_override=job_source_process if job_source_mode else None,
+                        )
+                all_emitted_tuples = [(rec[1], rec[2], rec[3]) for rec in streamed_records] + (
+                    remaining_prepared if new_msgs else []
+                )
+                if is_pilot and all_emitted_tuples:
                     vmap = cfg.get("tts_voice_map") or {}
-                    for m_idx, (spk, txt, tts_txt) in enumerate(prepared):
+                    for m_idx, (spk, txt, tts_txt) in enumerate(all_emitted_tuples):
                         v_entry = vmap.get(spk) if (isinstance(vmap, dict) and spk in vmap) else None
                         if v_entry is None and hasattr(self._store, "get_tts_voice"):
                             try:
@@ -4151,13 +4581,15 @@ class WatcherEngine:
                                 lead_tts_chars = len(clean_spoken)
                 if tts_repair_warn:
                     self.emit_notice("일부 대사의 TTS 전용 번역이 비어 있어 보정을 건너뛰었어요.", "warn")
+                emitted_count = len(streamed_records) + len(new_msgs)
                 if new_msgs:
-                    emitted_count = len(new_msgs)
                     with self._lock:
                         self._pilot_last_emitted_ts = time.monotonic()
+                for upd_ev in updated_stream_events:
+                    self._broadcast("message_updated", upd_ev)
                 for m in new_msgs:
                     self._broadcast("message", m)
-                if new_msgs and not self._shutdown_event.is_set():
+                if (streamed_records or new_msgs) and not self._shutdown_event.is_set():
                     cur_cfg_sum = self._store.get_config()
                     if cur_cfg_sum.get("memory_enabled", True) and self._store.has_credentials(cur_cfg_sum["provider"]):
                         mem_interval = int(cur_cfg_sum.get("memory_interval", 20))
@@ -4192,6 +4624,9 @@ class WatcherEngine:
                     latency_ms=latency_ms,
                     tts_repair_ms=tts_repair_ms,
                     settle_ms=job.get("pilot_settle_ms"),
+                    ttft_ms=ttft_ms,
+                    already_emitted_lead=already_emitted_lead,
+                    lead_emitted_ts=lead_emitted_ts,
                 )
         except Exception as exc:
             if not secrets:
