@@ -78,7 +78,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dock_aspect": "native",  # "native" | "16:9" | "fill"
     "pilot_enabled": False,
     "pilot_speaker": "",
+    "pilot_cohost_mode": "auto",  # "auto" | "selected" | "solo"
     "pilot_cohosts": [],
+    "pilot_reasoning_effort": "",  # "" | "minimal" | "low" | "medium"
     "pilot_interval_sec": 5,
     "pilot_max_actions": 30,
     "pilot_confirm_choices": False,
@@ -128,6 +130,8 @@ VALID_LAYOUT_MODES = {"split", "theater"}
 VALID_DOCK_ASPECTS = {"native", "16:9", "fill"}
 VALID_PREVIEW_SHIELDS = {"none", "dim", "blur", "hide"}
 VALID_PILOT_READ_MODES = {"summary", "detailed", "off"}
+VALID_PILOT_COHOST_MODES = {"auto", "selected", "solo"}
+VALID_PILOT_REASONING_EFFORTS = {"", "minimal", "low", "medium"}
 VALID_WATCH_MODES = {"auto", "game", "video", "general"}
 VALID_REASONING_EFFORTS = {"", "minimal", "low", "medium", "high"}
 VALID_NOTIFY_SOUNDS = {"off", "soft", "pop"}
@@ -768,6 +772,8 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg["pilot_enabled"] = _to_bool(raw.get("pilot_enabled"), cfg["pilot_enabled"])
     if isinstance(raw.get("pilot_speaker"), str):
         cfg["pilot_speaker"] = raw["pilot_speaker"].strip()[:60]
+    pcm = str(raw.get("pilot_cohost_mode", cfg["pilot_cohost_mode"]) or "").strip().lower()
+    cfg["pilot_cohost_mode"] = pcm if pcm in VALID_PILOT_COHOST_MODES else "auto"
     raw_cohosts = raw.get("pilot_cohosts")
     if isinstance(raw_cohosts, list):
         cleaned_cohosts: list[str] = []
@@ -782,6 +788,8 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
                 if len(cleaned_cohosts) >= 20:
                     break
         cfg["pilot_cohosts"] = cleaned_cohosts
+    pre = str(raw.get("pilot_reasoning_effort", cfg["pilot_reasoning_effort"]) or "").strip().lower()
+    cfg["pilot_reasoning_effort"] = pre if pre in VALID_PILOT_REASONING_EFFORTS else ""
     cfg["pilot_interval_sec"] = _clamp_int(raw.get("pilot_interval_sec"), 3, 30, cfg["pilot_interval_sec"])
     cfg["pilot_max_actions"] = _clamp_int(raw.get("pilot_max_actions"), 1, 200, cfg["pilot_max_actions"])
     cfg["pilot_confirm_choices"] = _to_bool(raw.get("pilot_confirm_choices"), cfg["pilot_confirm_choices"])
@@ -862,7 +870,26 @@ class ConfigStore:
         }
         self._load_backup_failed = False
         self._startup_warning: str = ""
+        self._secrets_version: int = 0
+        self._unprotect_cache: dict[tuple[int, int, str], str] = {}
+        self._all_secrets_cache: tuple[int, int, list[str]] | None = None
         self._load()
+
+    def _invalidate_secrets_cache_locked(self) -> None:
+        self._secrets_version += 1
+        self._unprotect_cache.clear()
+        self._all_secrets_cache = None
+
+    def _unprotect_cached_locked(self, encoded: str) -> str:
+        if not encoded:
+            return ""
+        fn = unprotect_secret
+        key = (self._secrets_version, id(fn), encoded)
+        if key in self._unprotect_cache:
+            return self._unprotect_cache[key]
+        plain = fn(encoded)
+        self._unprotect_cache[key] = plain
+        return plain
 
     @property
     def path(self) -> Path:
@@ -893,6 +920,7 @@ class ConfigStore:
 
     def _load(self) -> None:
         with self._lock:
+            self._invalidate_secrets_cache_locked()
             if not self._path.is_file():
                 return
             try:
@@ -1175,6 +1203,10 @@ class ConfigStore:
     def get_all_secrets(self) -> list[str]:
         """로그 마스킹용으로 현재 등록된 시크릿 목록을 반환합니다."""
         with self._lock:
+            fn_id = id(unprotect_secret)
+            cached = self._all_secrets_cache
+            if cached is not None and cached[0] == self._secrets_version and cached[1] == fn_id:
+                return list(cached[2])
             out: list[str] = []
             for field in (
                 "openai_api_key_enc",
@@ -1185,7 +1217,7 @@ class ConfigStore:
             ):
                 enc = self._secrets_enc.get(field, "")
                 if enc:
-                    plain = unprotect_secret(enc)
+                    plain = self._unprotect_cached_locked(enc)
                     if plain:
                         out.append(plain)
             sa = self.get_vertex_sa()
@@ -1198,12 +1230,12 @@ class ConfigStore:
                 for pfield in ("api_key_enc", "proxy_key_enc"):
                     enc = prof.get(pfield, "")
                     if enc:
-                        plain = unprotect_secret(enc)
+                        plain = self._unprotect_cached_locked(enc)
                         if plain:
                             out.append(plain)
                 sa_enc = prof.get("sa_json_enc", "")
                 if sa_enc:
-                    sp = unprotect_secret(sa_enc)
+                    sp = self._unprotect_cached_locked(sa_enc)
                     if sp:
                         try:
                             psa = parse_vertex_sa_json(sp)
@@ -1213,7 +1245,9 @@ class ConfigStore:
                                 out.append(psa["client_email"])
                         except Exception:
                             pass
-            return list(dict.fromkeys(out))
+            deduped = list(dict.fromkeys(out))
+            self._all_secrets_cache = (self._secrets_version, fn_id, deduped)
+            return list(deduped)
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         """부분 설정 및 API 키를 안전하게 갱신하고 원자적으로 저장합니다."""
@@ -1300,6 +1334,7 @@ class ConfigStore:
             self._config = new_cfg
             self._secrets_enc = new_enc
             self._key_hints = new_hints
+            self._invalidate_secrets_cache_locked()
             return self.to_public_dict()
 
     def _apply_profile_to_active_locked(self, prof: dict[str, str]) -> None:
@@ -1463,6 +1498,7 @@ class ConfigStore:
                 self._apply_profile_to_active_locked(prof)
 
             self._save_locked()
+            self._invalidate_secrets_cache_locked()
             return self._public_profile(prof)
 
     def activate_profile(self, profile_id: str) -> dict[str, Any]:
@@ -1476,6 +1512,7 @@ class ConfigStore:
                 raise ValueError("해당 프로필을 찾을 수 없습니다.")
             self._apply_profile_to_active_locked(prof)
             self._save_locked()
+            self._invalidate_secrets_cache_locked()
             return self._public_profile(prof)
 
     def delete_profile(self, profile_id: str) -> bool:
@@ -1492,6 +1529,7 @@ class ConfigStore:
             if self._config.get("active_profile_id") == pid:
                 self._config["active_profile_id"] = ""
             self._save_locked()
+            self._invalidate_secrets_cache_locked()
             return True
 
     def set_speaker_avatar(self, speaker: str, filename: str) -> dict[str, str]:

@@ -2395,6 +2395,12 @@ html[data-theme="folklore"] .avatar-thumb {
   align-items: center;
   gap: 5px;
   min-width: 0;
+  transition: opacity 0.14s ease;
+}
+
+.pilot-cohosts-box.is-disabled {
+  opacity: 0.48;
+  pointer-events: none;
 }
 
 .pilot-cohost-chip {
@@ -2406,6 +2412,27 @@ html[data-theme="folklore"] .avatar-thumb {
   background: var(--seg-active-bg);
   border-color: var(--seg-active-border);
   color: var(--seg-active-text);
+}
+
+.author-note-presets {
+  margin: 2px 0 4px;
+}
+
+.pilot-last-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pilot-last-action {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
 }
 
 .preview-empty {
@@ -2919,8 +2946,46 @@ html[data-theme="folklore"] .chat-pane:has(.speaker-bar:not([hidden])) .theme-ri
   top: 48px;
 }
 
+html[data-theme="folklore"] .chat-pane:has(.session-mismatch-banner:not([hidden])) .theme-ribbon {
+  top: 48px;
+}
+
+html[data-theme="folklore"] .chat-pane:has(.speaker-bar:not([hidden])):has(.session-mismatch-banner:not([hidden])) .theme-ribbon {
+  top: 90px;
+}
+
 html[data-theme="folklore"] .layout-theater .theme-ribbon {
   display: none;
+}
+
+.session-mismatch-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 12px;
+  background: var(--warn-bg);
+  border-bottom: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.session-mismatch-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-weight: 600;
+  word-break: keep-all;
+}
+
+.session-mismatch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: auto;
 }
 
 .halo-bar {
@@ -4123,6 +4188,93 @@ html[data-theme="folklore"] .msg-system-pill {
 
 .toast.is-warn {
   border-color: var(--warn-border);
+}
+
+/* Pilot log modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--backdrop);
+}
+
+.modal-card {
+  width: min(680px, 100%);
+  max-height: min(76vh, 620px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--r-card);
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  box-shadow: var(--shadow-soft);
+  min-width: 0;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.modal-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.pilot-log-meta {
+  font-size: 11px;
+}
+
+.pilot-log-list {
+  flex: 1 1 auto;
+  min-height: 140px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.pilot-log-row {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  word-break: break-word;
+  color: var(--text);
+}
+
+.pilot-log-row:last-child {
+  border-bottom: 0;
+}
+
+.pilot-log-row.is-err {
+  color: var(--danger-text);
+}
+
+.pilot-log-row.is-warn {
+  color: var(--warn-text);
 }
 
 /* Narrow / half-screen (< 980px): sidebar becomes slide drawer */

@@ -295,6 +295,22 @@ _token_cache: dict[str, tuple[str, float]] = {}
 _SCHEMA_CACHE_MAX = 256
 _schema_cache_lock = threading.Lock()
 _schema_fallback_cache: dict[tuple[str, str, str, str], str] = {}
+_thinking_cache_lock = threading.Lock()
+_thinking_unsupported_cache: set[tuple[str, str, str]] = set()
+_GEMINI_THINKING_BUDGETS: dict[str, int] = {
+    "minimal": 1024,
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+}
+_THINKING_ERROR_RE = re.compile(
+    r"thinking_?config|thinking_?budget|unknown\s+name\s+\"thinking|thinking\s+is\s+not\s+supported|"
+    r"invalid.*thinking|reasoning_effort",
+    re.IGNORECASE,
+)
+_ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_GET = requests.get
+_http_local = threading.local()
 _SCHEMA_ERROR_RE = re.compile(
     r"response_format|response_?schema|json_schema|json_object|structured[\s_]+output|"
     r"additionalproperties|strict\s+mode|schema|unsupported\s+format|grammar",
@@ -344,6 +360,37 @@ def clear_schema_cache() -> None:
     """메모리에 캐시된 스키마 폴백 결과를 모두 비웁니다."""
     with _schema_cache_lock:
         _schema_fallback_cache.clear()
+
+
+def clear_thinking_cache() -> None:
+    """메모리에 캐시된 thinkingConfig 미지원 목록을 모두 비웁니다."""
+    with _thinking_cache_lock:
+        _thinking_unsupported_cache.clear()
+
+
+def _get_http_session() -> requests.Session:
+    sess = getattr(_http_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _http_local.session = sess
+    return sess
+
+
+def _http_post(url: str, **kwargs: Any) -> requests.Response:
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_http_session().get(url, **kwargs)
+
+
+def _is_thinking_error(resp: requests.Response) -> bool:
+    detail = _extract_error_detail(resp)
+    return bool(detail and _THINKING_ERROR_RE.search(detail))
 
 
 def _schema_cache_base(raw_url: str) -> str:
@@ -837,7 +884,7 @@ def get_vertex_access_token(sa: dict[str, Any], timeout: int = 15) -> str:
     secrets = [private_key, client_email, assertion]
 
     try:
-        resp = requests.post(
+        resp = _http_post(
             token_uri,
             data={
                 "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
@@ -1005,6 +1052,10 @@ def call_llm(
         except (TypeError, ValueError):
             top_p = None
     reasoning_effort = str(cfg.get("reasoning_effort") or "").strip().lower()
+    if pilot_enabled:
+        pilot_re = str(cfg.get("pilot_reasoning_effort") or "").strip().lower()
+        if pilot_re in ("minimal", "low", "medium", "high"):
+            reasoning_effort = pilot_re
     if reasoning_effort not in ("minimal", "low", "medium", "high"):
         reasoning_effort = ""
     mtok = int(max_tokens if max_tokens is not None else cfg.get("max_tokens", 4096))
@@ -1155,7 +1206,20 @@ def call_llm(
 
     payload_variants: list[tuple[str, dict[str, Any]]] = []
     schema_cache_key: tuple[str, str, str, str] | None = None
+    think_cache_key: tuple[str, str, str] | None = None
     if provider in ("gemini_native", "vertex_sa"):
+        g_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or "gemini-2.5-flash").strip()
+        g_base = _schema_cache_base(
+            str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
+        )
+        if reasoning_effort in _GEMINI_THINKING_BUDGETS and not _is_test:
+            t_key = (provider, g_base, g_model.lower())
+            with _thinking_cache_lock:
+                t_blocked = t_key in _thinking_unsupported_cache
+            if not t_blocked:
+                payload["generationConfig"] = dict(payload["generationConfig"])
+                payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": _GEMINI_THINKING_BUDGETS[reasoning_effort]}
+                think_cache_key = t_key
         gem_schema = gemini_response_schema if gemini_response_schema is not None else (
             _build_gemini_companion_schema(tts_required, pilot_enabled)
             if (json_mode and (tts_required or pilot_enabled))
@@ -1166,10 +1230,6 @@ def call_llm(
             p_schema["generationConfig"] = dict(payload["generationConfig"])
             p_schema["generationConfig"]["responseSchema"] = gem_schema
             payload_variants = [("response_schema", p_schema), ("plain", payload)]
-            g_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or "gemini-2.5-flash").strip()
-            g_base = _schema_cache_base(
-                str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
-            )
             if gemini_response_schema is not None:
                 props_sig = ",".join(sorted(str(k) for k in (gemini_response_schema.get("properties") or {}).keys()))
                 g_tag = f"gemini_custom:{props_sig}"
@@ -1213,22 +1273,50 @@ def call_llm(
     retries = max(0, int(max_retries))
     resp: requests.Response | None = None
     used_mode = payload_variants[0][0]
-    for v_idx, (v_mode, active_payload) in enumerate(payload_variants):
+    for v_idx in range(len(payload_variants)):
+        v_mode, active_payload = payload_variants[v_idx]
         used_mode = v_mode
-        for attempt in range(retries + 1):
-            try:
-                resp = requests.post(url, headers=headers, json=active_payload, timeout=timeout, allow_redirects=False)
-            except requests.Timeout as exc:
-                raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
-            except requests.RequestException as exc:
-                raise LLMError(redact(f"API 네트워크 오류: {exc}", secrets)) from exc
-            if resp.status_code in (429, 503) and attempt < retries:
-                time.sleep(_parse_retry_after(resp, attempt))
+        while True:
+            for attempt in range(retries + 1):
+                try:
+                    resp = _http_post(url, headers=headers, json=active_payload, timeout=timeout, allow_redirects=False)
+                except requests.Timeout as exc:
+                    raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
+                except requests.RequestException as exc:
+                    raise LLMError(redact(f"API 네트워크 오류: {exc}", secrets)) from exc
+                if resp.status_code in (429, 503) and attempt < retries:
+                    time.sleep(_parse_retry_after(resp, attempt))
+                    continue
+                break
+            assert resp is not None
+            if 300 <= resp.status_code < 400:
+                raise LLMError(f"API 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다.", status_code=resp.status_code)
+            gen_cfg_cur = active_payload.get("generationConfig")
+            if (
+                resp.status_code in (400, 422)
+                and isinstance(gen_cfg_cur, dict)
+                and "thinkingConfig" in gen_cfg_cur
+                and _is_thinking_error(resp)
+            ):
+                if think_cache_key is not None:
+                    with _thinking_cache_lock:
+                        if len(_thinking_unsupported_cache) >= _SCHEMA_CACHE_MAX:
+                            _thinking_unsupported_cache.clear()
+                        _thinking_unsupported_cache.add(think_cache_key)
+                # 현재 및 이후 변형에서 thinkingConfig 제거 후 동일 스키마 변형 재시도
+                for r_idx in range(v_idx, len(payload_variants)):
+                    rm, rp = payload_variants[r_idx]
+                    rg = rp.get("generationConfig")
+                    if isinstance(rg, dict) and "thinkingConfig" in rg:
+                        rp_copy = dict(rp)
+                        rg_copy = dict(rg)
+                        rg_copy.pop("thinkingConfig", None)
+                        rp_copy["generationConfig"] = rg_copy
+                        payload_variants[r_idx] = (rm, rp_copy)
+                active_payload = payload_variants[v_idx][1]
                 continue
             break
         assert resp is not None
-        if 300 <= resp.status_code < 400:
-            raise LLMError(f"API 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다.", status_code=resp.status_code)
         if resp.status_code in (400, 422) and v_idx + 1 < len(payload_variants) and _is_schema_error(resp):
             continue
         break
@@ -1411,7 +1499,7 @@ def list_models(
         m_url = v_base if v_base.endswith("/models") else f"{v_base}/models"
         hdrs = {"x-goog-api-key": proxy_key} if proxy_key else {}
         try:
-            resp = requests.get(m_url, headers=hdrs, timeout=timeout, allow_redirects=False)
+            resp = _http_get(m_url, headers=hdrs, timeout=timeout, allow_redirects=False)
             if 200 <= resp.status_code < 300:
                 data = resp.json()
                 remote = _parse_gemini_models_payload(data) or _parse_openai_models_payload(data)
@@ -1448,7 +1536,7 @@ def list_models(
             if page_token:
                 params["pageToken"] = page_token
             try:
-                resp = requests.get(url, headers=headers, params=params, timeout=timeout, allow_redirects=False)
+                resp = _http_get(url, headers=headers, params=params, timeout=timeout, allow_redirects=False)
             except requests.Timeout as exc:
                 if page_idx > 0 and collected:
                     warning = "일부 모델 페이지 조회 시간이 초과되어 앞선 결과만 표시했어요."
@@ -1498,7 +1586,7 @@ def list_models(
     headers = {"Authorization": f"Bearer {key}"}
 
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+        resp = _http_get(url, headers=headers, timeout=timeout, allow_redirects=False)
     except requests.Timeout as exc:
         return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 요청 시간이 초과되었습니다 ({timeout}초).", secrets)}
     except requests.RequestException as exc:

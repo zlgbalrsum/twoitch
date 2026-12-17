@@ -5,8 +5,10 @@ from __future__ import annotations
 import atexit
 import ctypes
 from ctypes import wintypes
+import json
 import math
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -40,6 +42,11 @@ _VALID_ASPECTS = ("native", "16:9", "fill")
 _ZORDER_INTERVAL_SEC = 0.1
 _FIXED_SIZE_TOLERANCE_PX = 16
 _NON_WIN_ERR = {"ok": False, "error": "Windows에서만 지원해요."}
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# pilot 클릭(좌표 조회~SendInput)과 dock 창 이동(SetWindowPos) 간 경합 완화용 공유 락
+WINDOW_MOVE_LOCK = threading.RLock()
 
 
 def _atexit_shutdown(ref: weakref.ReferenceType[WindowDocker]) -> None:
@@ -97,6 +104,7 @@ class _Win32Api:
     def __init__(self) -> None:
         self._user32: Any = None
         self._dwmapi: Any = None
+        self._kernel32: Any = None
 
     def _u(self) -> Any:
         if self._user32 is not None:
@@ -163,6 +171,11 @@ class _Win32Api:
         u.GetAncestor.restype = wintypes.HWND
         u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
         u.GetWindow.restype = wintypes.HWND
+        try:
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        except Exception:
+            pass
         try:
             u.GetDpiForWindow.argtypes = [wintypes.HWND]
             u.GetDpiForWindow.restype = wintypes.UINT
@@ -386,6 +399,49 @@ class _Win32Api:
         val = self._u().GetWindow(int(hwnd), GW_OWNER)
         return int(val or 0)
 
+    def _k(self) -> Any:
+        if self._kernel32 is not None:
+            return self._kernel32
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        self._kernel32 = k
+        return k
+
+    def get_process_name(self, hwnd: int) -> str:
+        """대상 창의 실행 파일 이름만 소문자로 반환합니다."""
+        if not hwnd:
+            return ""
+        try:
+            pid = wintypes.DWORD(0)
+            self._u().GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+            pid_val = int(pid.value)
+            if not pid_val:
+                return ""
+            k = self._k()
+            hproc = k.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
+            if not hproc:
+                return ""
+            try:
+                size = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if not k.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                    return ""
+                return Path(buf.value[: size.value]).name.lower()
+            finally:
+                k.CloseHandle(hproc)
+        except Exception:
+            return ""
+
     def enum_visible_windows(self) -> list[tuple[int, str, str]]:
         u = self._u()
         items: list[tuple[int, str, str]] = []
@@ -457,10 +513,16 @@ def _icon_sizes_for_dpi(dpi: int) -> tuple[int, int]:
 class WindowDocker:
     """앱 창 빈 프레임 위에 외부 게임 창을 1px 정확도로 겹쳐 올리는 관리자."""
 
-    def __init__(self, api: Any | None = None, platform_name: str | None = None) -> None:
+    def __init__(
+        self,
+        api: Any | None = None,
+        platform_name: str | None = None,
+        state_file: Path | str | None = None,
+    ) -> None:
         self._platform = platform_name if platform_name is not None else os.name
         self._api = api if api is not None else (_Win32Api() if self._platform == "nt" else None)
         self._lock = threading.RLock()
+        self._state_file: Path | None = self._normalize_state_file(state_file)
         self._active = False
         self._is_topmost = False
         self._game_hwnd = 0
@@ -478,8 +540,107 @@ class WindowDocker:
         self._small_hicon: int = 0
         self._atexit_registered = False
         if self._is_windows():
+            self._recover_stale_topmost()
             self._atexit_registered = True
             atexit.register(_atexit_shutdown, weakref.ref(self))
+
+    @staticmethod
+    def _normalize_state_file(raw: Path | str | None) -> Path | None:
+        if not raw:
+            return None
+        try:
+            p = Path(raw)
+            if p.is_symlink():
+                return None
+            resolved = p.resolve()
+            if resolved.is_relative_to(_PROJECT_ROOT):
+                return None
+            return resolved
+        except Exception:
+            return None
+
+    def _safe_process_name(self, hwnd: int) -> str:
+        fn = getattr(self._api, "get_process_name", None) if self._api is not None else None
+        if not callable(fn) or not hwnd:
+            return ""
+        try:
+            return Path(str(fn(int(hwnd)) or "").strip()).name.lower() if str(fn(int(hwnd)) or "").strip() else ""
+        except Exception:
+            return ""
+
+    def _write_state_file_locked(self, hwnd: int) -> None:
+        sf = self._state_file
+        if sf is None or not hwnd:
+            return
+        try:
+            if sf.is_symlink():
+                return
+            sf.parent.mkdir(parents=True, exist_ok=True)
+            exe = self._safe_process_name(hwnd)
+            payload = json.dumps({"hwnd": int(hwnd), "exe": exe}, ensure_ascii=False) + "\n"
+            tmp = sf.with_name(f"{sf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            replaced = False
+            try:
+                with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, sf)
+                replaced = True
+            finally:
+                if not replaced:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    def _clear_state_file_locked(self) -> None:
+        sf = self._state_file
+        if sf is None:
+            return
+        try:
+            if sf.is_symlink() or not sf.is_file():
+                return
+            if sf.resolve().is_relative_to(_PROJECT_ROOT):
+                return
+            sf.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _recover_stale_topmost(self) -> None:
+        """이전 비정상 종료로 남은 dock_state.json의 창 TOPMOST를 안전하게 해제합니다."""
+        sf = self._state_file
+        if sf is None or not self._is_windows():
+            return
+        try:
+            if sf.is_symlink() or not sf.is_file():
+                return
+            data = json.loads(sf.read_text(encoding="utf-8"))
+        except Exception:
+            self._clear_state_file_locked()
+            return
+        try:
+            if isinstance(data, dict):
+                hwnd = int(data.get("hwnd") or 0)
+                saved_exe = str(data.get("exe") or "").strip().lower()
+                if hwnd > 0 and self._api.is_window(hwnd):
+                    cur_exe = self._safe_process_name(hwnd)
+                    if (not saved_exe) or (cur_exe and cur_exe == saved_exe):
+                        self._safe_set_window_pos(
+                            hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        )
+        except Exception:
+            pass
+        finally:
+            self._clear_state_file_locked()
 
     def _is_windows(self) -> bool:
         return self._platform == "nt" and self._api is not None
@@ -502,6 +663,23 @@ class WindowDocker:
         if callable(fn):
             return bool(fn(hwnd, cmd))
         return bool(self._api.show_window(hwnd, cmd))
+
+    def _move_with_lock(
+        self,
+        hwnd: int,
+        insert_after: int,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        flags: int,
+    ) -> bool:
+        acquired = WINDOW_MOVE_LOCK.acquire(timeout=0.3)
+        try:
+            return self._safe_set_window_pos(hwnd, insert_after, x, y, w, h, flags)
+        finally:
+            if acquired:
+                WINDOW_MOVE_LOCK.release()
 
     def _safe_set_window_pos(
         self,
@@ -786,7 +964,7 @@ class WindowDocker:
                 z_flag = SWP_NOZORDER
         flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | z_flag | (SWP_NOSIZE if keep_size else 0)
         pre_rect = self._api.get_window_rect(game_hwnd)
-        self._safe_set_window_pos(game_hwnd, insert_after, x, y, w, h, flags)
+        self._move_with_lock(game_hwnd, insert_after, x, y, w, h, flags)
         res = {"x": x, "y": y, "w": w, "h": h}
 
         actual = self._api.get_window_rect(game_hwnd)
@@ -800,7 +978,7 @@ class WindowDocker:
                 vis_ah = max(1, ah - pad_t - pad_b)
                 cx = tx + (tw - vis_aw) // 2 - pad_l
                 cy = max(ty, ty + (th - vis_ah) // 2 - pad_t)
-                self._safe_set_window_pos(game_hwnd, insert_after, cx, cy, aw, ah, flags)
+                self._move_with_lock(game_hwnd, insert_after, cx, cy, aw, ah, flags)
                 res = {"x": cx, "y": cy, "w": aw, "h": ah}
                 actual = self._api.get_window_rect(game_hwnd)
                 moved_or_unknown = actual is not None
@@ -819,7 +997,7 @@ class WindowDocker:
                 shift = ty - outer_top
                 ny = res["y"] + shift
                 nh = res["h"] if keep_size else max(64, res["h"] - shift)
-                self._safe_set_window_pos(game_hwnd, insert_after, res["x"], ny, res["w"], nh, flags)
+                self._move_with_lock(game_hwnd, insert_after, res["x"], ny, res["w"], nh, flags)
                 res = {"x": res["x"], "y": ny, "w": res["w"], "h": nh}
 
         return res
@@ -923,6 +1101,7 @@ class WindowDocker:
                 self._set_topmost_locked(g_hwnd, True)
             elif self._is_topmost:
                 self._set_topmost_locked(g_hwnd, False)
+            self._write_state_file_locked(g_hwnd)
             self._ensure_z_thread_locked(force_restart=True)
             return {"ok": True, **self.status()}
 
@@ -1094,6 +1273,8 @@ class WindowDocker:
                     self._restore_saved_locked(orig_game)
             elif not self._active and not prev_game:
                 self._is_topmost = False
+            if not self._active:
+                self._clear_state_file_locked()
             if was_active and restore_app and not same_app_reenabled:
                 self._restore_saved_locked(orig_app)
         return {"ok": True, **self.status()}

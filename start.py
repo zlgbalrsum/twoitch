@@ -25,6 +25,7 @@ from app.engine import WatcherEngine
 from app.hotkeys import HotkeyManager
 from app.server import (
     DEFAULT_PORT,
+    THEME_CHROME_PALETTE,
     build_chromium_theme_prefs,
     create_server,
     set_launched_window_theme,
@@ -385,6 +386,36 @@ def sync_browser_profile_theme(profile_dir: Path | str, theme: str) -> bool:
         return False
 
 
+def _detect_profile_browser_theme(profile_dir: Path | str) -> str:
+    """잠긴 프로필의 Default/Preferences browser.theme를 읽기 전용으로 확인해 테마 키를 반환합니다."""
+    try:
+        prof = Path(profile_dir)
+        prefs_path = prof / "Default" / "Preferences"
+        if prof.is_symlink() or (prof / "Default").is_symlink() or prefs_path.is_symlink():
+            return ""
+        if not prefs_path.is_file():
+            return ""
+        data = json.loads(prefs_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ""
+        browser_obj = data.get("browser")
+        if not isinstance(browser_obj, dict):
+            return ""
+        bt = browser_obj.get("theme")
+        if not isinstance(bt, dict):
+            return ""
+        for theme_key in THEME_CHROME_PALETTE:
+            expected = build_chromium_theme_prefs(theme_key)
+            if (
+                bt.get("user_color2") == expected["user_color2"]
+                and bt.get("color_scheme2") == expected["color_scheme2"]
+            ):
+                return str(theme_key)
+    except Exception:
+        pass
+    return ""
+
+
 def _read_saved_theme_readonly(data_dir: Path) -> str:
     cfg_path = Path(data_dir) / "config.json"
     try:
@@ -458,6 +489,10 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False, theme: s
         subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[call-overload]
         if synced_theme:
             set_launched_window_theme(eff_theme)
+        else:
+            detected_theme = _detect_profile_browser_theme(profile_dir)
+            if detected_theme:
+                set_launched_window_theme(detected_theme)
         return "app"
     except Exception:
         webbrowser.open(url)
@@ -493,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     store = ConfigStore()
     engine = WatcherEngine(store, port=args.port)
-    docker = WindowDocker()
+    docker = WindowDocker(state_file=store.path.parent / "dock_state.json")
     hotkeys = HotkeyManager(
         on_f8=lambda: engine.capture_now(),
         on_f9=lambda: engine.set_paused(None),

@@ -138,7 +138,10 @@ WHEEL_DELTA = 120
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION = 20
 GA_ROOT = 2
+SM_SWAPBUTTON = 23
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
@@ -164,6 +167,10 @@ class _POINT(ctypes.Structure):
 
 class _LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+class _TOKEN_ELEVATION(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", wintypes.DWORD)]
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -530,6 +537,7 @@ class _Win32PilotApi:
     def __init__(self) -> None:
         self._user32: Any = None
         self._kernel32: Any = None
+        self._advapi32: Any = None
 
     def _u(self) -> Any:
         if self._user32 is not None:
@@ -605,8 +613,30 @@ class _Win32PilotApi:
             k.GetTickCount.restype = wintypes.DWORD
         except Exception:
             pass
+        try:
+            k.GetCurrentProcess.argtypes = []
+            k.GetCurrentProcess.restype = wintypes.HANDLE
+        except Exception:
+            pass
         self._kernel32 = k
         return k
+
+    def _a(self) -> Any:
+        if self._advapi32 is not None:
+            return self._advapi32
+        a = ctypes.WinDLL("advapi32", use_last_error=True)
+        a.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        a.OpenProcessToken.restype = wintypes.BOOL
+        a.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        a.GetTokenInformation.restype = wintypes.BOOL
+        self._advapi32 = a
+        return a
 
     def is_window(self, hwnd: int) -> bool:
         return bool(hwnd and self._u().IsWindow(int(hwnd)))
@@ -680,6 +710,58 @@ class _Win32PilotApi:
         u = self._u()
         return any(bool(u.GetAsyncKeyState(vk) & 0x8000) for vk in _MOUSE_BUTTON_VKS)
 
+    def is_mouse_swapped(self) -> bool:
+        try:
+            return bool(self._u().GetSystemMetrics(SM_SWAPBUTTON))
+        except Exception:
+            return False
+
+    def _is_handle_elevated(self, hproc: int) -> bool | None:
+        if not hproc:
+            return None
+        try:
+            a = self._a()
+            k = self._k()
+            htok = wintypes.HANDLE(0)
+            if not a.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htok)):
+                return None
+            try:
+                elev = _TOKEN_ELEVATION(0)
+                ret_len = wintypes.DWORD(0)
+                if not a.GetTokenInformation(
+                    htok,
+                    TOKEN_ELEVATION,
+                    ctypes.byref(elev),
+                    ctypes.sizeof(elev),
+                    ctypes.byref(ret_len),
+                ):
+                    return None
+                return bool(int(elev.TokenIsElevated) != 0)
+            finally:
+                k.CloseHandle(htok)
+        except Exception:
+            return None
+
+    def is_target_elevated_over_current(self, hwnd: int) -> bool:
+        """대상이 관리자 권한이고 현재 프로세스가 일반 권한이면 True를 반환합니다."""
+        try:
+            pid_val = self.get_window_pid(hwnd)
+            if not pid_val or pid_val == os.getpid():
+                return False
+            k = self._k()
+            cur_elev = self._is_handle_elevated(int(k.GetCurrentProcess() or 0))
+            if cur_elev is not False:
+                return False
+            hproc = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
+            if not hproc:
+                return False
+            try:
+                return self._is_handle_elevated(int(hproc)) is True
+            finally:
+                k.CloseHandle(hproc)
+        except Exception:
+            return False
+
     def get_idle_seconds(self) -> float | None:
         try:
             u = self._u()
@@ -749,6 +831,25 @@ class _Win32PilotApi:
         return int(u.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
 
 
+def _get_window_move_lock() -> Any | None:
+    try:
+        from .dock import WINDOW_MOVE_LOCK
+
+        return WINDOW_MOVE_LOCK
+    except Exception:
+        return None
+
+
+def _safe_window_pid(api: Any, hwnd: int) -> int:
+    get_pid = getattr(api, "get_window_pid", None)
+    if not callable(get_pid):
+        return 0
+    try:
+        return int(get_pid(int(hwnd)) or 0)
+    except Exception:
+        return 0
+
+
 class GamePilot:
     """차단 창 보호와 마우스 이동 인터럽트를 갖춘 안전 입력 실행기."""
 
@@ -802,7 +903,24 @@ class GamePilot:
         title = str(self._api.get_window_title(h) or "").strip()
         if "투위치" in title:
             return True, "투위치 자체 창에는 입력을 보낼 수 없습니다."
+        elev_fn = getattr(self._api, "is_target_elevated_over_current", None)
+        if callable(elev_fn):
+            try:
+                if bool(elev_fn(h)):
+                    return True, "대상 게임이 관리자 권한으로 실행 중이라 입력을 보낼 수 없어요. 게임을 일반 권한으로 실행하거나 투위치를 관리자 권한으로 열어 주세요."
+            except Exception:
+                pass
         return False, ""
+
+    def _is_allowed_hit_window(self, api: Any, h: int, target_root: int, target_pid: int, hit_root: int) -> bool:
+        if not hit_root:
+            return False
+        if hit_root in (h, target_root):
+            return True
+        if target_pid > 0 and _safe_window_pid(api, hit_root) == target_pid:
+            blocked, _ = self.is_blocked_window(hit_root)
+            return not blocked
+        return False
 
     def validate_target_window(self, hwnd: int) -> tuple[int, int, int, int]:
         """대상 창을 검증하고 클라이언트 영역 스크린 좌표 (left, top, right, bottom)를 반환합니다."""
@@ -889,67 +1007,96 @@ class GamePilot:
                 target_root = int(api.get_root_window(h) or h)
 
             if is_pointer:
-                width = right - left
-                height = bottom - top
-                px = max(left, min(right - 1, int(round(left + float(clean["x"]) * width))))
-                py = max(top, min(bottom - 1, int(round(top + float(clean["y"]) * height))))
-                hit = int(api.window_from_point(px, py) or 0)
-                hit_root = int(api.get_root_window(hit) or hit) if hit else 0
-                if not hit_root or hit_root != h:
-                    raise PilotError(
-                        "게임 창이 다른 창에 가려져 있어 클릭할 수 없어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
-                    )
                 moved = False
                 sent_input = False
                 restored_pos: tuple[int, int] | None = None
+                px = 0
+                py = 0
                 try:
-                    if not api.set_cursor_pos(px, py):
-                        raise PilotError("마우스 커서를 이동하지 못했습니다.")
-                    moved = True
-                    self._sleep(0.025)
-                    cur_after = api.get_cursor_pos()
-                    if cur_after is None or math.hypot(int(cur_after[0]) - px, int(cur_after[1]) - py) > 2.0:
-                        raise PilotError("마우스 커서가 목표 위치에 도달하지 못해 클릭을 취소했어요.")
-                    hit_after = int(api.window_from_point(px, py) or 0)
-                    hit_after_root = int(api.get_root_window(hit_after) or hit_after) if hit_after else 0
-                    if not hit_after_root or hit_after_root != h:
-                        raise PilotError(
-                            "클릭 직전 게임 창이 다른 창에 가려져 입력을 취소했어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
-                        )
+                    move_lock = _get_window_move_lock()
+                    move_locked = False
+                    if move_lock is not None:
+                        try:
+                            move_locked = bool(move_lock.acquire(timeout=0.3))
+                        except Exception:
+                            move_locked = False
+                    try:
+                        left, top, right, bottom = self.validate_target_window(h)
+                        target_root = int(api.get_root_window(h) or h)
+                        target_pid = _safe_window_pid(api, h)
+                        width = right - left
+                        height = bottom - top
+                        px = max(left, min(right - 1, int(round(left + float(clean["x"]) * width))))
+                        py = max(top, min(bottom - 1, int(round(top + float(clean["y"]) * height))))
+                        hit = int(api.window_from_point(px, py) or 0)
+                        hit_root = int(api.get_root_window(hit) or hit) if hit else 0
+                        if not self._is_allowed_hit_window(api, h, target_root, target_pid, hit_root):
+                            raise PilotError(
+                                "게임 창이 다른 창에 가려져 있어 클릭할 수 없어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
+                            )
+                        if not api.set_cursor_pos(px, py):
+                            raise PilotError("마우스 커서를 이동하지 못했습니다.")
+                        moved = True
+                        self._sleep(0.025)
+                        cur_after = api.get_cursor_pos()
+                        if cur_after is None or math.hypot(int(cur_after[0]) - px, int(cur_after[1]) - py) > 2.0:
+                            raise PilotError("마우스 커서가 목표 위치에 도달하지 못해 클릭을 취소했어요.")
+                        hit_after = int(api.window_from_point(px, py) or 0)
+                        hit_after_root = int(api.get_root_window(hit_after) or hit_after) if hit_after else 0
+                        if not self._is_allowed_hit_window(api, h, target_root, target_pid, hit_after_root):
+                            raise PilotError(
+                                "클릭 직전 게임 창이 다른 창에 가려져 입력을 취소했어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
+                            )
 
-                    if atype == "scroll":
-                        amt = max(1, int(clean.get("amount") or 3))
-                        direction = str(clean.get("direction") or "down")
-                        step_delta = WHEEL_DELTA if direction == "up" else -WHEEL_DELTA
-                        mouse_data = ctypes.c_uint32(step_delta & 0xFFFFFFFF).value
-                        for s_idx in range(amt):
-                            if s_idx > 0:
-                                self._sleep(0.01)
-                            sent_input = True
-                            sent = int(api.send_mouse(MOUSEEVENTF_WHEEL, mouse_data))
-                            if sent <= 0:
-                                raise PilotError("마우스 스크롤 입력 전송에 실패했습니다.")
-                    else:
-                        down_flag = MOUSEEVENTF_RIGHTDOWN if atype == "right_click" else MOUSEEVENTF_LEFTDOWN
-                        up_flag = MOUSEEVENTF_RIGHTUP if atype == "right_click" else MOUSEEVENTF_LEFTUP
-                        clicks = 2 if atype == "double_click" else 1
-                        for c_idx in range(clicks):
-                            if c_idx > 0:
-                                self._sleep(0.06)
-                            sent_input = True
-                            sent_down = int(api.send_mouse(down_flag))
-                            if sent_down <= 0:
-                                raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
-                            sent_up = 0
-                            try:
-                                self._sleep(0.04)
-                            finally:
+                        if atype == "scroll":
+                            amt = max(1, int(clean.get("amount") or 3))
+                            direction = str(clean.get("direction") or "down")
+                            step_delta = WHEEL_DELTA if direction == "up" else -WHEEL_DELTA
+                            mouse_data = ctypes.c_uint32(step_delta & 0xFFFFFFFF).value
+                            for s_idx in range(amt):
+                                if s_idx > 0:
+                                    self._sleep(0.01)
+                                sent_input = True
+                                sent = int(api.send_mouse(MOUSEEVENTF_WHEEL, mouse_data))
+                                if sent <= 0:
+                                    raise PilotError("마우스 스크롤 입력 전송에 실패했습니다.")
+                        else:
+                            swap_fn = getattr(api, "is_mouse_swapped", None)
+                            swapped = False
+                            if callable(swap_fn):
                                 try:
-                                    sent_up = int(api.send_mouse(up_flag))
+                                    swapped = bool(swap_fn())
                                 except Exception:
-                                    sent_up = 0
-                            if sent_up <= 0:
-                                raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
+                                    swapped = False
+                            want_right = atype == "right_click"
+                            if swapped:
+                                want_right = not want_right
+                            down_flag = MOUSEEVENTF_RIGHTDOWN if want_right else MOUSEEVENTF_LEFTDOWN
+                            up_flag = MOUSEEVENTF_RIGHTUP if want_right else MOUSEEVENTF_LEFTUP
+                            clicks = 2 if atype == "double_click" else 1
+                            for c_idx in range(clicks):
+                                if c_idx > 0:
+                                    self._sleep(0.06)
+                                sent_input = True
+                                sent_down = int(api.send_mouse(down_flag))
+                                if sent_down <= 0:
+                                    raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
+                                sent_up = 0
+                                try:
+                                    self._sleep(0.04)
+                                finally:
+                                    try:
+                                        sent_up = int(api.send_mouse(up_flag))
+                                    except Exception:
+                                        sent_up = 0
+                                if sent_up <= 0:
+                                    raise PilotError("마우스 클릭 입력 전송에 실패했습니다.")
+                    finally:
+                        if move_locked and move_lock is not None:
+                            try:
+                                move_lock.release()
+                            except Exception:
+                                pass
                 finally:
                     if moved and orig_was_outside and orig_pos is not None:
                         if sent_input:

@@ -17,6 +17,8 @@ SESSION_ID_RE = re.compile(r"^s_[a-f0-9]{10}$")
 MAX_SESSIONS = 100
 MAX_TITLE_LEN = 60
 MAX_GAME_TITLE_LEN = 120
+MAX_SOURCE_PROCESS_LEN = 120
+VALID_SOURCE_MODES = {"", "game", "video", "general"}
 MAX_MEMORY_CHARS = 6000
 MAX_SESSION_MESSAGES = 400
 _CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
@@ -37,6 +39,15 @@ def _sanitize_title(title: Any, default: str = "새 대화") -> str:
 
 def _sanitize_game_title(title: Any) -> str:
     return _CTRL_RE.sub(" ", str(title if title is not None else "")).strip()[:MAX_GAME_TITLE_LEN]
+
+
+def _sanitize_source_mode(mode: Any) -> str:
+    val = str(mode if mode is not None else "").strip().lower()
+    return val if val in VALID_SOURCE_MODES else ""
+
+
+def _sanitize_source_process(proc: Any) -> str:
+    return _CTRL_RE.sub(" ", str(proc if proc is not None else "")).strip()[:MAX_SOURCE_PROCESS_LEN]
 
 
 def _sanitize_messages(raw: Any) -> list[dict[str, Any]]:
@@ -68,6 +79,8 @@ def _make_summary(data: dict[str, Any]) -> dict[str, Any]:
         "id": str(data["id"]),
         "title": _sanitize_title(data.get("title"), "새 대화"),
         "game_title": _sanitize_game_title(data.get("game_title")),
+        "source_mode": _sanitize_source_mode(data.get("source_mode")),
+        "source_process": _sanitize_source_process(data.get("source_process")),
         "message_count": msg_count,
         "updated_at": str(data.get("updated_at") or _now_iso()),
     }
@@ -149,6 +162,8 @@ class SessionStore:
                     "id": sid,
                     "title": _sanitize_title(raw.get("title"), "새 대화"),
                     "game_title": _sanitize_game_title(raw.get("game_title")),
+                    "source_mode": _sanitize_source_mode(raw.get("source_mode")),
+                    "source_process": _sanitize_source_process(raw.get("source_process")),
                     "message_count": min(MAX_SESSION_MESSAGES, msg_count),
                     "updated_at": str(raw.get("updated_at") or ""),
                 }
@@ -191,6 +206,8 @@ class SessionStore:
                     "id": sid,
                     "title": _sanitize_title(item.get("title"), "새 대화"),
                     "game_title": _sanitize_game_title(item.get("game_title")),
+                    "source_mode": _sanitize_source_mode(item.get("source_mode")),
+                    "source_process": _sanitize_source_process(item.get("source_process")),
                     "message_count": cnt,
                     "updated_at": str(item.get("updated_at") or ""),
                 }
@@ -212,7 +229,13 @@ class SessionStore:
         with self._lock:
             return copy.deepcopy(self._read_index_locked())
 
-    def create_session(self, title: str = "새 대화", game_title: str = "") -> dict[str, Any]:
+    def create_session(
+        self,
+        title: str = "새 대화",
+        game_title: str = "",
+        source_mode: str = "",
+        source_process: str = "",
+    ) -> dict[str, Any]:
         """새 대화방 세션을 생성하고 저장합니다 (최대 100개)."""
         with self._lock:
             entries = self._read_index_locked()
@@ -231,6 +254,8 @@ class SessionStore:
                 "id": sid,
                 "title": _sanitize_title(title, "새 대화"),
                 "game_title": _sanitize_game_title(game_title),
+                "source_mode": _sanitize_source_mode(source_mode),
+                "source_process": _sanitize_source_process(source_process),
                 "messages": [],
                 "memory_summary": "",
                 "summarized_count": 0,
@@ -266,6 +291,8 @@ class SessionStore:
                 "id": norm,
                 "title": _sanitize_title(raw.get("title"), "새 대화"),
                 "game_title": _sanitize_game_title(raw.get("game_title")),
+                "source_mode": _sanitize_source_mode(raw.get("source_mode")),
+                "source_process": _sanitize_source_process(raw.get("source_process")),
                 "messages": _sanitize_messages(raw.get("messages")),
                 "memory_summary": _sanitize_memory(raw.get("memory_summary")),
                 "summarized_count": sum_cnt,
@@ -282,19 +309,48 @@ class SessionStore:
             sum_cnt = max(0, int(data.get("summarized_count") or 0))
         except (TypeError, ValueError):
             sum_cnt = 0
-        payload = {
-            "id": sid,
-            "title": _sanitize_title(data.get("title"), "새 대화"),
-            "game_title": _sanitize_game_title(data.get("game_title")),
-            "messages": _sanitize_messages(data.get("messages")),
-            "memory_summary": _sanitize_memory(data.get("memory_summary")),
-            "summarized_count": sum_cnt,
-            "updated_at": _now_iso(),
-        }
         with self._lock:
+            has_sm = "source_mode" in data
+            has_sp = "source_process" in data
+            prev_sm = ""
+            prev_sp = ""
+            if not (has_sm and has_sp):
+                existing = self.load_session(sid)
+                if existing is not None:
+                    prev_sm = existing.get("source_mode", "")
+                    prev_sp = existing.get("source_process", "")
+            payload = {
+                "id": sid,
+                "title": _sanitize_title(data.get("title"), "새 대화"),
+                "game_title": _sanitize_game_title(data.get("game_title")),
+                "source_mode": _sanitize_source_mode(data.get("source_mode")) if has_sm else prev_sm,
+                "source_process": _sanitize_source_process(data.get("source_process")) if has_sp else prev_sp,
+                "messages": _sanitize_messages(data.get("messages")),
+                "memory_summary": _sanitize_memory(data.get("memory_summary")),
+                "summarized_count": sum_cnt,
+                "updated_at": _now_iso(),
+            }
             _atomic_write_json(path, payload)
             self._upsert_index_locked(_make_summary(payload))
             return copy.deepcopy(payload)
+
+    def update_session_source(self, sid: str, source_mode: str = "", source_process: str = "") -> dict[str, Any] | None:
+        """세션의 최초/현재 출처 모드와 프로세스 메타데이터를 갱신합니다."""
+        norm = str(sid or "").strip().lower()
+        if not SESSION_ID_RE.fullmatch(norm):
+            raise ValueError("올바르지 않은 세션 ID입니다.")
+        sm = _sanitize_source_mode(source_mode)
+        sp = _sanitize_source_process(source_process)
+        with self._lock:
+            data = self.load_session(norm)
+            if data is None:
+                return None
+            if data.get("source_mode", "") == sm and data.get("source_process", "") == sp:
+                return _make_summary(data)
+            data["source_mode"] = sm
+            data["source_process"] = sp
+            saved = self.save_session(data)
+            return _make_summary(saved)
 
     def rename_session(self, sid: str, title: str) -> dict[str, Any]:
         """대화방 이름을 변경합니다."""

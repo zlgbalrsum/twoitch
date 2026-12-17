@@ -53,6 +53,59 @@ _OPENAI_TTS_PRESET_VOICES: tuple[str, ...] = (
 
 _CACHE_LOCK = threading.Lock()
 _IN_FLIGHT: dict[str, dict[str, Any]] = {}
+_HTTP_LOCAL = threading.local()
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+
+
+def get_effective_tts_speed(provider: Any, speed: Any) -> float:
+    """TTS 공급자별 실제 적용 배속을 반환합니다 (ElevenLabs는 0.7~1.2 클램프)."""
+    if isinstance(speed, bool) or speed is None:
+        base = 1.0
+    else:
+        try:
+            fv = float(speed)
+            base = fv if fv == fv else 1.0
+        except (TypeError, ValueError):
+            base = 1.0
+    clamped = round(max(0.5, min(2.0, base)), 2)
+    prov = str(provider or "").strip().lower()
+    if prov == "elevenlabs":
+        return round(max(0.7, min(1.2, clamped)), 2)
+    return clamped
+
+
+get_effective_speed = get_effective_tts_speed
+
+
+def _get_http_session() -> requests.Session:
+    factory = requests.Session
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is not None and getattr(_HTTP_LOCAL, "factory", None) is factory:
+        return sess
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    sess = factory()
+    _HTTP_LOCAL.session = sess
+    _HTTP_LOCAL.factory = factory
+    return sess
+
+
+def _http_get(*args: Any, **kwargs: Any) -> requests.Response:
+    kwargs.setdefault("allow_redirects", False)
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(*args, **kwargs)
+    return _get_http_session().get(*args, **kwargs)
+
+
+def _http_post(*args: Any, **kwargs: Any) -> requests.Response:
+    kwargs.setdefault("allow_redirects", False)
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(*args, **kwargs)
+    return _get_http_session().post(*args, **kwargs)
 
 
 class TTSError(RuntimeError):
@@ -199,7 +252,7 @@ def list_tts_models(
             raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
         url = f"{_ELEVENLABS_BASE}/v1/models"
         try:
-            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
+            resp = _http_get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise TTSError(llm_client.redact(f"ElevenLabs 모델 조회 실패: {exc}", secrets), 502) from exc
         if 300 <= resp.status_code < 400:
@@ -245,7 +298,7 @@ def list_tts_models(
             }
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            resp = requests.get(f"{base}/models", headers=headers, timeout=timeout, allow_redirects=False)
+            resp = _http_get(f"{base}/models", headers=headers, timeout=timeout, allow_redirects=False)
             if 300 <= resp.status_code < 400:
                 _close_resp(resp)
                 return {
@@ -322,7 +375,7 @@ def list_tts_voices(
             raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
         url = f"{_ELEVENLABS_BASE}/v1/voices"
         try:
-            resp = requests.get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
+            resp = _http_get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise TTSError(llm_client.redact(f"ElevenLabs 보이스 조회 실패: {exc}", secrets), 502) from exc
         if 300 <= resp.status_code < 400:
@@ -368,7 +421,7 @@ def list_tts_voices(
             return {"ok": True, "provider": "openai_tts", "source": "preset", "voices": presets, "warning": ""}
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            resp = requests.get(f"{base}/audio/voices", headers=headers, timeout=timeout, allow_redirects=False)
+            resp = _http_get(f"{base}/audio/voices", headers=headers, timeout=timeout, allow_redirects=False)
             if 300 <= resp.status_code < 400:
                 _close_resp(resp)
                 return {
@@ -420,7 +473,7 @@ def list_tts_voices(
     if prov == "voicevox":
         base = _check_http_url(base_url or cfg.get("voicevox_base_url") or "http://127.0.0.1:50021")
         try:
-            resp = requests.get(f"{base}/speakers", timeout=timeout, allow_redirects=False)
+            resp = _http_get(f"{base}/speakers", timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise TTSError(llm_client.redact(f"VOICEVOX 연결 실패: {exc}", secrets), 502) from exc
         if 300 <= resp.status_code < 400:
@@ -508,7 +561,7 @@ def synthesize_speech(
     if resolved_lang == "same" or resolved_lang not in ("ja", "ko", "en"):
         resolved_lang = ""
 
-    speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
+    speed = get_effective_tts_speed(prov, cfg.get("tts_speed", 1.0))
     key = str(api_key or "").strip()
     secrets = [key] if key else []
 
@@ -618,7 +671,7 @@ def synthesize_speech(
                 }
                 if resolved_lang in ("ja", "ko", "en"):
                     payload["language_code"] = resolved_lang
-                resp = requests.post(
+                resp = _http_post(
                     url,
                     headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
                     json=payload,
@@ -645,7 +698,7 @@ def synthesize_speech(
                     "response_format": "mp3",
                     "speed": speed,
                 }
-                resp = requests.post(
+                resp = _http_post(
                     f"{cache_spec['base']}/audio/speech",
                     headers=headers,
                     json=payload,
@@ -662,7 +715,7 @@ def synthesize_speech(
                     raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
                 audio = _read_bounded_audio(resp, "OpenAI TTS")
             else:
-                q_resp = requests.post(
+                q_resp = _http_post(
                     f"{cache_spec['base']}/audio_query",
                     params={"text": clean, "speaker": cache_spec["voice"]},
                     timeout=timeout,
@@ -676,7 +729,7 @@ def synthesize_speech(
                 if not isinstance(query_obj, dict):
                     raise TTSError("VOICEVOX 쿼리 응답 형식이 올바르지 않아요.", 502)
                 query_obj["speedScale"] = speed
-                s_resp = requests.post(
+                s_resp = _http_post(
                     f"{cache_spec['base']}/synthesis",
                     params={"speaker": cache_spec["voice"]},
                     json=query_obj,

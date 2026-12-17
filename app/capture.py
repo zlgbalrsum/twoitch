@@ -350,7 +350,7 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
                 return None
 
             shot = sct.grab({"left": c_left, "top": c_top, "width": cw, "height": ch})
-            if hasattr(shot, "bgra") and shot.bgra is not None:
+            if isinstance(getattr(shot, "bgra", None), (bytes, bytearray, memoryview)):
                 img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1).copy()
             else:
                 img = Image.frombytes("RGB", shot.size, shot.rgb)

@@ -47,6 +47,7 @@ class HotkeyManager:
         self._on_f9 = on_f9
         self._thread: threading.Thread | None = None
         self._tid: int = 0
+        self._started_event = threading.Event()
         self._ready = threading.Event()
         self._status: dict[str, bool] = {"f8": False, "f9": False}
         self._last_fire: dict[int, float] = {}
@@ -62,6 +63,8 @@ class HotkeyManager:
         if self._thread is not None and self._thread.is_alive():
             return dict(self._status)
         self._stopped = False
+        self._tid = 0
+        self._started_event.clear()
         self._ready.clear()
         self._thread = threading.Thread(target=self._run, name="hotkey-loop", daemon=True)
         self._thread.start()
@@ -70,8 +73,10 @@ class HotkeyManager:
 
     def stop(self) -> None:
         self._stopped = True
-        tid = self._tid
         t = self._thread
+        if os.name == "nt" and t is not None and t.is_alive() and not self._tid:
+            self._started_event.wait(timeout=0.5)
+        tid = self._tid
         if os.name == "nt" and tid:
             try:
                 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -87,9 +92,10 @@ class HotkeyManager:
                 pass
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
-        self._thread = None
-        self._tid = 0
-        self._status = {"f8": False, "f9": False}
+        if t is None or not t.is_alive():
+            self._thread = None
+            self._tid = 0
+            self._status = {"f8": False, "f9": False}
 
     def _run(self) -> None:
         user32: Any = None
@@ -134,6 +140,7 @@ class HotkeyManager:
             # 스레드 메시지 큐 초기화 보장
             msg = _MSG()
             user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+            self._started_event.set()
 
             reg_f8 = bool(user32.RegisterHotKey(None, HOTKEY_ID_F8, MOD_NOREPEAT, VK_F8))
             reg_f9 = bool(user32.RegisterHotKey(None, HOTKEY_ID_F9, MOD_NOREPEAT, VK_F9))
@@ -170,8 +177,10 @@ class HotkeyManager:
                         pass
         except Exception:
             self._status = {"f8": False, "f9": False}
+            self._started_event.set()
             self._ready.set()
         finally:
+            self._started_event.set()
             if user32 is not None:
                 try:
                     if reg_f8:

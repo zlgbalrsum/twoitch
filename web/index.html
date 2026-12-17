@@ -524,6 +524,11 @@
                   <label class="field-label" for="authorNoteInput">상황 · 분위기 메모</label>
                   <span class="hint mono" id="authorNoteCount">0 / 3,000자</span>
                 </div>
+                <div class="pill-row author-note-presets" id="authorNotePresets" role="group" aria-label="상황 메모 빠른 프리셋">
+                  <button type="button" class="pill-btn" data-note-preset="horror">벌칙 공포 방송</button>
+                  <button type="button" class="pill-btn" data-note-preset="video">뮤비·영상 같이보기</button>
+                  <button type="button" class="pill-btn" data-note-preset="mystery">진지한 추리</button>
+                </div>
                 <textarea id="authorNoteInput" class="control textarea persona-textarea" rows="4" maxlength="3000" placeholder="예: 오늘은 내기에서 져서 밤늦게 공포 게임을 대신 방송하는 중. 평소에는 당당한 척하지만 놀라면 본성이 나오고, 옆 멤버들이 시청자와 함께 놀리는 분위기."></textarea>
               </div>
               <div class="btn-row">
@@ -694,6 +699,7 @@
                   <span class="range-val mono" id="ttsSpeedVal">1.00x</span>
                 </div>
                 <input type="range" id="ttsSpeed" class="range" min="0.5" max="2.0" step="0.05" value="1.0">
+                <span class="hint" id="ttsSpeedClampHint" hidden>ElevenLabs는 1.2배까지 서버에서, 초과는 재생 배속으로 맞춰요.</span>
               </div>
 
               <div id="ttsGroupEleven" class="provider-group" hidden>
@@ -1159,6 +1165,15 @@
               </div>
 
               <div class="field">
+                <label class="field-label" for="pilotCohostModeSelect">합방 방식</label>
+                <select id="pilotCohostModeSelect" class="control control-compact">
+                  <option value="auto" selected>자동 합방 (추천)</option>
+                  <option value="selected">선택한 멤버만</option>
+                  <option value="solo">혼자 진행 (솔로)</option>
+                </select>
+              </div>
+
+              <div class="field">
                 <span class="field-label">함께 반응할 화자 (합방 멤버)</span>
                 <div class="pilot-cohosts-box" id="pilotCohostsBox" role="group" aria-label="함께 반응할 화자 선택"></div>
                 <span class="hint" id="pilotCohostsHint">선택하지 않으면 다른 활성 캐릭터가 자동으로 함께 반응해요.</span>
@@ -1193,6 +1208,17 @@
                 </select>
               </div>
 
+              <div class="field">
+                <label class="field-label" for="pilotReasoningSelect">응답 속도 (추론 강도)</label>
+                <select id="pilotReasoningSelect" class="control control-compact">
+                  <option value="" selected>기본 (전역 설정)</option>
+                  <option value="minimal">아주 빠르게 (minimal)</option>
+                  <option value="low">빠르게 (low)</option>
+                  <option value="medium">균형 (medium)</option>
+                </select>
+                <span class="hint">낮출수록 반응이 빨라지고, 비워 두면 전역 설정을 따라가요.</span>
+              </div>
+
               <label class="check-row">
                 <input type="checkbox" id="pilotWaitTtsCheck" checked>
                 <span>음성(TTS) 끝난 뒤 누르기</span>
@@ -1218,6 +1244,7 @@
                   <option value="blur">흐리게</option>
                   <option value="hide">완전 가리기</option>
                 </select>
+                <span class="hint">미리보기 창에만 적용돼요.</span>
               </div>
 
               <div class="pilot-btn-grid">
@@ -1228,6 +1255,10 @@
               </div>
 
               <div class="inline-result pilot-status" id="pilotStatusText" role="status" aria-live="polite">대기 중</div>
+              <div class="pilot-last-row">
+                <span class="hint mono pilot-last-action" id="pilotLastAction" title="최근 대리 플레이 동작">최근 동작 없음</span>
+                <button type="button" class="btn btn-xs" id="btnPilotLog">로그 보기</button>
+              </div>
             </div>
           </details>
         </div>
@@ -1271,6 +1302,14 @@
           <div class="speaker-bar" id="speakerBar" hidden>
             <span class="meta-badge" id="speakerCount">화자 0명</span>
             <div class="speaker-chips" id="speakerChips" role="group" aria-label="화자 필터"></div>
+          </div>
+
+          <div class="session-mismatch-banner" id="sessionMismatchBanner" role="status" aria-live="polite" hidden>
+            <span class="session-mismatch-text" id="sessionMismatchText"></span>
+            <div class="session-mismatch-actions">
+              <button type="button" class="btn btn-primary btn-xs" id="btnMismatchNewSession">새 대화방</button>
+              <button type="button" class="btn btn-xs" id="btnMismatchKeep">계속 쓰기</button>
+            </div>
           </div>
 
           <div class="chat-scroll" id="chatScroll" role="log" aria-live="polite" aria-relevant="additions">
@@ -1371,6 +1410,20 @@
     </div>
   </div>
 
+  <div class="modal-backdrop pilot-log-modal" id="pilotLogModal" role="dialog" aria-modal="true" aria-labelledby="pilotLogModalTitle" hidden>
+    <div class="modal-card pilot-log-card">
+      <div class="modal-head">
+        <h2 class="modal-title" id="pilotLogModalTitle">대리 플레이 로그</h2>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-xs" id="btnPilotLogRefresh">새로고침</button>
+          <button type="button" class="btn btn-xs" id="btnPilotLogCopy">복사</button>
+          <button type="button" class="btn btn-xs" id="btnPilotLogClose">닫기</button>
+        </div>
+      </div>
+      <div class="hint mono pilot-log-meta" id="pilotLogMeta">최근 30건</div>
+      <div class="pilot-log-list mono" id="pilotLogList"></div>
+    </div>
+  </div>
   <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
   <script src="./app.js" defer></script>

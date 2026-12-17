@@ -438,6 +438,7 @@ def _build_system_prompt_with_stats(
     pilot_speaker: str = "",
     pilot_confirm_choices: bool = False,
     pilot_cohosts: list[str] | None = None,
+    pilot_cohost_mode: str = "auto",
     pilot_read_mode: str = "summary",
     preview_shield: str = "none",
     watch_mode: str = "game",
@@ -528,9 +529,21 @@ def _build_system_prompt_with_stats(
                 clean_cohosts.append(ch_name)
                 if len(clean_cohosts) >= 20:
                     break
-    explicit_cohosts = bool(clean_cohosts)
-    effective_cohosts = clean_cohosts if explicit_cohosts else [n for n in active_char_names if n != clean_pilot_speaker]
-    has_cohosts = bool(effective_cohosts) if (clean_pilot_speaker or explicit_cohosts) else (len(effective_cohosts) >= 2)
+    norm_cohost_mode = str(pilot_cohost_mode or "auto").strip().lower()
+    if norm_cohost_mode not in ("auto", "selected", "solo"):
+        norm_cohost_mode = "auto"
+    if norm_cohost_mode == "solo":
+        explicit_cohosts = False
+        effective_cohosts: list[str] = []
+        has_cohosts = False
+    elif norm_cohost_mode == "selected" and clean_cohosts:
+        explicit_cohosts = True
+        effective_cohosts = clean_cohosts
+        has_cohosts = True
+    else:
+        explicit_cohosts = bool(clean_cohosts)
+        effective_cohosts = clean_cohosts if explicit_cohosts else [n for n in active_char_names if n != clean_pilot_speaker]
+        has_cohosts = bool(effective_cohosts) if (clean_pilot_speaker or explicit_cohosts) else (len(effective_cohosts) >= 2)
 
     if pilot_enabled:
         action_schema = (
@@ -538,31 +551,35 @@ def _build_system_prompt_with_stats(
             '"x": 0.5, "y": 0.8, "key": "", "direction": "", "amount": 0, '
             '"reason": "short Korean reason", "needs_confirm": false}'
         )
-        if has_cohosts:
-            lead_label = clean_pilot_speaker or speaker_hint
-            cohost_label = effective_cohosts[0]
-            lead_text_hint = (
-                "read/summarize key new on-screen text (2-4 short sentences), react, and state next move"
-                if norm_read_mode == "detailed"
-                else (
-                    "briefly read/summarize key new on-screen text, react, and state next move"
-                    if norm_read_mode == "summary"
-                    else "1-2 short natural sentences reacting and stating next move"
-                )
+        lead_label = clean_pilot_speaker or speaker_hint
+        lead_text_hint = (
+            "read/summarize key new on-screen text (2-4 short sentences), react, and state next move"
+            if norm_read_mode == "detailed"
+            else (
+                "briefly read/summarize key new on-screen text, react, and state next move"
+                if norm_read_mode == "summary"
+                else "1-2 short natural sentences reacting and stating next move"
             )
+        )
+        if tts_label:
+            msg_lead = (
+                f'{{"speaker": "{lead_label}", "text": "{lead_text_hint}", '
+                f'"tts": "same line written in {tts_label} for voice playback"}}'
+            )
+        else:
+            msg_lead = f'{{"speaker": "{lead_label}", "text": "{lead_text_hint}"}}'
+        if has_cohosts:
+            cohost_label = effective_cohosts[0]
             if tts_label:
-                msg_lead = (
-                    f'{{"speaker": "{lead_label}", "text": "{lead_text_hint}", '
-                    f'"tts": "same line written in {tts_label} for voice playback"}}'
-                )
                 msg_cohost = (
                     f'{{"speaker": "{cohost_label}", "text": "1-2 short witty banter/reaction sentences", '
                     f'"tts": "same line written in {tts_label} for voice playback"}}'
                 )
             else:
-                msg_lead = f'{{"speaker": "{lead_label}", "text": "{lead_text_hint}"}}'
                 msg_cohost = f'{{"speaker": "{cohost_label}", "text": "1-2 short witty banter/reaction sentences"}}'
             schema_line = f'{{"messages": [{msg_lead}, {msg_cohost}], "action": {action_schema}}}'
+        elif norm_cohost_mode == "solo":
+            schema_line = f'{{"messages": [{msg_lead}], "action": {action_schema}}}'
         else:
             schema_line = f'{{"messages": [{msg_item_schema}], "action": {action_schema}}}'
     else:
@@ -673,7 +690,13 @@ def _build_system_prompt_with_stats(
             pilot_lines.append(
                 f'- "{clean_pilot_speaker}" is currently holding the mouse/controller and leads message 1 and the game action.'
             )
-        if has_cohosts:
+        if norm_cohost_mode == "solo":
+            solo_name = f'"{clean_pilot_speaker}"' if clean_pilot_speaker else "the lead speaker"
+            pilot_lines.append(
+                f"- Solo mode (strictly overrides Active Cast for pilot turns): ONLY {solo_name} may speak. "
+                'Output strictly ONE message in "messages" (no co-hosts or other cast members).'
+            )
+        elif has_cohosts:
             cohost_str = ", ".join(effective_cohosts)
             if explicit_cohosts:
                 pilot_lines.append(
@@ -855,6 +878,7 @@ def build_system_prompt(
     pilot_speaker: str = "",
     pilot_confirm_choices: bool = False,
     pilot_cohosts: list[str] | None = None,
+    pilot_cohost_mode: str = "auto",
     pilot_read_mode: str = "summary",
     preview_shield: str = "none",
     watch_mode: str = "game",
@@ -879,6 +903,7 @@ def build_system_prompt(
         pilot_speaker=pilot_speaker,
         pilot_confirm_choices=pilot_confirm_choices,
         pilot_cohosts=pilot_cohosts,
+        pilot_cohost_mode=pilot_cohost_mode,
         pilot_read_mode=pilot_read_mode,
         preview_shield=preview_shield,
         watch_mode=watch_mode,
@@ -906,6 +931,7 @@ def summarize_card_public(
     pilot_speaker: str = "",
     pilot_confirm_choices: bool = False,
     pilot_cohosts: list[str] | None = None,
+    pilot_cohost_mode: str = "auto",
     pilot_read_mode: str = "summary",
     preview_shield: str = "none",
     watch_mode: str = "game",
@@ -936,6 +962,7 @@ def summarize_card_public(
         pilot_speaker=pilot_speaker,
         pilot_confirm_choices=pilot_confirm_choices,
         pilot_cohosts=pilot_cohosts,
+        pilot_cohost_mode=pilot_cohost_mode,
         pilot_read_mode=pilot_read_mode,
         preview_shield=preview_shield,
         watch_mode=watch_mode,

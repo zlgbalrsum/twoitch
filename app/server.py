@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import io
 import json
 import os
@@ -573,6 +575,39 @@ def _parse_multipart_file(content_type: str, body: bytes) -> tuple[str, bytes]:
     raise ValueError("업로드할 파일(file 필드)을 찾지 못했습니다.")
 
 
+_PILOT_LOG_ALLOWED_KEYS = frozenset(
+    {
+        "ts",
+        "type",
+        "x",
+        "y",
+        "direction",
+        "key",
+        "status",
+        "mean_diff",
+        "error",
+        "latency_ms",
+        "llm_ms",
+        "tts_repair_ms",
+        "tts_wait_ms",
+        "settle_ms",
+        "deferred_ts",
+    }
+)
+
+
+def _make_default_docker(config_store: ConfigStore) -> WindowDocker:
+    state_file = config_store.path.parent / "dock_state.json"
+    try:
+        sig = inspect.signature(WindowDocker.__init__)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "state_file" in sig.parameters:
+            return WindowDocker(state_file=state_file)
+    except (TypeError, ValueError):
+        pass
+    return WindowDocker()
+
+
 class GameBuddyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"
@@ -597,7 +632,7 @@ class GameBuddyHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.config_store = config_store
         self.engine = engine
-        self.docker = docker if docker is not None else WindowDocker()
+        self.docker = docker if docker is not None else _make_default_docker(config_store)
         self.web_dir = web_dir if web_dir is not None else (PROJECT_ROOT / "web")
         self.logs_dir = logs_dir if logs_dir is not None else get_logs_dir()
         self.cards_dir = cards_dir if cards_dir is not None else get_cards_dir()
@@ -609,6 +644,15 @@ class GameBuddyHTTPServer(ThreadingHTTPServer):
 class GameBuddyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: GameBuddyHTTPServer  # type: ignore[assignment]
+
+    def setup(self) -> None:
+        req = getattr(self, "request", None)
+        if req is not None and hasattr(req, "settimeout"):
+            try:
+                req.settimeout(30.0)
+            except OSError:
+                pass
+        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # 키·쿼리·개인 경로가 stderr에 남지 않도록 기본 액세스 로그를 비활성화합니다.
@@ -951,6 +995,34 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     return
                 self._send_bytes(jpeg, "image/jpeg", status=HTTPStatus.OK, cache_control="no-store")
                 return
+            if path == "/api/pilot/log":
+                qs = urllib.parse.parse_qs(parsed_url.query)
+                raw_lim = (qs.get("limit") or ["30"])[0]
+                try:
+                    lim = int(str(raw_lim).strip())
+                except (TypeError, ValueError):
+                    lim = 30
+                lim = max(1, min(100, lim))
+                log_path = self.server.config_store.path.parent / "logs" / "pilot.jsonl"
+                log_lock = getattr(self.server.engine, "_pilot_log_lock", None)
+                entries: list[dict[str, Any]] = []
+                total = 0
+                with (log_lock if log_lock is not None else contextlib.nullcontext()):
+                    if log_path.is_file() and not log_path.is_symlink():
+                        try:
+                            lines = [ln for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                        except OSError:
+                            lines = []
+                        total = len(lines)
+                        for ln in lines[-lim:]:
+                            try:
+                                obj = json.loads(ln)
+                            except Exception:
+                                continue
+                            if isinstance(obj, dict):
+                                entries.append({k: obj[k] for k in _PILOT_LOG_ALLOWED_KEYS if k in obj})
+                self._send_json({"ok": True, "entries": entries, "total": total})
+                return
             if path == "/api/events":
                 origin = self.headers.get("Origin")
                 if origin is not None and (not origin.strip() or origin.strip().rstrip("/").lower() not in self._allowed_origins()):
@@ -964,6 +1036,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _handle_sse(self) -> None:
+        req = getattr(self, "request", None)
+        if req is not None and hasattr(req, "settimeout"):
+            try:
+                req.settimeout(None)
+            except OSError:
+                pass
         self.send_response(int(HTTPStatus.OK))
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1686,7 +1764,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                         if not req_lang:
                             req_lang = str(resolved_entry.get("lang") or "").strip()
                 try:
-                    audio, ctype, hit = tts_mod.synthesize_speech(
+                    synth_res = tts_mod.synthesize_speech(
                         cfg=cfg,
                         data_dir=self.server.config_store.path.parent,
                         text=str(body.get("text") or ""),
@@ -1696,16 +1774,39 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                         provider=prov,
                         api_key=raw_key,
                     )
+                    audio, ctype, hit = synth_res[:3]
                 except TTSError as exc:
                     st = max(400, min(599, exc.status_code))
                     self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=st)
                     return
+                resp_headers: dict[str, str] = {"X-TTS-Cache": "hit" if hit else "miss"}
+                try:
+                    req_speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
+                except (TypeError, ValueError):
+                    req_speed = 1.0
+                eff_speed = req_speed
+                if len(synth_res) >= 4 and synth_res[3] is not None:
+                    try:
+                        eff_speed = round(float(synth_res[3]), 2)
+                    except (TypeError, ValueError):
+                        eff_speed = req_speed
+                else:
+                    eff_fn = getattr(tts_mod, "get_effective_tts_speed", None) or getattr(tts_mod, "get_effective_speed", None)
+                    if callable(eff_fn):
+                        try:
+                            eff_speed = round(float(eff_fn(prov, req_speed)), 2)
+                        except Exception:
+                            eff_speed = req_speed
+                    elif prov == "elevenlabs":
+                        eff_speed = round(max(0.7, min(1.2, req_speed)), 2)
+                if eff_speed != req_speed or prov == "elevenlabs":
+                    resp_headers["X-TTS-Effective-Speed"] = f"{eff_speed:g}"
                 self._send_bytes(
                     audio,
                     ctype,
                     status=HTTPStatus.OK,
                     cache_control="no-store",
-                    extra_headers={"X-TTS-Cache": "hit" if hit else "miss"},
+                    extra_headers=resp_headers,
                 )
                 return
 
@@ -1968,7 +2069,7 @@ def create_server(
     start_port = max(1024, min(65535, int(preferred_port)))
     end_port = min(start_port + MAX_PORT_SCAN, 65535)
     last_err: OSError | None = None
-    dock_inst = docker if docker is not None else WindowDocker()
+    dock_inst = docker if docker is not None else _make_default_docker(config_store)
     for port in range(start_port, end_port + 1):
         try:
             srv = GameBuddyHTTPServer(
