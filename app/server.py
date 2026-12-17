@@ -21,7 +21,7 @@ import time
 from typing import Any
 import urllib.parse
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 try:
     import winreg
@@ -113,8 +113,20 @@ THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
         "border": "#3f3f46",
     },
 }
+_FAVICON_ALLOWED_SIZES: frozenset[int] = frozenset({16, 20, 24, 32, 36, 40, 48, 64, 96, 128, 192, 256})
+_FAVICON_DEFAULT_PNG_SIZE = 256
+_FAVICON_ICO_SIZES: tuple[tuple[int, int], ...] = (
+    (16, 16),
+    (24, 24),
+    (32, 32),
+    (48, 48),
+    (64, 64),
+    (128, 128),
+    (256, 256),
+)
 _FAVICON_CACHE_LOCK = threading.Lock()
 _FAVICON_CACHE: dict[tuple[str, str], bytes] = {}
+_FAVICON_PNG_CACHE: dict[tuple[str, int], bytes] = {}
 
 
 def _normalize_theme_key(raw: Any) -> str:
@@ -126,6 +138,41 @@ def _normalize_theme_key(raw: Any) -> str:
     return "folklore"
 
 
+def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
+    s = str(hex_str or "").strip().lstrip("#")
+    val = int(s, 16)
+    return (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF
+
+
+def build_chromium_theme_prefs(theme: Any) -> dict[str, Any]:
+    """THEME_CHROME_PALETTE 단일 원본에서 Chromium browser.theme 딕셔너리를 생성합니다."""
+    pal = THEME_CHROME_PALETTE[_normalize_theme_key(theme)]
+    caption = str(pal["caption"]).strip().lstrip("#")
+    r, g, b = _hex_to_rgb(caption)
+    return {
+        "color_scheme2": 2 if bool(pal["dark"]) else 1,
+        "user_color2": (0xFF000000 | int(caption, 16)) - 0x100000000,
+        "color_variant2": 1,
+        "is_grayscale2": (max(r, g, b) - min(r, g, b)) <= 6,
+        "follows_system_colors": False,
+    }
+
+
+_LAUNCHED_THEME_LOCK = threading.Lock()
+_ENV_WINDOW_THEME = str(os.environ.get("GAME_BUDDY_WINDOW_THEME") or "").strip()
+_LAUNCHED_WINDOW_THEME: str = _normalize_theme_key(_ENV_WINDOW_THEME) if _ENV_WINDOW_THEME else ""
+
+
+def set_launched_window_theme(theme: Any) -> str:
+    """전용 앱 창 실행 시점에 프로필에 기록된 테마를 저장합니다."""
+    global _LAUNCHED_WINDOW_THEME
+    raw = str(theme or "").strip() if theme is not None else ""
+    val = _normalize_theme_key(raw) if raw else ""
+    with _LAUNCHED_THEME_LOCK:
+        _LAUNCHED_WINDOW_THEME = val
+        return _LAUNCHED_WINDOW_THEME
+
+
 def _render_favicon_svg(theme: str) -> bytes:
     pal = THEME_CHROME_PALETTE[_normalize_theme_key(theme)]
     bg = pal["icon_bg"]
@@ -134,12 +181,12 @@ def _render_favicon_svg(theme: str) -> bytes:
     border = pal["border"]
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
-        f'<path d="M 19 8 H 45 A 13 13 0 0 1 58 21 V 37 A 13 13 0 0 1 45 50 '
-        f'H 26 L 14.2 57.2 Q 12 58.4 13 56 L 15.8 49.6 A 13 13 0 0 1 6 37 V 21 '
-        f'A 13 13 0 0 1 19 8 Z" fill="{bg}" stroke="{border}" stroke-width="2.5" stroke-linejoin="round"/>'
-        f'<polygon points="26,20.5 41.5,29 26,37.5" fill="{fg}" stroke="{fg}" stroke-width="2.2" stroke-linejoin="round"/>'
-        f'<circle cx="52" cy="13" r="7.4" fill="{bg}"/>'
-        f'<circle cx="52" cy="13" r="5" fill="{dot}"/>'
+        f'<path d="M 15.5 5.5 H 47 A 12 12 0 0 1 59 17.5 V 39 A 12 12 0 0 1 47 51 '
+        f'H 24.5 L 12.2 59.6 Q 10.2 61 11.1 58.6 L 14.3 50.8 A 12 12 0 0 1 3.5 39 V 17.5 '
+        f'A 12 12 0 0 1 15.5 5.5 Z" fill="{bg}" stroke="{border}" stroke-width="2.4" stroke-linejoin="round"/>'
+        f'<polygon points="24,16.8 42.2,28.2 24,39.8" fill="{fg}" stroke="{fg}" stroke-width="2.4" stroke-linejoin="round"/>'
+        f'<circle cx="53.2" cy="11" r="8.8" fill="{bg}"/>'
+        f'<circle cx="53.2" cy="11" r="6" fill="{dot}"/>'
         "</svg>"
     )
     return svg.encode("utf-8")
@@ -151,28 +198,75 @@ def _render_favicon_master_image(theme: str) -> Image.Image:
     fg = str(pal["icon_fg"])
     dot = str(pal["dot"])
     border = str(pal["border"])
-    img = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+    br, bg_c, bb = _hex_to_rgb(border)
+    # 투명 배경의 RGB를 테두리 색과 맞춰 리사이즈·샤픈 시 어두운 헤일로 방지
+    img = Image.new("RGBA", (512, 512), (br, bg_c, bb, 0))
     draw = ImageDraw.Draw(img)
-    # 둥근 방송 말풍선 테두리 (4x 슈퍼샘플링)
-    draw.rounded_rectangle((19, 27, 237, 205), radius=57, fill=border)
-    draw.polygon([(108, 200), (49, 232), (61, 196)], fill=border)
-    draw.ellipse((46, 224, 56, 234), fill=border)
+    # 둥근 방송 말풍선 테두리 (512x512 슈퍼샘플링, 패딩 최소화)
+    draw.rounded_rectangle((18, 36, 480, 416), radius=104, fill=border)
+    tail_outer = [(208, 402), (96, 476), (122, 394)]
+    draw.polygon(tail_outer, fill=border)
+    draw.line(tail_outer, fill=border, width=16, joint="curve")
     # 말풍선 내부 채움
-    draw.rounded_rectangle((24, 32, 232, 200), radius=52, fill=bg)
-    draw.polygon([(104, 198), (52, 226), (64, 195)], fill=bg)
-    # 중앙 약간 오른쪽 재생 삼각형
-    tri = [(104, 82), (166, 116), (104, 150)]
+    draw.rounded_rectangle((36, 54, 462, 398), radius=86, fill=bg)
+    draw.polygon([(190, 394), (112, 450), (132, 386)], fill=bg)
+    # 중앙 약간 오른쪽 재생 삼각형 (둥근 꼭짓점)
+    tri = [(192, 134), (338, 226), (192, 318)]
     draw.polygon(tri, fill=fg)
+    draw.line(tri + [tri[0]], fill=fg, width=16, joint="curve")
     for px, py in tri:
-        draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=fg)
-    # 우측 상단 LIVE 점 (icon_bg 얇은 링으로 분리)
-    draw.ellipse((178, 22, 238, 82), fill=bg)
-    draw.ellipse((188, 32, 228, 72), fill=dot)
+        draw.ellipse((px - 8, py - 8, px + 8, py + 8), fill=fg)
+    # 우측 상단 LIVE 점 (icon_bg 얇은 링으로 선명하게 분리)
+    draw.ellipse((356, 18, 496, 158), fill=bg)
+    draw.ellipse((378, 40, 474, 136), fill=dot)
     return img
 
 
-def _get_favicon_bytes(kind: str, theme: str) -> bytes | None:
+def _resize_favicon_image(master: Image.Image, size: int) -> Image.Image:
+    resized = master.resize((size, size), Image.Resampling.LANCZOS)
+    if size <= 64:
+        rgb = resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.6, percent=90, threshold=2))
+        alpha = resized.getchannel("A")
+        resized = Image.merge("RGBA", (*rgb.split(), alpha))
+    return resized
+
+
+def render_favicon_png(theme: str, size: int = _FAVICON_DEFAULT_PNG_SIZE) -> bytes | None:
+    """테마와 허용 크기에 맞는 RGBA PNG 파비콘 바이트를 생성·캐시합니다."""
     norm = _normalize_theme_key(theme)
+    sz = size if size in _FAVICON_ALLOWED_SIZES else _FAVICON_DEFAULT_PNG_SIZE
+    cache_key = (norm, sz)
+    with _FAVICON_CACHE_LOCK:
+        cached = _FAVICON_PNG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        master = _render_favicon_master_image(norm)
+        resized = _resize_favicon_image(master, sz)
+        buf = io.BytesIO()
+        resized.save(buf, format="PNG", optimize=True)
+        data = buf.getvalue()
+    except Exception:
+        return None
+    with _FAVICON_CACHE_LOCK:
+        _FAVICON_PNG_CACHE[cache_key] = data
+    return data
+
+
+def _parse_favicon_size(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return _FAVICON_DEFAULT_PNG_SIZE
+    try:
+        sz = int(str(raw).strip())
+    except ValueError:
+        return _FAVICON_DEFAULT_PNG_SIZE
+    return sz if sz in _FAVICON_ALLOWED_SIZES else _FAVICON_DEFAULT_PNG_SIZE
+
+
+def _get_favicon_bytes(kind: str, theme: str, size: int = _FAVICON_DEFAULT_PNG_SIZE) -> bytes | None:
+    norm = _normalize_theme_key(theme)
+    if kind == "png":
+        return render_favicon_png(norm, size)
     cache_key = (kind, norm)
     with _FAVICON_CACHE_LOCK:
         cached = _FAVICON_CACHE.get(cache_key)
@@ -181,16 +275,11 @@ def _get_favicon_bytes(kind: str, theme: str) -> bytes | None:
     try:
         if kind == "svg":
             data = _render_favicon_svg(norm)
-        elif kind == "png":
-            master = _render_favicon_master_image(norm)
-            resized = master.resize((64, 64), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            resized.save(buf, format="PNG", optimize=True)
-            data = buf.getvalue()
         elif kind == "ico":
             master = _render_favicon_master_image(norm)
+            frames = [_resize_favicon_image(master, sz) for sz, _ in _FAVICON_ICO_SIZES]
             buf = io.BytesIO()
-            master.save(buf, format="ICO", sizes=[(16, 16), (32, 32)])
+            frames[-1].save(buf, format="ICO", append_images=frames[:-1])
             data = buf.getvalue()
         else:
             return None
@@ -722,7 +811,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     ctype = "image/svg+xml; charset=utf-8"
                     cc = "public, max-age=300" if has_q_theme else "no-cache"
                 elif path == "/favicon.png":
-                    data = _get_favicon_bytes("png", norm_theme)
+                    q_size = (qs.get("size") or [None])[0]
+                    req_size = _parse_favicon_size(q_size)
+                    data = render_favicon_png(norm_theme, req_size)
                     ctype = "image/png"
                     cc = "public, max-age=300" if has_q_theme else "no-cache"
                 else:
@@ -1226,9 +1317,20 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                         dark=bool(pal["dark"]),
                         caption_hex=str(pal["caption"]),
                         text_hex=str(pal["text"]),
+                        icon_provider=lambda sz, _t=norm_theme: render_favicon_png(_t, sz),
                     )
                 )
-                self._send_json({"ok": True, "theme": norm_theme, "applied": applied})
+                with _LAUNCHED_THEME_LOCK:
+                    launched_theme = _LAUNCHED_WINDOW_THEME or ""
+                self._send_json(
+                    {
+                        "ok": True,
+                        "theme": norm_theme,
+                        "applied": applied,
+                        "launched_theme": launched_theme,
+                        "titlebar_restart_required": bool(launched_theme and norm_theme != launched_theme),
+                    }
+                )
                 return
 
             if path == "/api/pilot/step":

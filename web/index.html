@@ -6,8 +6,9 @@
   <title>투위치</title>
   <meta id="themeColorMeta" name="theme-color" content="#1c0709">
   <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="/favicon.svg?theme=folklore">
-  <link id="appFaviconPng" rel="icon" type="image/png" sizes="64x64" href="/favicon.png?theme=folklore">
-  <link id="appFaviconIco" rel="shortcut icon" href="/favicon.ico">
+  <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/favicon.png?theme=folklore&size=256">
+  <link id="appFaviconPng48" rel="icon" type="image/png" sizes="48x48" href="/favicon.png?theme=folklore&size=48">
+  <link id="appFaviconIco" rel="icon" type="image/x-icon" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" href="/favicon.ico">
   <script>
     (function () {
       try {
@@ -30,10 +31,13 @@
         var mc = document.getElementById("themeColorMeta");
         if (mc && caps[activeTheme]) mc.setAttribute("content", caps[activeTheme]);
         if (activeTheme !== "folklore") {
+          var q = encodeURIComponent(activeTheme);
           var fs = document.getElementById("appFaviconSvg");
           var fp = document.getElementById("appFaviconPng");
-          if (fs) fs.setAttribute("href", "/favicon.svg?theme=" + encodeURIComponent(activeTheme));
-          if (fp) fp.setAttribute("href", "/favicon.png?theme=" + encodeURIComponent(activeTheme));
+          var fp48 = document.getElementById("appFaviconPng48");
+          if (fs) fs.setAttribute("href", "/favicon.svg?theme=" + q);
+          if (fp) fp.setAttribute("href", "/favicon.png?theme=" + q + "&size=256");
+          if (fp48) fp48.setAttribute("href", "/favicon.png?theme=" + q + "&size=48");
         }
         if (f === "sm" || f === "md" || f === "lg" || f === "xl") r.dataset.fontSize = f;
         if (d === "compact" || d === "normal") r.dataset.density = d;

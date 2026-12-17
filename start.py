@@ -9,10 +9,12 @@ sys.dont_write_bytecode = True
 import argparse
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
@@ -21,7 +23,12 @@ from app.config import ConfigStore
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
 from app.hotkeys import HotkeyManager
-from app.server import DEFAULT_PORT, create_server
+from app.server import (
+    DEFAULT_PORT,
+    build_chromium_theme_prefs,
+    create_server,
+    set_launched_window_theme,
+)
 
 SPI_GETWORKAREA = 0x0030
 _MONITOR_DEFAULTTOPRIMARY = 1
@@ -297,7 +304,99 @@ def find_app_browser() -> str | None:
     return None
 
 
-def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False) -> str:
+def _is_win_file_locked(path: Path) -> bool:
+    """Windows에서 파일이 다른 프로세스에 배타 잠금되어 있는지 비파괴적으로 확인합니다."""
+    if os.name != "nt":
+        return False
+    try:
+        if path.is_symlink():
+            return True
+        if not path.exists():
+            return False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        invalid = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(str(path), 0x80000000 | 0x40000000, 0, None, 3, 0x80, None)
+        if handle in (None, 0, invalid):
+            err = ctypes.get_last_error()
+            return err != 2  # ERROR_FILE_NOT_FOUND 외(공유 위반 32 등)는 잠금으로 간주
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return False
+    except Exception:
+        return True
+
+
+def sync_browser_profile_theme(profile_dir: Path | str, theme: str) -> bool:
+    """Chromium app-profile이 미실행일 때만 Default/Preferences의 browser.theme를 원자적으로 갱신합니다."""
+    prof = Path(profile_dir)
+    if prof.is_symlink():
+        return False
+    if _is_win_file_locked(prof / "lockfile"):
+        return False
+    default_dir = prof / "Default"
+    prefs_path = default_dir / "Preferences"
+    if default_dir.is_symlink() or prefs_path.is_symlink():
+        return False
+    try:
+        if prefs_path.exists():
+            if not prefs_path.is_file():
+                return False
+            data = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False
+            if "browser" in data and not isinstance(data["browser"], dict):
+                return False
+        else:
+            default_dir.mkdir(parents=True, exist_ok=True)
+            data = {}
+    except Exception:
+        return False
+
+    browser_obj = data.setdefault("browser", {})
+    browser_obj["theme"] = build_chromium_theme_prefs(theme)
+    tmp_name: str | None = None
+    try:
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".Preferences.", suffix=".tmp", dir=str(default_dir))
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        os.replace(tmp_name, prefs_path)
+        tmp_name = None
+        return True
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        return False
+
+
+def _read_saved_theme_readonly(data_dir: Path) -> str:
+    cfg_path = Path(data_dir) / "config.json"
+    try:
+        if not cfg_path.is_file() or cfg_path.is_symlink():
+            return ""
+        obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(obj, dict):
+            return str(obj.get("theme") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False, theme: str | None = None) -> str:
     """주소창 없는 전용 앱 창(오른쪽 절반)으로 열거나 기본 브라우저 탭으로 엽니다."""
     if prefer_tab:
         webbrowser.open(url)
@@ -331,6 +430,15 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False) -> str:
         else:
             geom_args = ["--window-size=680,920"]
 
+        eff_theme = str(theme).strip() if (theme is not None and str(theme).strip()) else _read_saved_theme_readonly(Path(data_dir))
+        if not eff_theme:
+            eff_theme = "folklore"
+        synced_theme = False
+        try:
+            synced_theme = sync_browser_profile_theme(profile_dir, eff_theme)
+        except Exception:
+            synced_theme = False
+
         cmd = [
             browser,
             f"--app={url}",
@@ -346,6 +454,8 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False) -> str:
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[call-overload]
+        if synced_theme:
+            set_launched_window_theme(eff_theme)
         return "app"
     except Exception:
         webbrowser.open(url)
@@ -400,7 +510,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_browser:
 
             def _launch_browser() -> None:
-                mode = open_app_window(url, store.path.parent, prefer_tab=args.tab)
+                cur_theme = str(store.get_config().get("theme") or "folklore")
+                mode = open_app_window(url, store.path.parent, prefer_tab=args.tab, theme=cur_theme)
                 if mode == "app" and not stop_clamp.is_set():
                     clamp_thread = threading.Thread(
                         target=_ensure_app_window_onscreen,

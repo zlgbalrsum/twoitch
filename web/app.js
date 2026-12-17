@@ -143,6 +143,8 @@
     themeColorMeta: $("themeColorMeta"),
     appFaviconSvg: $("appFaviconSvg"),
     appFaviconPng: $("appFaviconPng"),
+    appFaviconPng48: $("appFaviconPng48"),
+    appFaviconIco: $("appFaviconIco"),
     statusPill: $("statusPill"),
     statusText: $("statusText"),
     counterBadge: $("counterBadge"),
@@ -540,6 +542,7 @@
     pilotStopUnloadSent: false,
     lastChromeTheme: "",
     lastWindowThemeSent: "",
+    windowThemeSeq: 0,
     resizingStage: false,
     stageObserver: null,
     cardsDir: "",
@@ -670,8 +673,9 @@
     return Math.abs(h);
   }
 
-  function syncThemeChrome(theme) {
+  function syncThemeChrome(theme, opts = {}) {
     const t = normalizeTheme(theme) || "folklore";
+    const notify = Boolean(opts && opts.notify === true);
     const caption = THEME_BRAND_COLORS[t] || THEME_BRAND_COLORS.folklore;
     if (el.themeColorMeta && el.themeColorMeta.getAttribute("content") !== caption) {
       el.themeColorMeta.setAttribute("content", caption);
@@ -680,21 +684,38 @@
       state.lastChromeTheme = t;
       const q = encodeURIComponent(t);
       const svgHref = `/favicon.svg?theme=${q}`;
-      const pngHref = `/favicon.png?theme=${q}`;
+      const pngHref = `/favicon.png?theme=${q}&size=256`;
+      const png48Href = `/favicon.png?theme=${q}&size=48`;
+      const icoHref = `/favicon.ico?theme=${q}`;
       if (el.appFaviconSvg && el.appFaviconSvg.getAttribute("href") !== svgHref) {
         el.appFaviconSvg.setAttribute("href", svgHref);
       }
       if (el.appFaviconPng && el.appFaviconPng.getAttribute("href") !== pngHref) {
         el.appFaviconPng.setAttribute("href", pngHref);
       }
+      if (el.appFaviconPng48 && el.appFaviconPng48.getAttribute("href") !== png48Href) {
+        el.appFaviconPng48.setAttribute("href", png48Href);
+      }
+      if (el.appFaviconIco && el.appFaviconIco.getAttribute("href") !== icoHref) {
+        el.appFaviconIco.setAttribute("href", icoHref);
+      }
     }
     if (state.lastWindowThemeSent !== t) {
       state.lastWindowThemeSent = t;
+      const seq = (state.windowThemeSeq += 1);
       const appTitle = (document.title || "투위치").trim() || "투위치";
       apiFetch("/api/window/theme", {
         method: "POST",
         body: { theme: t, app_title: appTitle },
-      }).catch(() => {});
+      })
+        .then((data) => {
+          if (!notify) return;
+          if (seq !== state.windowThemeSeq || state.lastWindowThemeSent !== t) return;
+          if (data && data.titlebar_restart_required === true) {
+            showToast("맨 위 제목 표시줄 색은 투위치를 껐다 켜면 반영돼요.", "info");
+          }
+        })
+        .catch(() => {});
     }
   }
 
@@ -1151,7 +1172,7 @@
       refreshAllSpeakerColors();
       renderAvatarPanel();
     }
-    syncThemeChrome(state.theme);
+    syncThemeChrome(state.theme, { notify: Boolean(opts.notifyTheme) });
 
     if (persistLocal) {
       writeStorage(LS_KEYS.theme, state.theme);
@@ -6914,11 +6935,11 @@
     });
 
     el.themeSelect.addEventListener("change", () => {
-      updateDisplayPref({ theme: el.themeSelect.value });
+      updateDisplayPref({ theme: el.themeSelect.value }, { notifyTheme: true });
     });
     document.querySelectorAll(".swatch-btn[data-theme-pick]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        updateDisplayPref({ theme: btn.dataset.themePick });
+        updateDisplayPref({ theme: btn.dataset.themePick }, { notifyTheme: true });
       });
     });
     document.querySelectorAll('input[name="chatStyle"]').forEach((radio) => {

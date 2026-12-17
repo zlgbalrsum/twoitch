@@ -28,6 +28,9 @@ DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_CAPTION_COLOR = 35
 DWMWA_TEXT_COLOR = 36
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
 
 _BROWSER_CLASSES = ("Chrome_WidgetWin", "MozillaWindowClass")
 _VALID_ASPECTS = ("native", "16:9", "fill")
@@ -131,6 +134,36 @@ class _Win32Api:
         u.GetAncestor.restype = wintypes.HWND
         u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
         u.GetWindow.restype = wintypes.HWND
+        try:
+            u.GetDpiForWindow.argtypes = [wintypes.HWND]
+            u.GetDpiForWindow.restype = wintypes.UINT
+        except Exception:
+            pass
+        try:
+            u.CreateIconFromResourceEx.argtypes = [
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            u.CreateIconFromResourceEx.restype = ctypes.c_void_p
+            u.DestroyIcon.argtypes = [ctypes.c_void_p]
+            u.DestroyIcon.restype = wintypes.BOOL
+            u.SendMessageTimeoutW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            u.SendMessageTimeoutW.restype = ctypes.c_size_t
+        except Exception:
+            pass
         self._user32 = u
         return u
 
@@ -209,6 +242,62 @@ class _Win32Api:
         except Exception:
             return False
 
+    def get_dpi_for_window(self, hwnd: int) -> int:
+        if not hwnd:
+            return 96
+        try:
+            fn = getattr(self._u(), "GetDpiForWindow", None)
+            if fn is None:
+                return 96
+            dpi = int(fn(int(hwnd)) or 0)
+            return dpi if dpi > 0 else 96
+        except Exception:
+            return 96
+
+    def create_icon_from_png(self, png_bytes: bytes, width: int, height: int) -> int:
+        if not png_bytes or width <= 0 or height <= 0:
+            return 0
+        try:
+            buf = ctypes.create_string_buffer(png_bytes, len(png_bytes))
+            hicon = self._u().CreateIconFromResourceEx(
+                buf,
+                len(png_bytes),
+                True,
+                0x00030000,
+                int(width),
+                int(height),
+                0,
+            )
+            return int(hicon or 0)
+        except Exception:
+            return 0
+
+    def send_set_icon(self, hwnd: int, icon_type: int, hicon: int) -> bool:
+        if not hwnd or not hicon:
+            return False
+        try:
+            res = ctypes.c_size_t(0)
+            ok = self._u().SendMessageTimeoutW(
+                int(hwnd),
+                WM_SETICON,
+                int(icon_type),
+                ctypes.c_void_p(int(hicon)),
+                0x0002,
+                500,
+                ctypes.byref(res),
+            )
+            return bool(ok)
+        except Exception:
+            return False
+
+    def destroy_icon(self, hicon: int) -> bool:
+        if not hicon:
+            return False
+        try:
+            return bool(self._u().DestroyIcon(ctypes.c_void_p(int(hicon))))
+        except Exception:
+            return False
+
     def show_window(self, hwnd: int, cmd: int) -> bool:
         return bool(self._u().ShowWindow(int(hwnd), int(cmd)))
 
@@ -283,6 +372,22 @@ def _parse_rect_css(rect_css: Any) -> tuple[float, float, float, float] | None:
     return left, top, width, height
 
 
+def _icon_sizes_for_dpi(dpi: int) -> tuple[int, int]:
+    """창 DPI에 맞는 네이티브 (ICON_BIG, ICON_SMALL) 픽셀 크기를 반환합니다."""
+    d = max(96, int(dpi or 96))
+    if d <= 108:
+        return 32, 16
+    if d <= 132:
+        return 40, 20
+    if d <= 168:
+        return 48, 24
+    if d <= 216:
+        return 64, 32
+    if d <= 312:
+        return 96, 48
+    return 128, 64
+
+
 class WindowDocker:
     """앱 창 빈 프레임 위에 외부 게임 창을 1px 정확도로 겹쳐 올리는 관리자."""
 
@@ -303,6 +408,8 @@ class WindowDocker:
         self._last_error: str = ""
         self._last_reason: str = "never_enabled"
         self._owner_client_id: str = ""
+        self._big_hicon: int = 0
+        self._small_hicon: int = 0
         self._atexit_registered = False
         if self._is_windows():
             self._atexit_registered = True
@@ -869,6 +976,22 @@ class WindowDocker:
             except Exception:
                 pass
 
+    def _destroy_cached_icons(self) -> None:
+        with self._lock:
+            old_big = self._big_hicon
+            old_small = self._small_hicon
+            self._big_hicon = 0
+            self._small_hicon = 0
+        destroy_fn = getattr(self._api, "destroy_icon", None) if self._api is not None else None
+        if not callable(destroy_fn):
+            return
+        for hicon in (old_big, old_small):
+            if hicon:
+                try:
+                    destroy_fn(hicon)
+                except Exception:
+                    pass
+
     def apply_window_theme(
         self,
         theme: str,
@@ -876,8 +999,9 @@ class WindowDocker:
         dark: bool = True,
         caption_hex: str = "",
         text_hex: str = "",
+        icon_provider: Any = None,
     ) -> bool:
-        """Windows 11(및 일부 Windows 10) 앱 창의 제목표시줄 다크 모드와 색상을 동기화합니다."""
+        """Windows 11(및 일부 Windows 10) 앱 창의 제목표시줄 색상과 네이티브 DPI 아이콘을 동기화합니다."""
         _ = theme
         if not self._is_windows():
             return False
@@ -891,27 +1015,65 @@ class WindowDocker:
             hwnd = self.find_app_window(title_hint=title_hint)
         if not hwnd:
             return False
-        setter = getattr(self._api, "set_dwm_attribute", None)
-        if not callable(setter):
-            return False
         applied = False
-        try:
-            if setter(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1 if dark else 0, unsigned=False):
-                applied = True
-        except Exception:
-            pass
-        if caption_hex:
+        setter = getattr(self._api, "set_dwm_attribute", None)
+        if callable(setter):
             try:
-                if setter(hwnd, DWMWA_CAPTION_COLOR, _hex_to_colorref(caption_hex), unsigned=True):
+                if setter(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1 if dark else 0, unsigned=False):
                     applied = True
             except Exception:
                 pass
-        if text_hex:
-            try:
-                if setter(hwnd, DWMWA_TEXT_COLOR, _hex_to_colorref(text_hex), unsigned=True):
-                    applied = True
-            except Exception:
-                pass
+            if caption_hex:
+                try:
+                    if setter(hwnd, DWMWA_CAPTION_COLOR, _hex_to_colorref(caption_hex), unsigned=True):
+                        applied = True
+                except Exception:
+                    pass
+            if text_hex:
+                try:
+                    if setter(hwnd, DWMWA_TEXT_COLOR, _hex_to_colorref(text_hex), unsigned=True):
+                        applied = True
+                except Exception:
+                    pass
+        if callable(icon_provider):
+            create_fn = getattr(self._api, "create_icon_from_png", None)
+            send_fn = getattr(self._api, "send_set_icon", None)
+            destroy_fn = getattr(self._api, "destroy_icon", None)
+            get_dpi_fn = getattr(self._api, "get_dpi_for_window", None)
+            if callable(create_fn) and callable(send_fn):
+                try:
+                    dpi = int(get_dpi_fn(hwnd) or 96) if callable(get_dpi_fn) else 96
+                except Exception:
+                    dpi = 96
+                big_sz, small_sz = _icon_sizes_for_dpi(dpi)
+                for attr_name, icon_type, sz in (
+                    ("_big_hicon", ICON_BIG, big_sz),
+                    ("_small_hicon", ICON_SMALL, small_sz),
+                ):
+                    try:
+                        png_data = icon_provider(sz)
+                        if not png_data:
+                            continue
+                        new_hicon = int(create_fn(png_data, sz, sz) or 0)
+                        if not new_hicon:
+                            continue
+                        if send_fn(hwnd, icon_type, new_hicon):
+                            with self._lock:
+                                old_hicon = int(getattr(self, attr_name) or 0)
+                                setattr(self, attr_name, new_hicon)
+                            if old_hicon and old_hicon != new_hicon and callable(destroy_fn):
+                                try:
+                                    destroy_fn(old_hicon)
+                                except Exception:
+                                    pass
+                            applied = True
+                        elif callable(destroy_fn):
+                            try:
+                                destroy_fn(new_hicon)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
         return applied
 
     def shutdown(self) -> None:
@@ -919,3 +1081,4 @@ class WindowDocker:
             self.disable()
         except Exception:
             pass
+        self._destroy_cached_icons()
