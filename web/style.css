@@ -43,16 +43,22 @@ html[data-theme="default"] {
   --seg-active-bg: #2a3044;
   --seg-active-text: #eef2fa;
   --seg-active-border: #46506e;
-  --topbar-bg: rgba(23, 26, 35, 0.92);
-  --topbar-border: #2a3042;
-  --topbar-text: #e9ecf2;
-  --topbar-btn-bg: #202432;
-  --topbar-btn-hover: #292f42;
-  --topbar-btn-border: #333b52;
-  --topbar-btn-text: #e9ecf2;
-  --topbar-pill-bg: #202432;
-  --topbar-pill-border: #2f364b;
-  --topbar-pill-text: #c2cadb;
+  --topbar-bg: linear-gradient(180deg, #16161c 0%, #101014 100%);
+  --topbar-border: #2a2c38;
+  --topbar-text: #efeff1;
+  --topbar-btn-bg: #1e202a;
+  --topbar-btn-hover: #282b38;
+  --topbar-btn-border: #35394a;
+  --topbar-btn-text: #efeff1;
+  --topbar-pill-bg: #1b1d26;
+  --topbar-pill-border: #303444;
+  --topbar-pill-text: #c9cdd8;
+  --brand-bg: #3b2d66;
+  --brand-fg: #f3efff;
+  --brand-dot: #a970ff;
+  --brand-dot-ring: #121216;
+  --brand-border: rgba(169, 112, 255, 0.36);
+  --brand-sub: #a9adbc;
   --user-bubble-bg: #212c52;
   --user-bubble-border: #4a63bd;
   --user-bubble-text: #f2f5ff;
@@ -129,16 +135,22 @@ html[data-theme="folklore"] {
   --seg-active-bg: #6e0708;
   --seg-active-text: #fff4ea;
   --seg-active-border: #c41d21;
-  --topbar-bg: #5d0708;
-  --topbar-border: #b8181b;
-  --topbar-text: #fff4ea;
-  --topbar-btn-bg: #260607;
-  --topbar-btn-hover: #38090b;
-  --topbar-btn-border: #a81518;
-  --topbar-btn-text: #fff1e5;
-  --topbar-pill-bg: #230506;
-  --topbar-pill-border: #991316;
-  --topbar-pill-text: #f7e4d6;
+  --topbar-bg: linear-gradient(180deg, #21080b 0%, #170507 100%);
+  --topbar-border: #591820;
+  --topbar-text: #f5e9ea;
+  --topbar-btn-bg: #2a0c10;
+  --topbar-btn-hover: #3b1217;
+  --topbar-btn-border: #6e202a;
+  --topbar-btn-text: #f5e9ea;
+  --topbar-pill-bg: #24090d;
+  --topbar-pill-border: #5e1a23;
+  --topbar-pill-text: #e8d3d5;
+  --brand-bg: #5c141c;
+  --brand-fg: #f7e8ea;
+  --brand-dot: #ff4d5a;
+  --brand-dot-ring: #1c0709;
+  --brand-border: rgba(255, 130, 142, 0.36);
+  --brand-sub: #d2a9ad;
   --user-bubble-bg: #280c0f;
   --user-bubble-border: #9c1417;
   --user-bubble-text: #f7ece0;
@@ -200,16 +212,22 @@ html[data-theme="halo_light"] {
   --seg-active-bg: #112a4a;
   --seg-active-text: #ffffff;
   --seg-active-border: #0a1b30;
-  --topbar-bg: #0f1f36;
-  --topbar-border: #1e3554;
-  --topbar-text: #f3f6fb;
-  --topbar-btn-bg: #1a2f4d;
-  --topbar-btn-hover: #243f66;
-  --topbar-btn-border: #365682;
-  --topbar-btn-text: #f3f6fb;
-  --topbar-pill-bg: #162944;
-  --topbar-pill-border: #2f4c73;
-  --topbar-pill-text: #dce7f5;
+  --topbar-bg: linear-gradient(180deg, #f5f2ec 0%, #ece8df 100%);
+  --topbar-border: #d2ccc0;
+  --topbar-text: #1f2430;
+  --topbar-btn-bg: #fbf9f5;
+  --topbar-btn-hover: #eae5da;
+  --topbar-btn-border: #c5beb0;
+  --topbar-btn-text: #1f2430;
+  --topbar-pill-bg: #e7e2d7;
+  --topbar-pill-border: #c9c2b4;
+  --topbar-pill-text: #2a3140;
+  --brand-bg: #233044;
+  --brand-fg: #f8f6f1;
+  --brand-dot: #c2410c;
+  --brand-dot-ring: #f2efe8;
+  --brand-border: rgba(35, 48, 68, 0.28);
+  --brand-sub: #4f596b;
   --user-bubble-bg: #e3eef9;
   --user-bubble-border: #7ca7d1;
   --user-bubble-text: #11253d;
@@ -223,8 +241,8 @@ html[data-theme="halo_light"] {
   --shadow-soft: 0 8px 22px rgba(17, 29, 49, 0.14);
   --scroll-thumb: #b4c0cf;
   --scroll-thumb-hover: #8d9eb3;
-  --kbd-bg: rgba(0, 0, 0, 0.28);
-  --kbd-border: rgba(255, 255, 255, 0.25);
+  --kbd-bg: rgba(0, 0, 0, 0.08);
+  --kbd-border: rgba(0, 0, 0, 0.18);
   --success: #116b60;
   --success-bg: #e2f3ef;
   --success-border: #69b8aa;
@@ -272,16 +290,22 @@ html[data-theme="halo_dark"] {
   --seg-active-bg: #92bceb;
   --seg-active-text: #111d31;
   --seg-active-border: #b4d2f4;
-  --topbar-bg: #0f1828;
-  --topbar-border: #25354f;
-  --topbar-text: #ebe9e5;
-  --topbar-btn-bg: #182336;
-  --topbar-btn-hover: #213049;
-  --topbar-btn-border: #2f4363;
-  --topbar-btn-text: #ebe9e5;
-  --topbar-pill-bg: #162033;
-  --topbar-pill-border: #2c3e5c;
-  --topbar-pill-text: #cbd5e6;
+  --topbar-bg: linear-gradient(180deg, #131d35 0%, #0d1425 100%);
+  --topbar-border: #253654;
+  --topbar-text: #e2e8f0;
+  --topbar-btn-bg: #18243c;
+  --topbar-btn-hover: #213252;
+  --topbar-btn-border: #304569;
+  --topbar-btn-text: #e2e8f0;
+  --topbar-pill-bg: #152036;
+  --topbar-pill-border: #2c4061;
+  --topbar-pill-text: #cbd5e1;
+  --brand-bg: #1e3a5f;
+  --brand-fg: #e0f2fe;
+  --brand-dot: #38bdf8;
+  --brand-dot-ring: #0f172a;
+  --brand-border: rgba(56, 189, 248, 0.34);
+  --brand-sub: #94a3b8;
   --user-bubble-bg: #152840;
   --user-bubble-border: #2e6799;
   --user-bubble-text: #f0f4fa;
@@ -341,16 +365,22 @@ html[data-theme="light"] {
   --seg-active-bg: #ffffff;
   --seg-active-text: #151a23;
   --seg-active-border: #aeb9cb;
-  --topbar-bg: rgba(255, 255, 255, 0.96);
-  --topbar-border: #ccd3df;
-  --topbar-text: #151a23;
-  --topbar-btn-bg: #f3f5f9;
-  --topbar-btn-hover: #e5e9f1;
-  --topbar-btn-border: #c5cddb;
-  --topbar-btn-text: #151a23;
-  --topbar-pill-bg: #eef1f6;
-  --topbar-pill-border: #cdd4e0;
-  --topbar-pill-text: #2e3746;
+  --topbar-bg: linear-gradient(180deg, #fafbfc 0%, #f1f3f6 100%);
+  --topbar-border: #d2d6df;
+  --topbar-text: #18181b;
+  --topbar-btn-bg: #ffffff;
+  --topbar-btn-hover: #eaedf2;
+  --topbar-btn-border: #c4cad6;
+  --topbar-btn-text: #18181b;
+  --topbar-pill-bg: #eceff4;
+  --topbar-pill-border: #cbd1dc;
+  --topbar-pill-text: #27272a;
+  --brand-bg: #27272a;
+  --brand-fg: #ffffff;
+  --brand-dot: #772ce8;
+  --brand-dot-ring: #f6f7f9;
+  --brand-border: rgba(39, 39, 42, 0.25);
+  --brand-sub: #52525b;
   --user-bubble-bg: #e6edff;
   --user-bubble-border: #9ab2f2;
   --user-bubble-text: #14224a;
@@ -614,8 +644,8 @@ html[data-theme="halo_dark"] body {
 }
 
 html[data-theme="folklore"] .topbar {
-  border-bottom: 1px solid #b8181b;
-  box-shadow: 0 2px 0 #1f0404, 0 3px 0 #7a0c0e;
+  border-bottom: 1px solid #591820;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 190, 195, 0.06);
 }
 
 html[data-theme="halo_light"] .topbar::after,
@@ -643,37 +673,66 @@ html[data-theme="halo_dark"] .topbar::after {
   flex-shrink: 0;
 }
 
-.brand {
-  display: flex;
+.brand,
+.brand-wrap {
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
-.brand-mark {
-  width: 10px;
-  height: 10px;
-  border-radius: 3px;
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-  flex: 0 0 auto;
+.brand-logo {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  display: block;
+  overflow: visible;
 }
 
-html[data-theme="folklore"] .brand-mark {
-  width: 8px;
-  height: 8px;
-  border-radius: 0;
-  background: #fff2e6;
-  box-shadow: none;
+.brand-logo-bg {
+  fill: var(--brand-bg);
+  stroke: var(--brand-border);
+  stroke-width: 1.2;
+  transition: fill 0.18s ease, stroke 0.18s ease;
 }
 
-html[data-theme="halo_light"] .brand-mark,
-html[data-theme="halo_dark"] .brand-mark {
-  width: 10px;
-  height: 10px;
-  border-radius: 2px;
-  background: linear-gradient(90deg, var(--tone-a) 0 50%, var(--tone-b) 50% 100%);
-  box-shadow: 0 0 0 2px rgba(146, 188, 235, 0.2);
+.brand-logo-play {
+  fill: var(--brand-fg);
+  transition: fill 0.18s ease;
+}
+
+.brand-live-dot {
+  fill: var(--brand-dot);
+  stroke: var(--brand-dot-ring, #121216);
+  stroke-width: 1.6;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: fill 0.18s ease, filter 0.18s ease;
+}
+
+.brand-logo.is-live .brand-live-dot {
+  fill: #ef4444;
+  filter: drop-shadow(0 0 3.5px rgba(239, 68, 68, 0.85));
+  animation: brandLivePulse 1.6s ease-in-out infinite;
+}
+
+@keyframes brandLivePulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.16);
+  }
+}
+
+.brand-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
 }
 
 .brand-title {
@@ -681,12 +740,23 @@ html[data-theme="halo_dark"] .brand-mark {
   font-size: 14.5px;
   font-weight: 800;
   letter-spacing: -0.02em;
+  line-height: 1.1;
   white-space: nowrap;
   color: var(--topbar-text);
 }
 
+.brand-sub {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--brand-sub);
+  user-select: none;
+}
+
 html[data-theme="folklore"] .brand-title {
-  text-shadow: -1px 0 rgba(255, 88, 88, 0.72), 1px 0 rgba(86, 210, 224, 0.56);
+  text-shadow: 0 0 10px rgba(255, 77, 90, 0.18);
 }
 
 .status-pill {
@@ -910,16 +980,6 @@ html[data-theme="halo_dark"] .topbar .btn-primary {
   background: var(--warn-bg) !important;
   border-color: var(--warn-border) !important;
   color: var(--warn-text) !important;
-}
-
-html[data-theme="halo_light"] .topbar .btn-warn-active {
-  background: #3d2a0d !important;
-  border-color: #d69c3a !important;
-  color: #fce2ae !important;
-}
-
-html[data-theme="halo_light"] .topbar .status-pill[data-status="busy"] .status-dot {
-  background: #7ab8ff;
 }
 
 .btn-ghost {
@@ -4062,6 +4122,12 @@ html[data-theme="folklore"] .msg-system-pill {
 
   .composer {
     padding: 7px 12px 10px;
+  }
+}
+
+@media (max-width: 600px) {
+  .brand-sub {
+    display: none;
   }
 }
 

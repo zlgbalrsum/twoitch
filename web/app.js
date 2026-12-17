@@ -65,6 +65,13 @@
   const STICKER_FILTER_MIN_COUNT = 6;
   const STICKER_DELETE_CONFIRM_MS = 2000;
   const VALID_THEMES = new Set(["folklore", "halo_light", "halo_dark", "light", "default"]);
+  const THEME_BRAND_COLORS = {
+    folklore: "#1c0709",
+    halo_dark: "#0f172a",
+    halo_light: "#f2efe8",
+    default: "#121216",
+    light: "#f6f7f9",
+  };
   const VALID_FONT_SIZES = new Set(["sm", "md", "lg", "xl"]);
   const VALID_DENSITIES = new Set(["compact", "normal"]);
   const VALID_CHAT_STYLES = new Set(["bubble", "vn", "stream"]);
@@ -132,6 +139,10 @@
 
   const el = {
     app: $("app"),
+    brandLogo: $("brandLogo"),
+    themeColorMeta: $("themeColorMeta"),
+    appFaviconSvg: $("appFaviconSvg"),
+    appFaviconPng: $("appFaviconPng"),
     statusPill: $("statusPill"),
     statusText: $("statusText"),
     counterBadge: $("counterBadge"),
@@ -527,6 +538,8 @@
     dockRetrySeq: 0,
     dockUnloadSent: false,
     pilotStopUnloadSent: false,
+    lastChromeTheme: "",
+    lastWindowThemeSent: "",
     resizingStage: false,
     stageObserver: null,
     cardsDir: "",
@@ -655,6 +668,40 @@
       h = (h * 31 + s.charCodeAt(i)) | 0;
     }
     return Math.abs(h);
+  }
+
+  function syncThemeChrome(theme) {
+    const t = normalizeTheme(theme) || "folklore";
+    const caption = THEME_BRAND_COLORS[t] || THEME_BRAND_COLORS.folklore;
+    if (el.themeColorMeta && el.themeColorMeta.getAttribute("content") !== caption) {
+      el.themeColorMeta.setAttribute("content", caption);
+    }
+    if (state.lastChromeTheme !== t) {
+      state.lastChromeTheme = t;
+      const q = encodeURIComponent(t);
+      const svgHref = `/favicon.svg?theme=${q}`;
+      const pngHref = `/favicon.png?theme=${q}`;
+      if (el.appFaviconSvg && el.appFaviconSvg.getAttribute("href") !== svgHref) {
+        el.appFaviconSvg.setAttribute("href", svgHref);
+      }
+      if (el.appFaviconPng && el.appFaviconPng.getAttribute("href") !== pngHref) {
+        el.appFaviconPng.setAttribute("href", pngHref);
+      }
+    }
+    if (state.lastWindowThemeSent !== t) {
+      state.lastWindowThemeSent = t;
+      const appTitle = (document.title || "투위치").trim() || "투위치";
+      apiFetch("/api/window/theme", {
+        method: "POST",
+        body: { theme: t, app_title: appTitle },
+      }).catch(() => {});
+    }
+  }
+
+  function syncBrandLiveState() {
+    if (!el.brandLogo) return;
+    const isLive = Boolean(state.running || (state.pilot && state.pilot.auto_running));
+    el.brandLogo.classList.toggle("is-live", isLive);
   }
 
   function isLightTheme(theme) {
@@ -1104,6 +1151,7 @@
       refreshAllSpeakerColors();
       renderAvatarPanel();
     }
+    syncThemeChrome(state.theme);
 
     if (persistLocal) {
       writeStorage(LS_KEYS.theme, state.theme);
@@ -1581,6 +1629,7 @@
 
     el.counterBadge.textContent = `전송 ${state.sentCount} / ${state.maxCalls}`;
     el.counterBadge.classList.toggle("is-limit", state.maxCalls > 0 && state.sentCount >= state.maxCalls);
+    syncBrandLiveState();
 
     el.btnStart.disabled = state.running;
     el.btnStop.disabled = !state.running;
@@ -4911,6 +4960,7 @@
     }
 
     renderPilotTargetDot();
+    syncBrandLiveState();
   }
 
   function applyPilotConfig(cfg, opts = {}) {

@@ -4,6 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>투위치</title>
+  <meta id="themeColorMeta" name="theme-color" content="#1c0709">
+  <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="/favicon.svg?theme=folklore">
+  <link id="appFaviconPng" rel="icon" type="image/png" sizes="64x64" href="/favicon.png?theme=folklore">
+  <link id="appFaviconIco" rel="shortcut icon" href="/favicon.ico">
   <script>
     (function () {
       try {
@@ -21,6 +25,16 @@
         var tr = parseInt(localStorage.getItem("gb_theater_ratio") || "", 10);
         if (t === "office") t = "halo_dark";
         if (t === "folklore" || t === "halo_light" || t === "halo_dark" || t === "light" || t === "default") r.dataset.theme = t;
+        var activeTheme = r.dataset.theme || "folklore";
+        var caps = { folklore: "#1c0709", halo_dark: "#0f172a", halo_light: "#f2efe8", default: "#121216", light: "#f6f7f9" };
+        var mc = document.getElementById("themeColorMeta");
+        if (mc && caps[activeTheme]) mc.setAttribute("content", caps[activeTheme]);
+        if (activeTheme !== "folklore") {
+          var fs = document.getElementById("appFaviconSvg");
+          var fp = document.getElementById("appFaviconPng");
+          if (fs) fs.setAttribute("href", "/favicon.svg?theme=" + encodeURIComponent(activeTheme));
+          if (fp) fp.setAttribute("href", "/favicon.png?theme=" + encodeURIComponent(activeTheme));
+        }
         if (f === "sm" || f === "md" || f === "lg" || f === "xl") r.dataset.fontSize = f;
         if (d === "compact" || d === "normal") r.dataset.density = d;
         if (cs === "bubble" || cs === "vn" || cs === "stream") r.dataset.chatStyle = cs;
@@ -48,9 +62,16 @@
   <div class="app" id="app" data-sidebar="open">
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <h1 class="brand-title">투위치</h1>
+        <div class="brand brand-wrap">
+          <svg class="brand-logo" id="brandLogo" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+            <path class="brand-logo-bg" d="M7 4h14a3.5 3.5 0 0 1 3.5 3.5v10A3.5 3.5 0 0 1 21 21h-8.2l-3.9 3.3a0.75 0.75 0 0 1-1.24-0.57V21H7a3.5 3.5 0 0 1-3.5-3.5v-10A3.5 3.5 0 0 1 7 4Z"></path>
+            <polygon class="brand-logo-play" points="11.4,8.9 18.3,12.5 11.4,16.1"></polygon>
+            <circle class="brand-live-dot" cx="22.4" cy="5.8" r="3.1"></circle>
+          </svg>
+          <div class="brand-text">
+            <h1 class="brand-title">투위치</h1>
+            <span class="brand-sub" aria-hidden="true">TWOITCH</span>
+          </div>
         </div>
         <div class="status-pill" id="statusPill" data-status="idle" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>

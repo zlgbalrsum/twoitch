@@ -16,11 +16,12 @@ import queue
 import re
 import socket
 import tempfile
+import threading
 import time
 from typing import Any
 import urllib.parse
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 try:
     import winreg
@@ -64,6 +65,140 @@ _STICKER_MIME = {
     ".jpeg": "image/jpeg",
 }
 SSE_PING_INTERVAL = 15.0
+
+THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
+    "folklore": {
+        "dark": True,
+        "caption": "#1c0709",
+        "text": "#f5e9ea",
+        "icon_bg": "#5c141c",
+        "icon_fg": "#f7e8ea",
+        "dot": "#ff4d5a",
+        "border": "#8a2430",
+    },
+    "halo_dark": {
+        "dark": True,
+        "caption": "#0f172a",
+        "text": "#e2e8f0",
+        "icon_bg": "#1e3a5f",
+        "icon_fg": "#e0f2fe",
+        "dot": "#38bdf8",
+        "border": "#335c8a",
+    },
+    "halo_light": {
+        "dark": False,
+        "caption": "#f2efe8",
+        "text": "#1f2430",
+        "icon_bg": "#233044",
+        "icon_fg": "#f8f6f1",
+        "dot": "#c2410c",
+        "border": "#3b4c66",
+    },
+    "default": {
+        "dark": True,
+        "caption": "#121216",
+        "text": "#efeff1",
+        "icon_bg": "#3b2d66",
+        "icon_fg": "#f3efff",
+        "dot": "#a970ff",
+        "border": "#604aa3",
+    },
+    "light": {
+        "dark": False,
+        "caption": "#f6f7f9",
+        "text": "#18181b",
+        "icon_bg": "#27272a",
+        "icon_fg": "#ffffff",
+        "dot": "#772ce8",
+        "border": "#3f3f46",
+    },
+}
+_FAVICON_CACHE_LOCK = threading.Lock()
+_FAVICON_CACHE: dict[tuple[str, str], bytes] = {}
+
+
+def _normalize_theme_key(raw: Any) -> str:
+    key = str(raw or "").strip().lower()
+    if key == "office":
+        return "halo_dark"
+    if key in THEME_CHROME_PALETTE:
+        return key
+    return "folklore"
+
+
+def _render_favicon_svg(theme: str) -> bytes:
+    pal = THEME_CHROME_PALETTE[_normalize_theme_key(theme)]
+    bg = pal["icon_bg"]
+    fg = pal["icon_fg"]
+    dot = pal["dot"]
+    border = pal["border"]
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+        f'<path d="M 19 8 H 45 A 13 13 0 0 1 58 21 V 37 A 13 13 0 0 1 45 50 '
+        f'H 26 L 14.2 57.2 Q 12 58.4 13 56 L 15.8 49.6 A 13 13 0 0 1 6 37 V 21 '
+        f'A 13 13 0 0 1 19 8 Z" fill="{bg}" stroke="{border}" stroke-width="2.5" stroke-linejoin="round"/>'
+        f'<polygon points="26,20.5 41.5,29 26,37.5" fill="{fg}" stroke="{fg}" stroke-width="2.2" stroke-linejoin="round"/>'
+        f'<circle cx="52" cy="13" r="7.4" fill="{bg}"/>'
+        f'<circle cx="52" cy="13" r="5" fill="{dot}"/>'
+        "</svg>"
+    )
+    return svg.encode("utf-8")
+
+
+def _render_favicon_master_image(theme: str) -> Image.Image:
+    pal = THEME_CHROME_PALETTE[_normalize_theme_key(theme)]
+    bg = str(pal["icon_bg"])
+    fg = str(pal["icon_fg"])
+    dot = str(pal["dot"])
+    border = str(pal["border"])
+    img = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    # 둥근 방송 말풍선 테두리 (4x 슈퍼샘플링)
+    draw.rounded_rectangle((19, 27, 237, 205), radius=57, fill=border)
+    draw.polygon([(108, 200), (49, 232), (61, 196)], fill=border)
+    draw.ellipse((46, 224, 56, 234), fill=border)
+    # 말풍선 내부 채움
+    draw.rounded_rectangle((24, 32, 232, 200), radius=52, fill=bg)
+    draw.polygon([(104, 198), (52, 226), (64, 195)], fill=bg)
+    # 중앙 약간 오른쪽 재생 삼각형
+    tri = [(104, 82), (166, 116), (104, 150)]
+    draw.polygon(tri, fill=fg)
+    for px, py in tri:
+        draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=fg)
+    # 우측 상단 LIVE 점 (icon_bg 얇은 링으로 분리)
+    draw.ellipse((178, 22, 238, 82), fill=bg)
+    draw.ellipse((188, 32, 228, 72), fill=dot)
+    return img
+
+
+def _get_favicon_bytes(kind: str, theme: str) -> bytes | None:
+    norm = _normalize_theme_key(theme)
+    cache_key = (kind, norm)
+    with _FAVICON_CACHE_LOCK:
+        cached = _FAVICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        if kind == "svg":
+            data = _render_favicon_svg(norm)
+        elif kind == "png":
+            master = _render_favicon_master_image(norm)
+            resized = master.resize((64, 64), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            resized.save(buf, format="PNG", optimize=True)
+            data = buf.getvalue()
+        elif kind == "ico":
+            master = _render_favicon_master_image(norm)
+            buf = io.BytesIO()
+            master.save(buf, format="ICO", sizes=[(16, 16), (32, 32)])
+            data = buf.getvalue()
+        else:
+            return None
+    except Exception:
+        return None
+    with _FAVICON_CACHE_LOCK:
+        _FAVICON_CACHE[cache_key] = data
+    return data
 
 _SAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _FONT_TYPE_SUFFIX_RE = re.compile(r"\s*\((?:TrueType|OpenType|All\s*res|Type\s*1|Bitmap)\)\s*$", re.IGNORECASE)
@@ -560,7 +695,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._check_host():
             return
-        path = urllib.parse.urlsplit(self.path).path
+        parsed_url = urllib.parse.urlsplit(self.path)
+        path = parsed_url.path
         try:
             if path in _STATIC_FILES:
                 fname, ctype = _STATIC_FILES[path]
@@ -575,11 +711,32 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_bytes(target.read_bytes(), ctype, status=HTTPStatus.OK, cache_control="no-cache")
                 return
 
-            if path == "/favicon.ico":
-                self.send_response(int(HTTPStatus.NO_CONTENT))
-                self.send_header("Content-Length", "0")
-                self.send_header("Cache-Control", "public, max-age=86400")
-                self.end_headers()
+            if path in ("/favicon.svg", "/favicon.png", "/favicon.ico"):
+                qs = urllib.parse.parse_qs(parsed_url.query)
+                q_theme = (qs.get("theme") or [None])[0]
+                has_q_theme = q_theme is not None and bool(str(q_theme).strip())
+                raw_theme = q_theme if has_q_theme else self.server.config_store.get_config().get("theme")
+                norm_theme = _normalize_theme_key(raw_theme)
+                if path == "/favicon.svg":
+                    data = _get_favicon_bytes("svg", norm_theme)
+                    ctype = "image/svg+xml; charset=utf-8"
+                    cc = "public, max-age=300" if has_q_theme else "no-cache"
+                elif path == "/favicon.png":
+                    data = _get_favicon_bytes("png", norm_theme)
+                    ctype = "image/png"
+                    cc = "public, max-age=300" if has_q_theme else "no-cache"
+                else:
+                    data = _get_favicon_bytes("ico", norm_theme)
+                    ctype = "image/x-icon"
+                    cc = "no-cache"
+                if data is None:
+                    self.send_response(int(HTTPStatus.NO_CONTENT))
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    return
+                self._send_bytes(data, ctype, status=HTTPStatus.OK, cache_control=cc)
                 return
 
             if path == "/custom-theme.css":
@@ -1052,6 +1209,26 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     client_id=client_id,
                 )
                 self._send_json(res)
+                return
+
+            if path == "/api/window/theme":
+                body = self._read_json()
+                raw_theme = body.get("theme")
+                if raw_theme is None or not str(raw_theme).strip():
+                    raw_theme = self.server.config_store.get_config().get("theme")
+                norm_theme = _normalize_theme_key(raw_theme)
+                app_title = str(body.get("app_title") or "투위치").strip()[:120] or "투위치"
+                pal = THEME_CHROME_PALETTE[norm_theme]
+                applied = bool(
+                    self.server.docker.apply_window_theme(
+                        norm_theme,
+                        app_title=app_title,
+                        dark=bool(pal["dark"]),
+                        caption_hex=str(pal["caption"]),
+                        text_hex=str(pal["text"]),
+                    )
+                )
+                self._send_json({"ok": True, "theme": norm_theme, "applied": applied})
                 return
 
             if path == "/api/pilot/step":

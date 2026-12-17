@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 import webbrowser
 
 from app.config import ConfigStore
@@ -23,6 +24,17 @@ from app.hotkeys import HotkeyManager
 from app.server import DEFAULT_PORT, create_server
 
 SPI_GETWORKAREA = 0x0030
+_MONITOR_DEFAULTTOPRIMARY = 1
+_MDT_EFFECTIVE_DPI = 0
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_SHOWWINDOW = 0x0040
+_MIN_VISIBLE_OVERLAP_PX = 200
+_DPI_AWARE: bool = False
 
 
 class _RECT(ctypes.Structure):
@@ -55,6 +67,198 @@ def _get_work_area() -> tuple[int, int, int, int] | None:
         return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
     except Exception:
         return None
+
+
+def _get_primary_dpi_scale() -> float:
+    """DPI 인식 프로세스에서 기본 모니터 배율(1.0~4.0)을 반환합니다."""
+    if os.name != "nt" or not _DPI_AWARE:
+        return 1.0
+    dpi = 0
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), _MONITOR_DEFAULTTOPRIMARY)
+            if hmon:
+                shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                shcore.GetDpiForMonitor.argtypes = [
+                    wintypes.HMONITOR,
+                    ctypes.c_int,
+                    ctypes.POINTER(wintypes.UINT),
+                    ctypes.POINTER(wintypes.UINT),
+                ]
+                shcore.GetDpiForMonitor.restype = ctypes.c_long
+                dpi_x = wintypes.UINT(0)
+                dpi_y = wintypes.UINT(0)
+                if shcore.GetDpiForMonitor(hmon, _MDT_EFFECTIVE_DPI, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:
+                    dpi = int(dpi_x.value)
+        except Exception:
+            dpi = 0
+        if dpi <= 0:
+            try:
+                user32.GetDpiForSystem.argtypes = []
+                user32.GetDpiForSystem.restype = wintypes.UINT
+                dpi = int(user32.GetDpiForSystem())
+            except Exception:
+                dpi = 0
+    except Exception:
+        return 1.0
+    if dpi <= 0:
+        return 1.0
+    return max(1.0, min(4.0, dpi / 96.0))
+
+
+def _compute_clamp_rect(
+    rect: tuple[int, int, int, int],
+    work: tuple[int, int, int, int],
+    virtual: tuple[int, int, int, int] | None = None,
+    scale: float = 1.0,
+) -> tuple[int, int, int, int] | None:
+    """창이 화면 밖으로 벗어났으면 기본 작업영역 오른쪽 절반의 (x, y, w, h)를, 정상이면 None을 반환합니다."""
+    rl, rt, rr, rb = rect
+    if rr - rl < 50 or rb - rt < 50:
+        return None
+    wl, wt, wr, wb = work
+    if wr <= wl or wb <= wt:
+        return None
+    vl, vt, vr, vb = virtual if (virtual is not None and virtual[2] > virtual[0] and virtual[3] > virtual[1]) else work
+    ov_w = max(0, min(rr, vr) - max(rl, vl))
+    ov_h = max(0, min(rb, vb) - max(rt, vt))
+    if ov_w >= _MIN_VISIBLE_OVERLAP_PX and ov_h >= _MIN_VISIBLE_OVERLAP_PX and vt <= rt < vb:
+        return None
+    eff_scale = max(1.0, min(4.0, float(scale or 1.0)))
+    ww = wr - wl
+    wh = wb - wt
+    min_w = int(round(560 * eff_scale))
+    max_w = int(round(960 * eff_scale))
+    nw = min(ww, max(min(min_w, ww), min(max_w, ww // 2)))
+    margin_y = int(round(20 * eff_scale))
+    min_h = int(round(680 * eff_scale))
+    nh = min(wh, max(min_h, wh - 2 * margin_y))
+    nx = max(wl, wr - nw)
+    ny = wt + margin_y
+    if ny + nh > wb:
+        ny = wt
+        nh = wh
+    return nx, ny, nw, nh
+
+
+def _ensure_app_window_onscreen(
+    title: str = "투위치",
+    timeout_sec: float = 6.0,
+    stop_event: threading.Event | None = None,
+) -> bool:
+    """전용 앱 창이 화면 밖에 열렸을 때만 기본 작업영역 오른쪽 절반 안쪽으로 1회 이동합니다."""
+    if os.name != "nt":
+        return False
+    target_title = str(title or "").strip()
+    if not target_title:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_cb_type, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.IsZoomed.argtypes = [wintypes.HWND]
+        user32.IsZoomed.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+    except Exception:
+        return False
+
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        try:
+            work = _get_work_area()
+            if work is not None:
+                vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+                vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+                vw = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+                vh = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+                virtual = (vx, vy, vx + vw, vy + vh) if (vw > 0 and vh > 0) else work
+                scale = _get_primary_dpi_scale()
+
+                matches: list[tuple[int, tuple[int, int, int, int]]] = []
+
+                def _cb(hwnd: int, _lparam: int) -> bool:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+                        return True
+                    cls_buf = ctypes.create_unicode_buffer(128)
+                    cls_len = user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
+                    if cls_len <= 0 or cls_buf.value != "Chrome_WidgetWin_1":
+                        return True
+                    t_len = user32.GetWindowTextLengthW(hwnd)
+                    if t_len <= 0 or t_len > 256:
+                        return True
+                    t_buf = ctypes.create_unicode_buffer(t_len + 1)
+                    user32.GetWindowTextW(hwnd, t_buf, len(t_buf))
+                    if t_buf.value.strip() != target_title:
+                        return True
+                    rc = _RECT()
+                    if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                        rect = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+                        if rect[2] - rect[0] >= 50 and rect[3] - rect[1] >= 50:
+                            matches.append((int(hwnd), rect))
+                    return True
+
+                cb = enum_cb_type(_cb)
+                user32.EnumWindows(cb, 0)
+                if matches:
+                    moved = False
+                    for hwnd, rect in matches:
+                        target = _compute_clamp_rect(rect, work, virtual, scale=scale)
+                        if target is not None:
+                            nx, ny, nw, nh = target
+                            if user32.SetWindowPos(
+                                hwnd,
+                                0,
+                                nx,
+                                ny,
+                                nw,
+                                nh,
+                                _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+                            ):
+                                moved = True
+                    return moved
+        except Exception:
+            return False
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        wait_s = min(0.25, rem)
+        if stop_event is not None:
+            if stop_event.wait(wait_s):
+                return False
+        else:
+            time.sleep(wait_s)
 
 
 def find_app_browser() -> str | None:
@@ -109,10 +313,20 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False) -> str:
         area = _get_work_area()
         if area is not None:
             left, top, right, bottom = area
-            width = max(560, min(960, (right - left) // 2))
-            height = max(680, bottom - top)
-            x = right - width
-            y = top
+            scale = max(1.0, float(_get_primary_dpi_scale() or 1.0))
+            l_dip = int(round(left / scale))
+            t_dip = int(round(top / scale))
+            r_dip = int(round(right / scale))
+            b_dip = int(round(bottom / scale))
+            avail_w = max(400, r_dip - l_dip)
+            avail_h = max(480, b_dip - t_dip)
+            width = min(avail_w, max(560, min(960, avail_w // 2)))
+            height = min(avail_h, max(680, avail_h - 40))
+            x = max(l_dip, r_dip - width)
+            y = t_dip + 20
+            if y + height > b_dip:
+                y = t_dip
+                height = avail_h
             geom_args = [f"--window-size={width},{height}", f"--window-position={x},{y}"]
         else:
             geom_args = ["--window-size=680,920"]
@@ -148,13 +362,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _enable_dpi_awareness() -> None:
     """Windows 고DPI 환경에서 창 좌표와 캡처 좌표가 어긋나지 않도록 조기 설정합니다."""
+    global _DPI_AWARE
     if os.name != "nt":
+        _DPI_AWARE = False
         return
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
-        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            _DPI_AWARE = True
     except Exception:
         pass
 
@@ -171,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     server = None
     timer: threading.Timer | None = None
+    stop_clamp = threading.Event()
     try:
         server, port = create_server(store, engine, preferred_port=args.port, docker=docker)
         hk_status = hotkeys.start()
@@ -180,18 +398,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"전역 단축키 — F8(즉시 반응): {'사용 가능' if hk_status['f8'] else '등록 안 됨'} / F9(일시정지): {'사용 가능' if hk_status['f9'] else '등록 안 됨'}")
         print("종료하려면 이 창에서 Ctrl+C를 누르세요.")
         if not args.no_browser:
-            timer = threading.Timer(
-                0.4,
-                open_app_window,
-                args=(url, store.path.parent),
-                kwargs={"prefer_tab": args.tab},
-            )
+
+            def _launch_browser() -> None:
+                mode = open_app_window(url, store.path.parent, prefer_tab=args.tab)
+                if mode == "app" and not stop_clamp.is_set():
+                    clamp_thread = threading.Thread(
+                        target=_ensure_app_window_onscreen,
+                        kwargs={"title": "투위치", "timeout_sec": 6.0, "stop_event": stop_clamp},
+                        name="app-window-clamp",
+                        daemon=True,
+                    )
+                    clamp_thread.start()
+
+            timer = threading.Timer(0.4, _launch_browser)
             timer.daemon = True
             timer.start()
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         print("\n종료 요청을 받았어요. 정리 중...")
     finally:
+        stop_clamp.set()
         if timer is not None:
             timer.cancel()
         try:

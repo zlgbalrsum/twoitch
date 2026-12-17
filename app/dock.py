@@ -25,6 +25,9 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_CAPTION_COLOR = 35
+DWMWA_TEXT_COLOR = 36
 
 _BROWSER_CLASSES = ("Chrome_WidgetWin", "MozillaWindowClass")
 _VALID_ASPECTS = ("native", "16:9", "fill")
@@ -37,6 +40,20 @@ def _atexit_shutdown(ref: weakref.ReferenceType[WindowDocker]) -> None:
     docker = ref()
     if docker is not None:
         docker.shutdown()
+
+
+def _hex_to_colorref(hex_str: str) -> int:
+    """#RRGGBB 문자열을 Windows COLORREF(0x00BBGGRR) 정수로 변환합니다."""
+    s = str(hex_str or "").strip()
+    if s.startswith("#"):
+        s = s[1:]
+    if len(s) != 6:
+        raise ValueError("색상은 #RRGGBB 6자리 16진수여야 해요.")
+    val = int(s, 16)
+    r = (val >> 16) & 0xFF
+    g = (val >> 8) & 0xFF
+    b = val & 0xFF
+    return (b << 16) | (g << 8) | r
 
 
 class _RECT(ctypes.Structure):
@@ -129,6 +146,16 @@ class _Win32Api:
                 wintypes.DWORD,
             ]
             d.DwmGetWindowAttribute.restype = ctypes.c_long
+            try:
+                d.DwmSetWindowAttribute.argtypes = [
+                    wintypes.HWND,
+                    wintypes.DWORD,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                ]
+                d.DwmSetWindowAttribute.restype = ctypes.c_long
+            except Exception:
+                pass
             self._dwmapi = d
             return d
         except Exception:
@@ -170,6 +197,17 @@ class _Win32Api:
         if hr != 0:
             return None
         return int(r.left), int(r.top), int(r.right), int(r.bottom)
+
+    def set_dwm_attribute(self, hwnd: int, attr: int, value: int, *, unsigned: bool = False) -> bool:
+        d = self._d()
+        if d is None or not hwnd:
+            return False
+        try:
+            cval = ctypes.c_uint32(int(value) & 0xFFFFFFFF) if unsigned else ctypes.c_int(int(value))
+            hr = d.DwmSetWindowAttribute(int(hwnd), int(attr), ctypes.byref(cval), ctypes.sizeof(cval))
+            return int(hr) == 0
+        except Exception:
+            return False
 
     def show_window(self, hwnd: int, cmd: int) -> bool:
         return bool(self._u().ShowWindow(int(hwnd), int(cmd)))
@@ -830,6 +868,51 @@ class WindowDocker:
                     self._set_topmost_locked(g_hwnd, want_top)
             except Exception:
                 pass
+
+    def apply_window_theme(
+        self,
+        theme: str,
+        app_title: str = "투위치",
+        dark: bool = True,
+        caption_hex: str = "",
+        text_hex: str = "",
+    ) -> bool:
+        """Windows 11(및 일부 Windows 10) 앱 창의 제목표시줄 다크 모드와 색상을 동기화합니다."""
+        _ = theme
+        if not self._is_windows():
+            return False
+        title_hint = str(app_title or "투위치").strip()[:120] or "투위치"
+        with self._lock:
+            active_app = int(self._app_hwnd or 0) if self._active else 0
+        hwnd: int | None = None
+        if active_app and self._api.is_window(active_app):
+            hwnd = active_app
+        else:
+            hwnd = self.find_app_window(title_hint=title_hint)
+        if not hwnd:
+            return False
+        setter = getattr(self._api, "set_dwm_attribute", None)
+        if not callable(setter):
+            return False
+        applied = False
+        try:
+            if setter(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1 if dark else 0, unsigned=False):
+                applied = True
+        except Exception:
+            pass
+        if caption_hex:
+            try:
+                if setter(hwnd, DWMWA_CAPTION_COLOR, _hex_to_colorref(caption_hex), unsigned=True):
+                    applied = True
+            except Exception:
+                pass
+        if text_hex:
+            try:
+                if setter(hwnd, DWMWA_TEXT_COLOR, _hex_to_colorref(text_hex), unsigned=True):
+                    applied = True
+            except Exception:
+                pass
+        return applied
 
     def shutdown(self) -> None:
         try:

@@ -7,7 +7,7 @@
 
 최신 버전은 이 저장소의 Releases 페이지에서 내려받을 수 있습니다.
 
-- `Assets` 항목에서 **`twoitch-share-v3.1.0.zip`** 파일을 내려받아 원하는 폴더에 압축 해제합니다.
+- `Assets` 항목에서 **`twoitch-share-v3.1.1.zip`** 파일을 내려받아 원하는 폴더에 압축 해제합니다.
 
 ## 3단계 빠른 설치
 
@@ -34,6 +34,7 @@
 ## 테마 및 화면 꾸미기
 
 - 기본 테마 5종을 제공합니다: **괴담 포럼**(`folklore`, 기본), **H.A.L.O 라이트**(`halo_light`), **H.A.L.O 다크**(`halo_dark`), **기본 다크**(`default`), **기본 라이트**(`light`).
+- **테마 연동 아이콘 · 제목표시줄 · 고DPI 보정**: 5종 테마에 연동되는 동적 파비콘·로고·Windows 11 제목표시줄 색 동기화 및 고DPI 환경 전용 앱 창 위치 자동 보정을 지원합니다.
 - 설정에서 글자 크기(`sm` · `md` · `lg` · `xl`), 줄간격(`tight` · `normal` · `relaxed`), 모서리 둥글기(`sharp` · `normal` · `round`), 채팅 간격(`compact` · `normal`)을 세부 조절할 수 있습니다.
 - **채팅 스타일 3종**: **말풍선**(`bubble`), **비주얼노벨**(`vn`), **실황 채팅**(`stream`) 중에서 선택할 수 있습니다.
 - **글꼴 선택**: 기본 6종(`system` · `malgun` · `serif` · `gungsuh` · `rounded` · `mono`)과 **PC 설치 글꼴 직접 지정**(`custom`, `GET /api/fonts`로 레지스트리 표시명 조회)을 지원합니다.
