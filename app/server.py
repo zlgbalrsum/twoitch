@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import io
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -32,6 +33,7 @@ except ImportError:  # pragma: no cover
 
 from . import capture as capture_mod
 from . import card_loader
+from . import config as config_mod
 from . import llm_client
 from . import tts as tts_mod
 from .tts import TTSError
@@ -50,6 +52,7 @@ from .pilot import PilotError
 DEFAULT_PORT = 18770
 MAX_PORT_SCAN = 20  # 18770 ~ 18790
 MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_CONFIG_IMPORT_BYTES = 256 * 1024
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 MAX_AVATAR_BYTES = 10 * 1024 * 1024
 AVATAR_SIZE_PX = 256
@@ -793,7 +796,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if length < 0:
             raise ValueError("Content-Length가 음수입니다.")
         if length > max_bytes:
-            raise OverflowError(f"요청 크기가 제한({max_bytes // (1024 * 1024)}MB)을 초과했습니다.")
+            if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+                lim_lbl = f"{max_bytes // (1024 * 1024)}MB"
+            else:
+                lim_lbl = f"{max(1, max_bytes // 1024)}KB"
+            raise OverflowError(f"요청 크기가 제한({lim_lbl})을 초과했습니다.")
         if length == 0:
             self._body_consumed = True
             return b""
@@ -984,6 +991,66 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             if path == "/api/chat/messages":
                 self._send_json({"messages": self.server.engine.get_messages()})
                 return
+            if path == "/api/config/export":
+                exp_fn = getattr(self.server.config_store, "export_safe_config", None)
+                if callable(exp_fn):
+                    safe_cfg = exp_fn()
+                else:
+                    mod_exp = getattr(config_mod, "export_safe_config", None)
+                    if not callable(mod_exp):
+                        raise RuntimeError("설정 내보내기 기능을 사용할 수 없습니다.")
+                    safe_cfg = mod_exp(self.server.config_store.get_config())
+                payload = json.dumps(safe_cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+                self._send_bytes(
+                    payload,
+                    "application/json; charset=utf-8",
+                    status=HTTPStatus.OK,
+                    cache_control="no-store",
+                    extra_headers={
+                        "Content-Disposition": 'attachment; filename="twoitch-config.json"; filename*=UTF-8\'\'twoitch-config.json'
+                    },
+                )
+                return
+            if path == "/api/tts/cache":
+                cache_dir = self.server.config_store.path.parent / "tts-cache"
+                stats_fn = getattr(tts_mod, "get_cache_stats", None)
+                if callable(stats_fn):
+                    stats = stats_fn(cache_dir)
+                else:
+                    stats = {
+                        "files": 0,
+                        "bytes": 0,
+                        "max_files": int(getattr(tts_mod, "_MAX_CACHE_FILES", 300)),
+                        "max_bytes": int(getattr(tts_mod, "_MAX_CACHE_BYTES", 150 * 1024 * 1024)),
+                    }
+                self._send_json({"ok": True, **stats})
+                return
+            if path == "/api/sessions/export":
+                qs = urllib.parse.parse_qs(parsed_url.query)
+                sid = (qs.get("id") or [""])[0].strip() or None
+                fmt = (qs.get("format") or ["md"])[0].strip().lower() or "md"
+                try:
+                    exp_res = self.server.engine.export_session(sid=sid, fmt=fmt)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if exp_res is None:
+                    self._send_json({"ok": False, "error": "해당 대화방을 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+                    return
+                fname, payload, ctype = exp_res
+                ext = fmt if fmt in ("md", "txt", "json") else "md"
+                ascii_fallback = f"twoitch-chat.{ext}"
+                encoded_name = urllib.parse.quote(fname, safe="")
+                self._send_bytes(
+                    payload,
+                    ctype,
+                    status=HTTPStatus.OK,
+                    cache_control="no-store",
+                    extra_headers={
+                        "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}'
+                    },
+                )
+                return
             if path == "/api/sessions":
                 st = self.server.engine.get_state()
                 self._send_json(
@@ -1105,6 +1172,29 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **pub})
                 return
 
+            if path == "/api/config/import":
+                raw = self._read_body(MAX_CONFIG_IMPORT_BYTES)
+                if not raw.strip():
+                    raise ValueError("가져올 설정 JSON 본문이 비어 있습니다.")
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except Exception as exc:
+                    raise ValueError("설정 파일이 올바른 JSON이 아닙니다.") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError("JSON 객체 형식이 필요합니다.")
+                filt_fn = getattr(config_mod, "filter_importable_config", None)
+                if not callable(filt_fn):
+                    raise RuntimeError("설정 불러오기 기능을 사용할 수 없습니다.")
+                filtered = filt_fn(obj)
+                if not isinstance(filtered, dict):
+                    filtered = {}
+                applied_keys = sorted(str(k) for k in filtered.keys())
+                if filtered:
+                    self.server.config_store.update(filtered)
+                    self.server.engine.on_config_updated()
+                self._send_json({"ok": True, "applied_keys": applied_keys})
+                return
+
             if path == "/api/card/load":
                 body = self._read_json()
                 raw_path = str(body.get("path") or "").strip()
@@ -1219,6 +1309,22 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
                     return
                 self._send_json({"ok": True, "id": msg_id})
+                return
+
+            if path == "/api/chat/edit":
+                body = self._read_json()
+                msg_id = body.get("id")
+                if msg_id is None or (isinstance(msg_id, str) and not msg_id.strip()):
+                    raise ValueError("수정할 메시지 id가 필요합니다.")
+                raw_text = body.get("text")
+                if not isinstance(raw_text, str):
+                    raise ValueError("수정할 메시지 text가 필요합니다.")
+                raw_tts = body.get("tts") if "tts" in body else None
+                res = self.server.engine.edit_message(msg_id, raw_text, tts=raw_tts)
+                if res is None:
+                    self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(res)
                 return
 
             if path == "/api/chat/regenerate":
@@ -1472,7 +1578,27 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 if raw_ut is None:
                     raw_ut = body.get("text")
                 user_text = str(raw_ut or "")
-                res = self.server.engine.pilot_step(user_text=user_text, hwnd=body.get("hwnd"))
+                raw_hx = body.get("hint_x")
+                raw_hy = body.get("hint_y")
+                has_hx = raw_hx is not None
+                has_hy = raw_hy is not None
+                hint_x: float | None = None
+                hint_y: float | None = None
+                if has_hx != has_hy:
+                    raise ValueError("hint_x와 hint_y는 함께 전달해야 합니다.")
+                if has_hx and has_hy:
+                    if isinstance(raw_hx, bool) or isinstance(raw_hy, bool):
+                        raise ValueError("hint_x/hint_y는 0..1 범위의 숫자여야 합니다.")
+                    try:
+                        hx_val = float(raw_hx)
+                        hy_val = float(raw_hy)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("hint_x/hint_y는 0..1 범위의 숫자여야 합니다.") from exc
+                    if not (math.isfinite(hx_val) and math.isfinite(hy_val) and 0.0 <= hx_val <= 1.0 and 0.0 <= hy_val <= 1.0):
+                        raise ValueError("hint_x/hint_y는 0..1 범위의 유한한 숫자여야 합니다.")
+                    hint_x = hx_val
+                    hint_y = hy_val
+                res = self.server.engine.pilot_step(user_text=user_text, hwnd=body.get("hwnd"), hint_x=hint_x, hint_y=hint_y)
                 self._send_json(res)
                 return
 
@@ -1654,6 +1780,17 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
+            if path == "/api/sessions/duplicate":
+                body = self._read_json()
+                sid = str(body.get("id") or "").strip() or None
+                switch_val = bool(body.get("switch", True))
+                res = self.server.engine.duplicate_session(sid=sid, switch=switch_val)
+                if res is None:
+                    self._send_json({"ok": False, "error": "해당 대화방을 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "id": res["id"], "session": res["session"]})
+                return
+
             if path == "/api/sessions/author-note":
                 body = self._read_json()
                 sid = str(body.get("id") or "").strip() or None
@@ -1677,6 +1814,17 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._read_json()
                 res = self.server.engine.trigger_summarize(manual=True)
                 self._send_json(res)
+                return
+
+            if path == "/api/tts/cache/clear":
+                self._read_body(MAX_JSON_BYTES)
+                cache_dir = self.server.config_store.path.parent / "tts-cache"
+                clr_fn = getattr(tts_mod, "clear_cache", None)
+                if callable(clr_fn):
+                    res = clr_fn(cache_dir)
+                else:
+                    res = {"removed_files": 0, "freed_bytes": 0}
+                self._send_json({"ok": True, **res})
                 return
 
             if path == "/api/tts/models":

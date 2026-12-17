@@ -450,10 +450,22 @@ def _to_gemini_stream_url(url: str) -> str:
 
 
 class IncrementalMessageExtractor:
-    """스트리밍 JSON 청크에서 루트 "messages" 배열의 완성된 객체 1개를 즉시 추출합니다."""
+    """스트리밍 JSON 청크에서 루트 "messages" 배열의 완성 객체와 부분 "text" 드래프트를 추출합니다."""
 
-    def __init__(self, on_message: Any = None) -> None:
+    _SIMPLE_ESCAPES: dict[str, str] = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+
+    def __init__(self, on_message: Any = None, on_text_delta: Any = None) -> None:
         self._on_message = on_message if callable(on_message) else None
+        self._on_text_delta = on_text_delta if callable(on_text_delta) else None
         self._root_seen = False
         self._done = False
         self._depth = 0
@@ -470,12 +482,74 @@ class IncrementalMessageExtractor:
         self._capturing_obj = False
         self._obj_depth = 0
         self._obj_buf: list[str] = []
+        self._reset_obj_field_state()
         self.count = 0
+
+    def _reset_obj_field_state(self) -> None:
+        self._obj_arr_depth = 0
+        self._obj_expect_key = True
+        self._obj_capturing_key = False
+        self._obj_key_buf: list[str] = []
+        self._obj_last_key = ""
+        self._obj_after_colon = False
+        self._obj_capturing_field = ""  # "", "speaker", "text"
+        self._obj_speaker_raw: list[str] = []
+        self._obj_speaker_so_far = ""
+        self._obj_text_decoded: list[str] = []
+        self._obj_u_buf: str | None = None
+        self._obj_high_surrogate: int | None = None
+        self._obj_text_dirty = False
+        self._obj_last_emitted_text = ""
+
+    def _flush_text_delta(self) -> None:
+        if self._on_text_delta is None or not self._obj_text_dirty:
+            return
+        self._obj_text_dirty = False
+        cur_text = "".join(self._obj_text_decoded)
+        if not cur_text or cur_text == self._obj_last_emitted_text:
+            return
+        self._obj_last_emitted_text = cur_text
+        try:
+            self._on_text_delta(self.count, self._obj_speaker_so_far, cur_text)
+        except Exception:
+            pass
+
+    def _append_text_decoded_char(self, ch: str) -> None:
+        if self._obj_u_buf is not None:
+            if ch in "0123456789abcdefABCDEF":
+                self._obj_u_buf += ch
+                if len(self._obj_u_buf) == 4:
+                    code = int(self._obj_u_buf, 16)
+                    self._obj_u_buf = None
+                    if 0xD800 <= code <= 0xDBFF:
+                        self._obj_high_surrogate = code
+                    elif 0xDC00 <= code <= 0xDFFF:
+                        if self._obj_high_surrogate is not None:
+                            cp = 0x10000 + ((self._obj_high_surrogate - 0xD800) << 10) + (code - 0xDC00)
+                            self._obj_high_surrogate = None
+                            self._obj_text_decoded.append(chr(cp))
+                            self._obj_text_dirty = True
+                    else:
+                        self._obj_high_surrogate = None
+                        self._obj_text_decoded.append(chr(code))
+                        self._obj_text_dirty = True
+            else:
+                self._obj_u_buf = None
+                self._obj_high_surrogate = None
+            return
+        if ch == "\\":
+            self._obj_high_surrogate = None
+            self._escape = True
+            return
+        self._obj_high_surrogate = None
+        self._obj_text_decoded.append(ch)
+        self._obj_text_dirty = True
 
     def feed(self, chunk: str) -> list[dict[str, Any]]:
         if not chunk or self._done:
             return []
         emitted: list[dict[str, Any]] = []
+        track_delta = self._on_text_delta is not None
         for ch in chunk:
             if not self._root_seen:
                 if ch == "{":
@@ -488,21 +562,105 @@ class IncrementalMessageExtractor:
                 if self._in_str:
                     if self._escape:
                         self._escape = False
+                        if track_delta:
+                            if self._obj_capturing_key:
+                                self._obj_key_buf.append(ch)
+                            elif self._obj_capturing_field == "speaker":
+                                self._obj_speaker_raw.append(ch)
+                            elif self._obj_capturing_field == "text":
+                                if ch == "u":
+                                    self._obj_u_buf = ""
+                                elif ch in self._SIMPLE_ESCAPES:
+                                    self._obj_high_surrogate = None
+                                    self._obj_text_decoded.append(self._SIMPLE_ESCAPES[ch])
+                                    self._obj_text_dirty = True
+                                else:
+                                    self._obj_high_surrogate = None
+                                    self._obj_text_decoded.append(ch)
+                                    self._obj_text_dirty = True
+                    elif track_delta and self._obj_capturing_field == "text" and self._obj_u_buf is not None:
+                        if ch == '"':
+                            self._obj_u_buf = None
+                            self._obj_high_surrogate = None
+                            self._in_str = False
+                            self._obj_capturing_field = ""
+                            self._flush_text_delta()
+                        else:
+                            self._append_text_decoded_char(ch)
                     elif ch == "\\":
                         self._escape = True
+                        if track_delta:
+                            if self._obj_capturing_key:
+                                self._obj_key_buf.append(ch)
+                            elif self._obj_capturing_field == "speaker":
+                                self._obj_speaker_raw.append(ch)
                     elif ch == '"':
                         self._in_str = False
+                        if track_delta:
+                            if self._obj_capturing_key:
+                                raw_ok = "".join(self._obj_key_buf)
+                                self._obj_key_buf.clear()
+                                self._obj_capturing_key = False
+                                try:
+                                    dec_ok = json.loads(f'"{raw_ok}"')
+                                except Exception:
+                                    dec_ok = raw_ok
+                                self._obj_last_key = dec_ok if isinstance(dec_ok, str) else ""
+                            elif self._obj_capturing_field == "speaker":
+                                raw_sp = "".join(self._obj_speaker_raw)
+                                self._obj_speaker_raw.clear()
+                                self._obj_capturing_field = ""
+                                try:
+                                    dec_sp = json.loads(f'"{raw_sp}"')
+                                except Exception:
+                                    dec_sp = raw_sp
+                                if isinstance(dec_sp, str):
+                                    self._obj_speaker_so_far = dec_sp
+                            elif self._obj_capturing_field == "text":
+                                self._obj_capturing_field = ""
+                                self._obj_high_surrogate = None
+                                self._flush_text_delta()
+                    elif track_delta:
+                        if self._obj_capturing_key:
+                            self._obj_key_buf.append(ch)
+                        elif self._obj_capturing_field == "speaker":
+                            self._obj_speaker_raw.append(ch)
+                        elif self._obj_capturing_field == "text":
+                            self._obj_high_surrogate = None
+                            self._obj_text_decoded.append(ch)
+                            self._obj_text_dirty = True
                 else:
                     if ch == '"':
                         self._in_str = True
+                        if track_delta and self._obj_depth == 1 and self._obj_arr_depth == 0:
+                            if self._obj_expect_key:
+                                self._obj_capturing_key = True
+                                self._obj_key_buf.clear()
+                                self._obj_expect_key = False
+                            elif self._obj_after_colon:
+                                if self._obj_last_key == "speaker":
+                                    self._obj_capturing_field = "speaker"
+                                    self._obj_speaker_raw.clear()
+                                elif self._obj_last_key == "text":
+                                    self._obj_capturing_field = "text"
+                                    self._obj_text_decoded.clear()
+                                    self._obj_u_buf = None
+                                    self._obj_high_surrogate = None
+                                    self._obj_text_dirty = False
+                                self._obj_after_colon = False
                     elif ch == "{":
                         self._obj_depth += 1
+                        if track_delta and self._obj_depth == 2 and self._obj_arr_depth == 0:
+                            self._obj_after_colon = False
                     elif ch == "}":
                         self._obj_depth -= 1
                         if self._obj_depth == 0:
+                            if track_delta:
+                                self._flush_text_delta()
                             raw_obj = "".join(self._obj_buf)
                             self._obj_buf.clear()
                             self._capturing_obj = False
+                            self._reset_obj_field_state()
                             try:
                                 parsed = json.loads(raw_obj)
                             except Exception:
@@ -515,6 +673,18 @@ class IncrementalMessageExtractor:
                                         self._on_message(parsed)
                                     except Exception:
                                         pass
+                    elif track_delta and self._obj_depth == 1:
+                        if ch == ":" and self._obj_arr_depth == 0:
+                            self._obj_after_colon = True
+                        elif ch == "[":
+                            self._obj_arr_depth += 1
+                            self._obj_after_colon = False
+                        elif ch == "]" and self._obj_arr_depth > 0:
+                            self._obj_arr_depth -= 1
+                        elif ch == "," and self._obj_arr_depth == 0:
+                            self._obj_expect_key = True
+                            self._obj_after_colon = False
+                            self._obj_last_key = ""
                 continue
             if self._in_str:
                 if self._escape:
@@ -547,6 +717,7 @@ class IncrementalMessageExtractor:
                     self._capturing_obj = True
                     self._obj_depth = 1
                     self._obj_buf = ["{"]
+                    self._reset_obj_field_state()
                 elif ch == "[":
                     self._msg_arr_depth += 1
                 elif ch == "]":
@@ -593,6 +764,8 @@ class IncrementalMessageExtractor:
                     self._depth += 1
                 elif ch == "}":
                     self._depth -= 1
+        if track_delta and self._capturing_obj:
+            self._flush_text_delta()
         return emitted
 
 
@@ -1235,6 +1408,7 @@ def call_llm(
     pilot_read_mode: str | None = None,
     stream: bool = False,
     on_message: Any = None,
+    on_text_delta: Any = None,
     should_cancel: Any = None,
 ) -> str:
     """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다."""
@@ -1640,7 +1814,11 @@ def call_llm(
                         _record_schema_mode()
                         return parsed_direct
                     continue
-                extractor = IncrementalMessageExtractor(on_message=on_message) if callable(on_message) else None
+                extractor = (
+                    IncrementalMessageExtractor(on_message=on_message, on_text_delta=on_text_delta)
+                    if (callable(on_message) or callable(on_text_delta))
+                    else None
+                )
                 chunks: list[str] = []
                 raw_non_sse_lines: list[str] = []
                 raw_non_sse_chars = 0

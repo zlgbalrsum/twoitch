@@ -537,7 +537,13 @@ def main(argv: list[str] | None = None) -> int:
     timer: threading.Timer | None = None
     stop_clamp = threading.Event()
     try:
-        server, port = create_server(store, engine, preferred_port=args.port, docker=docker)
+        server, port = create_server(
+            store,
+            engine,
+            preferred_port=args.port,
+            logs_dir=store.path.parent / "logs",
+            docker=docker,
+        )
         hk_status = hotkeys.start()
         engine.set_hotkeys_status(hk_status)
         url = f"http://127.0.0.1:{port}"

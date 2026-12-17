@@ -275,6 +275,54 @@ class SessionStore:
             self._upsert_index_locked(_make_summary(data))
             return copy.deepcopy(data)
 
+    def duplicate_session(self, sid: str, title_suffix: str = " (복사)") -> dict[str, Any] | None:
+        """기존 대화방 세션을 새 ID로 복제해 원자적으로 저장합니다 (원본 미존재 시 None)."""
+        norm = str(sid or "").strip().lower()
+        if not SESSION_ID_RE.fullmatch(norm):
+            return None
+        raw_suffix = _CTRL_RE.sub(" ", str(title_suffix if title_suffix is not None else ""))
+        suffix = raw_suffix[: max(0, MAX_TITLE_LEN // 2)]
+        with self._lock:
+            orig = self.load_session(norm)
+            if orig is None:
+                return None
+            entries = self._read_index_locked()
+            if len(entries) >= MAX_SESSIONS:
+                raise ValueError(f"대화방은 최대 {MAX_SESSIONS}개까지 만들 수 있어요.")
+            existing_ids = {e["id"] for e in entries}
+            existing_ids.add(norm)
+            new_sid = ""
+            for _ in range(32):
+                cand = f"s_{uuid.uuid4().hex[:10]}"
+                if cand not in existing_ids and not (self._dir / f"{cand}.json").exists():
+                    new_sid = cand
+                    break
+            if not new_sid:
+                raise RuntimeError("새 세션 ID를 생성하지 못했어요.")
+            base_title = _sanitize_title(orig.get("title"), "새 대화")
+            max_base = max(1, MAX_TITLE_LEN - len(suffix))
+            new_title = _sanitize_title(base_title[:max_base].rstrip() + suffix, "새 대화")
+            raw_sum_cnt = orig.get("summarized_count")
+            try:
+                sum_cnt = 0 if isinstance(raw_sum_cnt, bool) else max(0, int(raw_sum_cnt or 0))
+            except (TypeError, ValueError):
+                sum_cnt = 0
+            data = {
+                "id": new_sid,
+                "title": new_title,
+                "game_title": _sanitize_game_title(orig.get("game_title")),
+                "source_mode": _sanitize_source_mode(orig.get("source_mode")),
+                "source_process": _sanitize_source_process(orig.get("source_process")),
+                "author_note": _sanitize_author_note(orig.get("author_note")),
+                "messages": _sanitize_messages(orig.get("messages")),
+                "memory_summary": _sanitize_memory(orig.get("memory_summary")),
+                "summarized_count": sum_cnt,
+                "updated_at": _now_iso(),
+            }
+            _atomic_write_json(self._session_path(new_sid), data)
+            self._upsert_index_locked(_make_summary(data))
+            return copy.deepcopy(data)
+
     def load_session(self, sid: str) -> dict[str, Any] | None:
         """지정 ID의 세션 전체 데이터를 읽습니다. 없거나 손상되면 None을 반환합니다."""
         norm = str(sid or "").strip().lower()

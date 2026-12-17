@@ -271,6 +271,54 @@ _SECRET_FIELDS = (
     "elevenlabs_api_key_enc",
     "openai_tts_api_key_enc",
 )
+_EXPORT_EXCLUDE_KEYS: frozenset[str] = frozenset(
+    {
+        "api_profiles",
+        "active_profile_id",
+        "active_session_id",
+        "card_path",
+        "cards_dir",
+        "st_dir",
+        "speaker_avatars",
+        "speaker_colors",
+        "stickers",
+        "tts_default_voice",
+        "tts_voice_map",
+        "vertex_sa_json",
+        "vertex_sa",
+        *_SECRET_FIELDS,
+    }
+)
+_EXPORT_NON_SECRET_KEYS: frozenset[str] = frozenset({"max_tokens"})
+_SECRET_OR_PRIVATE_KEY_TOKENS: tuple[str, ...] = (
+    "key",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "sa_json",
+    "vertex_sa",
+    "private",
+    "profile",
+    "voice_map",
+    "voice_id",
+    "_enc",
+    "_dir",
+    "_path",
+)
+
+
+def _is_secret_or_private_config_key(k: Any) -> bool:
+    """키 이름이 시크릿·프로필·목소리 ID·개인 로컬 경로에 해당하는지 판별합니다."""
+    if not isinstance(k, str):
+        return True
+    low = k.strip().lower()
+    if not low or low in _EXPORT_EXCLUDE_KEYS:
+        return True
+    if low in _EXPORT_NON_SECRET_KEYS:
+        return False
+    return any(tok in low for tok in _SECRET_OR_PRIVATE_KEY_TOKENS)
 
 
 def _sanitize_tts_voice_entry(raw: Any) -> dict[str, Any]:
@@ -535,7 +583,7 @@ def get_cards_dir() -> Path:
 
 def get_logs_dir() -> Path:
     """대화 기록 저장 디렉터리를 반환합니다."""
-    d = PROJECT_ROOT / "logs"
+    d = get_data_dir() / "logs"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -852,6 +900,28 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
+def filter_importable_config(raw: Any) -> dict[str, Any]:
+    """가져오기 JSON에서 비민감·비경로 DEFAULT_CONFIG 키만 화이트리스트로 추출·정규화합니다."""
+    if not isinstance(raw, dict):
+        return {}
+    selected: dict[str, Any] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or k not in DEFAULT_CONFIG:
+            continue
+        if _is_secret_or_private_config_key(k):
+            continue
+        selected[k] = v
+    if not selected:
+        return {}
+    sanitized = _sanitize_config(selected)
+    return {k: copy.deepcopy(sanitized[k]) for k in selected}
+
+
+def export_safe_config(cfg: Any) -> dict[str, Any]:
+    """설정 객체에서 시크릿·프로필·목소리 ID·개인 로컬 경로를 제외한 안전한 사본을 반환합니다."""
+    return filter_importable_config(cfg)
+
+
 class ConfigStore:
     """스레드 안전 설정 저장소 (API 키는 DPAPI 암호문으로만 저장)."""
 
@@ -1149,6 +1219,11 @@ class ConfigStore:
             out["api_profiles"] = [self._public_profile(p) for p in self._profiles]
             out["active_profile_id"] = self._config.get("active_profile_id", "")
             return out
+
+    def export_safe_config(self) -> dict[str, Any]:
+        """공유·백업에 안전한 비민감 설정 사본을 반환합니다."""
+        with self._lock:
+            return export_safe_config(self._config)
 
     def get_api_key(self, provider: str | None = None) -> str:
         """지정한 제공자의 복호화된 API 키를 메모리로만 반환합니다."""

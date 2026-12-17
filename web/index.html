@@ -99,6 +99,7 @@
         <button type="button" class="btn btn-sm" id="btnQuickShield" aria-pressed="false" title="안심 미리보기: 그대로 (클릭: 흐리게)">가림</button>
         <button type="button" class="btn btn-sm" id="btnTheater" aria-pressed="false" title="게임 창을 오른쪽 위에 올리고 아래에서 대화해요">극장 모드</button>
         <button type="button" class="btn btn-sm" id="btnToggleSidebar" aria-expanded="true" aria-controls="sidebar" title="설정 사이드바 열기/접기">설정</button>
+        <button type="button" class="btn btn-sm btn-shortcuts" id="btnShortcuts" title="키보드 단축키 (?)" aria-label="키보드 단축키 안내">?</button>
       </div>
     </header>
 
@@ -121,6 +122,15 @@
               <button type="button" class="btn btn-xs flex-1" id="btnSessionNew">새 방</button>
               <button type="button" class="btn btn-xs flex-1" id="btnSessionRename" disabled>이름</button>
               <button type="button" class="btn btn-danger btn-xs session-delete-btn" id="btnSessionDelete" disabled>삭제</button>
+            </div>
+            <div class="btn-row session-extra-actions">
+              <button type="button" class="btn btn-xs" id="btnDupSession" title="현재 대화방 복제" disabled>복제</button>
+              <select id="sessionExportFormat" class="control control-compact session-export-format" aria-label="내보내기 형식" title="내보내기 형식" disabled>
+                <option value="md" selected>MD</option>
+                <option value="txt">TXT</option>
+                <option value="json">JSON</option>
+              </select>
+              <button type="button" class="btn btn-xs flex-1" id="btnExportSession" title="현재 대화방 내보내기" disabled>내보내기</button>
             </div>
             <div class="input-row session-rename-row" id="sessionRenameRow" hidden>
               <input type="text" id="sessionRenameInput" class="control control-compact" maxlength="60" autocomplete="off" placeholder="새 대화방 이름" aria-label="새 대화방 이름">
@@ -169,6 +179,10 @@
                 <div class="preview-empty" id="previewEmpty">감시를 시작하면 화면 미리보기가 표시됩니다.</div>
                 <div class="preview-shield-veil" id="previewShieldVeil" aria-hidden="true">화면 가림 · 마우스를 올리면 잠깐 보여요</div>
                 <span class="pilot-target-dot" id="pilotTargetDot" aria-hidden="true" hidden></span>
+              </div>
+              <div class="preview-point-row" id="previewPointRow" hidden>
+                <button type="button" class="btn btn-xs" id="btnPreviewPointMode" aria-pressed="false" title="켜고 미리보기를 누르면 그 위치를 지시해요 (또는 Shift+클릭)" hidden>눌러서 지시</button>
+                <span class="hint preview-point-hint">Shift+클릭으로도 바로 지시해요.</span>
               </div>
               <p class="hint" id="previewHint" hidden>게임 창이 다른 창에 가려지지 않게 옆에 나란히 두세요.</p>
 
@@ -457,6 +471,13 @@
                     <button type="button" class="link-btn" id="btnEntriesAll">전체 선택</button>
                     <button type="button" class="link-btn" id="btnEntriesChar">캐릭터만</button>
                     <button type="button" class="link-btn" id="btnEntriesNone">해제</button>
+                  </div>
+                </div>
+                <div class="entry-search-row">
+                  <input type="search" id="cardEntrySearch" class="control control-compact entry-search-input" autocomplete="off" spellcheck="false" placeholder="항목 검색..." aria-label="카드 항목 검색">
+                  <div class="entry-search-actions">
+                    <button type="button" class="btn btn-xs" id="btnCardSelectVisible">보이는 전체 선택</button>
+                    <button type="button" class="btn btn-xs" id="btnCardClearVisible">해제</button>
                   </div>
                 </div>
                 <div class="entry-list" id="entryList"></div>
@@ -848,6 +869,11 @@
                 </div>
               </div>
 
+              <div class="tts-cache-row">
+                <span class="hint mono" id="ttsCacheInfo">캐시: 0개 (0 KB)</span>
+                <button type="button" class="btn btn-xs tts-cache-clear-btn" id="btnClearTtsCache">비우기</button>
+              </div>
+
               <div class="btn-row">
                 <button type="button" class="btn btn-primary btn-sm flex-1" id="btnSaveTts">TTS 설정 저장</button>
               </div>
@@ -1157,6 +1183,18 @@
                 <button type="button" class="btn btn-sm flex-1" id="btnClearChat">대화 비우기</button>
                 <button type="button" class="btn btn-sm flex-1" id="btnSaveLog">로그 저장 (.md)</button>
               </div>
+
+              <div class="divider"></div>
+
+              <div class="field config-backup-field">
+                <span class="field-label">설정 백업</span>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm flex-1" id="btnExportConfig">설정 내보내기</button>
+                  <button type="button" class="btn btn-sm flex-1" id="btnImportConfig">설정 불러오기</button>
+                </div>
+                <input type="file" id="configImportInput" accept=".json,application/json" hidden>
+                <span class="hint">API 키·목소리 ID·로컬 경로는 백업에서 제외돼요.</span>
+              </div>
             </div>
           </details>
 
@@ -1445,6 +1483,27 @@
       </div>
       <div class="hint mono pilot-log-meta" id="pilotLogMeta">최근 30건</div>
       <div class="pilot-log-list mono" id="pilotLogList"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop shortcuts-modal" id="shortcutsModal" role="dialog" aria-modal="true" aria-labelledby="shortcutsModalTitle" hidden>
+    <div class="modal-card shortcuts-card">
+      <div class="modal-head">
+        <h2 class="modal-title" id="shortcutsModalTitle">키보드 단축키</h2>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-xs" id="btnShortcutsClose">닫기</button>
+        </div>
+      </div>
+      <dl class="shortcuts-list">
+        <div class="shortcuts-row"><dt><kbd>F8</kbd></dt><dd>지금 보기</dd></div>
+        <div class="shortcuts-row"><dt><kbd>F9</kbd></dt><dd>일시정지 / 대리 플레이 중지</dd></div>
+        <div class="shortcuts-row"><dt><kbd>Enter</kbd></dt><dd>전송</dd></div>
+        <div class="shortcuts-row"><dt><kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>줄바꿈</dd></div>
+        <div class="shortcuts-row"><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>메시지 편집 저장</dd></div>
+        <div class="shortcuts-row"><dt><kbd>Shift</kbd>+미리보기 클릭</dt><dd>여기 눌러줘 지시</dd></div>
+        <div class="shortcuts-row"><dt><kbd>Esc</kbd></dt><dd>모달·검색·편집 닫기</dd></div>
+        <div class="shortcuts-row"><dt><kbd>?</kbd></dt><dd>단축키 안내</dd></div>
+      </dl>
     </div>
   </div>
   <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>

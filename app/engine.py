@@ -604,6 +604,7 @@ class WatcherEngine:
         self._session_source_mode: str = ""
         self._session_source_process: str = ""
         self._session_author_note: str = ""
+        self._stream_turn_seq: int = 0
         self._last_commented_ts: float = 0.0
         self._last_commented_sig: Any = None
         self._memory_summary: str = ""
@@ -1682,6 +1683,210 @@ class WatcherEngine:
         self.broadcast_state()
         return {"ok": True, "id": target_sid, "author_note": clean}
 
+    def edit_message(self, msg_id: Any, text: str, tts: Any = None) -> dict[str, Any] | None:
+        """개별 메시지를 인라인 편집하고 세션 저장 및 SSE message_updated를 방출합니다."""
+        if msg_id is None or isinstance(msg_id, bool):
+            return None
+        target_str = str(msg_id).strip()
+        if not target_str:
+            return None
+        clean_text = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not clean_text or len(clean_text) > 12000:
+            raise ValueError("메시지 내용은 1자 이상 12000자까지 입력할 수 있어요.")
+        cfg = self._store.get_config()
+        tts_lang = str(cfg.get("tts_lang") or "same").strip().lower()
+        output_lang = str(cfg.get("output_lang") or "ko").strip().lower()
+        if tts is not None:
+            new_tts = str(tts).replace("\r\n", "\n").replace("\r", "\n").strip()[:12000]
+        elif tts_lang in ("", "same") or tts_lang == output_lang:
+            new_tts = clean_text
+        else:
+            new_tts = ""
+        actual_id: Any = None
+        with self._lock:
+            target_msg: dict[str, Any] | None = None
+            for m in self._messages:
+                mid = m.get("id")
+                if mid is not None and not isinstance(mid, bool) and (mid == msg_id or str(mid) == target_str):
+                    target_msg = m
+                    actual_id = mid
+                    break
+            if target_msg is None:
+                return None
+            target_msg["text"] = clean_text
+            target_msg["tts"] = new_tts
+            target_msg["edited"] = True
+            self._save_active_session_locked()
+        self._broadcast("message_updated", {"id": actual_id, "text": clean_text, "tts": new_tts, "edited": True})
+        self.broadcast_state()
+        return {"ok": True, "id": actual_id, "text": clean_text, "tts": new_tts, "edited": True}
+
+    def duplicate_session(self, sid: str | None = None, switch: bool = True) -> dict[str, Any] | None:
+        """대화방을 복제하고 switch=True면 활성 방으로 전환하며 지연 동작을 정리합니다."""
+        cancelled_deferred: dict[str, Any] | None = None
+        new_sid = ""
+        summary: dict[str, Any] = {}
+        with self._lock:
+            if switch:
+                self._ensure_not_busy_locked()
+            target_sid = str(sid or "").strip().lower() or self._active_session_id
+            if not target_sid:
+                return None
+            if target_sid == self._active_session_id:
+                self._save_active_session_locked()
+            dup_fn = getattr(self._sessions, "duplicate_session", None)
+            if callable(dup_fn):
+                dup_res = dup_fn(target_sid, title_suffix=" (복사)")
+            else:
+                orig = self._sessions.load_session(target_sid)
+                if orig is None:
+                    dup_res = None
+                else:
+                    new_title = (str(orig.get("title") or "대화방")[:40] + " (복사)").strip()
+                    created = self._sessions.create_session(title=new_title, game_title=str(orig.get("game_title") or ""))
+                    created["messages"] = json.loads(json.dumps(orig.get("messages") or [], ensure_ascii=False))
+                    created["memory_summary"] = str(orig.get("memory_summary") or "")
+                    created["summarized_count"] = int(orig.get("summarized_count") or 0)
+                    created["source_mode"] = str(orig.get("source_mode") or "")
+                    created["source_process"] = str(orig.get("source_process") or "")
+                    created["author_note"] = str(orig.get("author_note") or "")
+                    self._sessions.save_session(created)
+                    dup_res = created
+            if dup_res is None:
+                return None
+            self._sessions_cache = None
+            new_sid = str(dup_res.get("id") or "")
+            if not new_sid:
+                return None
+            if "messages" in dup_res:
+                loaded = dup_res
+                summary = {k: v for k, v in dup_res.items() if k != "messages"}
+                summary.setdefault("message_count", len(dup_res.get("messages") or []))
+            else:
+                summary = dict(dup_res)
+                loaded = self._sessions.load_session(new_sid) if switch else None
+            if switch and loaded is not None:
+                cancelled_deferred = self._pilot_deferred_action
+                self._apply_loaded_session_locked(loaded)
+                self._pilot_deferred_action = None
+                self._pilot_pending_action = None
+                self._pilot_pipeline_active = False
+        if cancelled_deferred is not None:
+            self._wake_pilot()
+            self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="session_duplicated")
+        if switch and new_sid:
+            self._store.set_active_session_id(new_sid)
+            self._broadcast("messages_cleared", {"session_id": new_sid})
+        self.broadcast_state()
+        return {"id": new_sid, "session": summary}
+
+    def export_session(self, sid: str | None = None, fmt: str = "md") -> tuple[str, bytes, str] | None:
+        """대화방을 md/txt/json 형식으로 내보냅니다(키·이메일·로컬 경로 제외)."""
+        norm_fmt = str(fmt or "md").strip().lower()
+        if norm_fmt not in ("md", "txt", "json"):
+            raise ValueError("지원하지 않는 내보내기 형식입니다. (md, txt, json)")
+        with self._lock:
+            target_sid = str(sid or "").strip().lower() or self._active_session_id
+            if not target_sid:
+                return None
+            if target_sid == self._active_session_id:
+                snap: dict[str, Any] = {
+                    "id": self._active_session_id,
+                    "title": self._session_title,
+                    "game_title": self._session_game_title,
+                    "source_mode": self._session_source_mode,
+                    "author_note": self._session_author_note,
+                    "memory_summary": self._memory_summary,
+                    "messages": [dict(m) for m in self._messages],
+                }
+            else:
+                loaded = self._sessions.load_session(target_sid)
+                if loaded is None:
+                    return None
+                snap = loaded
+        secrets = list(self._store.get_all_secrets())
+
+        def _clean(val: Any) -> str:
+            s = default_llm.redact(str(val or ""), secrets)
+            return _WIN_PATH_RE.sub("[PATH]", _EMAIL_RE.sub("[EMAIL]", s))
+
+        title = _clean(snap.get("title") or "대화방").strip() or "대화방"
+        game_title = _clean(snap.get("game_title") or "").strip()
+        source_mode = _clean(snap.get("source_mode") or "").strip()
+        author_note = _clean(snap.get("author_note") or "").strip()
+        memory_summary = _clean(snap.get("memory_summary") or "").strip()
+        raw_msgs = [m for m in (snap.get("messages") or []) if isinstance(m, dict)]
+        safe_title_part = re.sub(r'[\\/:*?"<>|\r\n\t\x00-\x1f]+', "_", title).strip(" .")[:48]
+        filename = f"twoitch-chat-{safe_title_part}.{norm_fmt}" if safe_title_part else f"twoitch-chat.{norm_fmt}"
+
+        if norm_fmt == "json":
+            export_msgs: list[dict[str, Any]] = []
+            for m in raw_msgs:
+                entry: dict[str, Any] = {
+                    "id": m.get("id"),
+                    "role": str(m.get("role") or ""),
+                    "speaker": _clean(m.get("speaker") or ""),
+                    "text": _clean(m.get("text") or ""),
+                    "ts": str(m.get("ts") or ""),
+                    "ts_iso": str(m.get("ts_iso") or ""),
+                }
+                if bool(m.get("edited", False)):
+                    entry["edited"] = True
+                export_msgs.append(entry)
+            doc = {
+                "title": title,
+                "game_title": game_title,
+                "source_mode": source_mode,
+                "author_note": author_note,
+                "memory_summary": memory_summary,
+                "exported_at": datetime.now().isoformat(timespec="seconds"),
+                "messages": export_msgs,
+            }
+            return (
+                filename,
+                (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                "application/json; charset=utf-8",
+            )
+        if norm_fmt == "txt":
+            lines: list[str] = [f"[{title}]"]
+            if game_title:
+                lines.append(f"대상: {game_title}")
+            lines.append("")
+            for m in raw_msgs:
+                ts_s = str(m.get("ts") or "")
+                spk_s = _clean(m.get("speaker") or m.get("role") or "")
+                txt_s = _clean(m.get("text") or "")
+                ed_s = " (수정됨)" if bool(m.get("edited", False)) else ""
+                lines.append(f"[{ts_s}] {spk_s}{ed_s}: {txt_s}")
+            return (
+                filename,
+                ("\n".join(lines).rstrip() + "\n").encode("utf-8"),
+                "text/plain; charset=utf-8",
+            )
+        md_lines: list[str] = [f"# {title}", ""]
+        if game_title:
+            md_lines.append(f"- 대상: {game_title}")
+        if source_mode:
+            md_lines.append(f"- 모드: {source_mode}")
+        if game_title or source_mode:
+            md_lines.append("")
+        if author_note:
+            md_lines.extend(["## 작가 노트", "", author_note, ""])
+        if memory_summary:
+            md_lines.extend(["## 장기 기억", "", memory_summary, ""])
+        md_lines.extend(["## 대화", ""])
+        for m in raw_msgs:
+            ts_s = str(m.get("ts") or "")
+            spk_s = _clean(m.get("speaker") or m.get("role") or "")
+            txt_s = _clean(m.get("text") or "")
+            ed_s = " (수정됨)" if bool(m.get("edited", False)) else ""
+            md_lines.extend([f"### {spk_s} ({ts_s}){ed_s}", "", txt_s, ""])
+        return (
+            filename,
+            ("\n".join(md_lines).rstrip() + "\n").encode("utf-8"),
+            "text/markdown; charset=utf-8",
+        )
+
     def update_memory(self, summary: str) -> str:
         cleaned = str(summary if summary is not None else "").replace("\r\n", "\n").strip()[:MAX_MEMORY_CHARS]
         with self._lock:
@@ -2658,10 +2863,23 @@ class WatcherEngine:
         user_text: str = "",
         hwnd: int | None = None,
         *,
+        hint_x: float | None = None,
+        hint_y: float | None = None,
         _from_auto: bool = False,
         _pipeline: bool = False,
     ) -> dict[str, Any]:
         """현재 게임 화면을 보고 안전한 단일 행동을 1회 요청·실행합니다."""
+        norm_hint: tuple[float, float] | None = None
+        if (hint_x is None) != (hint_y is None):
+            raise ValueError("hint_x와 hint_y는 함께 전달해야 합니다.")
+        if hint_x is not None and hint_y is not None:
+            if isinstance(hint_x, bool) or isinstance(hint_y, bool):
+                raise ValueError("hint_x/hint_y는 0..1 범위의 숫자여야 합니다.")
+            hx = float(hint_x)
+            hy = float(hint_y)
+            if not (math.isfinite(hx) and math.isfinite(hy) and 0.0 <= hx <= 1.0 and 0.0 <= hy <= 1.0):
+                raise ValueError("hint_x/hint_y는 0..1 범위의 유한한 숫자여야 합니다.")
+            norm_hint = (hx, hy)
         cfg = self._store.get_config()
         self._require_pilot_enabled(cfg)
         h = self._resolve_pilot_hwnd(hwnd)
@@ -2832,6 +3050,12 @@ class WatcherEngine:
                                 "\n[Same screen already discussed seconds ago — do NOT repeat the same commentary; "
                                 "briefly announce your click in 1 ultra-short line and act immediately!]"
                             )
+                if norm_hint is not None:
+                    hx_p, hy_p = norm_hint
+                    prompt_text += (
+                        f"\n[User pointed directly at normalized coordinate ({hx_p:.3f}, {hy_p:.3f}) on the screen — "
+                        "prioritize inspecting or clicking that exact spot unless unsafe or impossible.]"
+                    )
                 prompt_text = self._append_pilot_context_locked(prompt_text)
                 job: dict[str, Any] = {
                     "trigger": "pilot_auto" if _from_auto else "pilot",
@@ -4120,6 +4344,19 @@ class WatcherEngine:
         cfg: dict[str, Any] = {}
         secrets: list[str] = []
         is_pilot = bool(job.get("pilot"))
+        draft_turn_id = ""
+        delta_emitted = False
+        delta_cleared = False
+
+        def _clear_draft_once() -> None:
+            nonlocal delta_cleared
+            if delta_emitted and not delta_cleared and draft_turn_id:
+                delta_cleared = True
+                try:
+                    self._broadcast("message_draft_clear", {"turn_id": draft_turn_id})
+                except Exception:
+                    pass
+
         try:
             exclude_id = job.get("exclude_msg_id")
             job_sid = job.get("session_id")
@@ -4310,7 +4547,53 @@ class WatcherEngine:
             streamed_records: list[list[Any]] = []
             already_emitted_lead = False
             lead_emitted_ts = 0.0
+            delta_last_ts = 0.0
+            delta_last_len: dict[int, int] = {}
             t_llm_start = time.monotonic()
+
+            def _ensure_draft_turn_id_locked() -> str:
+                nonlocal turn_id, draft_turn_id
+                if is_pilot:
+                    if not turn_id:
+                        self._pilot_turn_seq += 1
+                        turn_id = f"pt_{self._pilot_turn_seq}"
+                        self._pilot_active_turn_id = turn_id
+                    draft_turn_id = turn_id
+                elif not draft_turn_id:
+                    self._stream_turn_seq += 1
+                    draft_turn_id = f"st_{self._stream_turn_seq}"
+                return draft_turn_id
+
+            def _on_text_delta(msg_idx: int, speaker_so_far: str, text_so_far: str) -> None:
+                nonlocal delta_last_ts, delta_emitted
+                if not text_so_far:
+                    return
+                if _should_cancel_stream():
+                    return
+                now_d = time.monotonic()
+                is_first_for_idx = msg_idx not in delta_last_len
+                prev_len = delta_last_len.get(msg_idx, 0)
+                if (not is_first_for_idx) and (now_d - delta_last_ts) < 0.08 and (len(text_so_far) - prev_len) < 12:
+                    return
+                with self._lock:
+                    if self._active_session_id != start_sid or self._session_epoch != start_session_epoch:
+                        return
+                    if is_pilot and self._is_pilot_job_stale_locked(job, self._store.get_config()):
+                        return
+                    dtid = _ensure_draft_turn_id_locked()
+                spk_clean = (
+                    default_llm.redact(card_loader.clean_speaker_label(speaker_so_far), secrets)
+                    if speaker_so_far
+                    else ""
+                )
+                txt_clean = default_llm.redact(text_so_far, secrets)
+                delta_last_ts = now_d
+                delta_last_len[msg_idx] = len(text_so_far)
+                delta_emitted = True
+                self._broadcast(
+                    "message_delta",
+                    {"turn_id": dtid, "msg_idx": int(msg_idx), "speaker": spk_clean, "text": txt_clean},
+                )
 
             def _should_cancel_stream() -> bool:
                 nonlocal stream_cancelled, pipeline_stale
@@ -4370,9 +4653,7 @@ class WatcherEngine:
                             pipeline_stale = True
                         return
                     if is_pilot and not turn_id:
-                        self._pilot_turn_seq += 1
-                        turn_id = f"pt_{self._pilot_turn_seq}"
-                        self._pilot_active_turn_id = turn_id
+                        _ensure_draft_turn_id_locked()
                     msg_obj = self._append_message_locked(
                         role="assistant",
                         speaker=spk,
@@ -4394,7 +4675,10 @@ class WatcherEngine:
                     if is_pilot and cur_m_idx == 0:
                         already_emitted_lead = True
                         lead_emitted_ts = now_emit
-                    self._broadcast("message", msg_obj)
+                    if (not is_pilot) and draft_turn_id:
+                        self._broadcast("message", {**msg_obj, "turn_id": draft_turn_id, "msg_idx": cur_m_idx})
+                    else:
+                        self._broadcast("message", msg_obj)
 
             stream_enabled = bool(cfg.get("stream_enabled", True))
             if stream_enabled and sig_llm_params is not None and (
@@ -4403,6 +4687,8 @@ class WatcherEngine:
                 call_kwargs["stream"] = True
                 call_kwargs["on_message"] = _on_stream_message
                 call_kwargs["should_cancel"] = _should_cancel_stream
+                if has_llm_var_kw or "on_text_delta" in sig_llm_params:
+                    call_kwargs["on_text_delta"] = _on_text_delta
 
             t_llm_start = time.monotonic()
             raw = self._llm.call_llm(**call_kwargs)
@@ -4431,6 +4717,7 @@ class WatcherEngine:
                     self._cooldown_until = time.monotonic() + float(cfg.get("cooldown_sec", 20))
                 if need_cancel_broadcast:
                     self.broadcast_state()
+                _clear_draft_once()
                 return
             parsed = self._llm.parse_llm_messages(raw, default_speaker=default_speaker)
             remaining_parsed = parsed[streamed_parsed_count:] if streamed_parsed_count < len(parsed) else []
@@ -4587,8 +4874,12 @@ class WatcherEngine:
                         self._pilot_last_emitted_ts = time.monotonic()
                 for upd_ev in updated_stream_events:
                     self._broadcast("message_updated", upd_ev)
-                for m in new_msgs:
-                    self._broadcast("message", m)
+                for r_idx, m in enumerate(new_msgs):
+                    if (not is_pilot) and draft_turn_id:
+                        self._broadcast("message", {**m, "turn_id": draft_turn_id, "msg_idx": len(streamed_records) + r_idx})
+                    else:
+                        self._broadcast("message", m)
+                _clear_draft_once()
                 if (streamed_records or new_msgs) and not self._shutdown_event.is_set():
                     cur_cfg_sum = self._store.get_config()
                     if cur_cfg_sum.get("memory_enabled", True) and self._store.has_credentials(cur_cfg_sum["provider"]):
@@ -4659,6 +4950,7 @@ class WatcherEngine:
             except Exception:
                 pass
         finally:
+            _clear_draft_once()
             try:
                 cur_cfg = self._store.get_config()
             except Exception:

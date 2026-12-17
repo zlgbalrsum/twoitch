@@ -118,6 +118,9 @@
   const CHAT_INPUT_PLACEHOLDER_PENDING = "확인 대기 중인 동작이 있어요 · 대답하거나 위 버튼으로 진행하세요...";
   const SSE_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000];
   const MSG_DELETE_CONFIRM_MS = 3000;
+  const MSG_EDIT_MAX = 12000;
+  const TTS_CACHE_CLEAR_CONFIRM_MS = 3000;
+  const CONFIG_IMPORT_MAX_BYTES = 256 * 1024;
   const QUICK_CHIPS_MEDIA = ["ㅋㅋㅋ", "오 예쁘다", "방금 뭐야?", "분위기 좋다", "내용 요약해줘"];
   const QUICK_CHIPS_GAME = ["화이팅!", "무서워...", "스크롤 내려봐", "뒤로 가봐", "잠깐 멈춰", "자세히 읽어줘"];
   const VALID_NOTIFY_SOUNDS = new Set(["off", "soft", "pop"]);
@@ -192,6 +195,7 @@
     btnQuickShield: $("btnQuickShield"),
     btnTheater: $("btnTheater"),
     btnToggleSidebar: $("btnToggleSidebar"),
+    btnShortcuts: $("btnShortcuts"),
     btnCloseSidebar: $("btnCloseSidebar"),
     drawerBackdrop: $("drawerBackdrop"),
     sidebar: $("sidebar"),
@@ -211,6 +215,9 @@
     btnSessionNew: $("btnSessionNew"),
     btnSessionRename: $("btnSessionRename"),
     btnSessionDelete: $("btnSessionDelete"),
+    btnDupSession: $("btnDupSession"),
+    sessionExportFormat: $("sessionExportFormat"),
+    btnExportSession: $("btnExportSession"),
     sessionRenameRow: $("sessionRenameRow"),
     sessionRenameInput: $("sessionRenameInput"),
     btnSessionRenameSave: $("btnSessionRenameSave"),
@@ -272,6 +279,8 @@
     ttsVoiceMapList: $("ttsVoiceMapList"),
     ttsSpeakerInput: $("ttsSpeakerInput"),
     btnAddTtsSpeaker: $("btnAddTtsSpeaker"),
+    ttsCacheInfo: $("ttsCacheInfo"),
+    btnClearTtsCache: $("btnClearTtsCache"),
     btnSaveTts: $("btnSaveTts"),
     btnTestNotify: $("btnTestNotify"),
     notifyVolume: $("notifyVolume"),
@@ -299,6 +308,8 @@
     previewShieldVeil: $("previewShieldVeil"),
     pilotTargetDot: $("pilotTargetDot"),
     previewShieldSelect: $("previewShieldSelect"),
+    previewPointRow: $("previewPointRow"),
+    btnPreviewPointMode: $("btnPreviewPointMode"),
     previewHint: $("previewHint"),
     diffValue: $("diffValue"),
     diffFill: $("diffFill"),
@@ -374,6 +385,9 @@
     btnEntriesAll: $("btnEntriesAll"),
     btnEntriesChar: $("btnEntriesChar"),
     btnEntriesNone: $("btnEntriesNone"),
+    cardEntrySearch: $("cardEntrySearch"),
+    btnCardSelectVisible: $("btnCardSelectVisible"),
+    btnCardClearVisible: $("btnCardClearVisible"),
     outputLanguage: $("outputLanguage"),
     extraInstruction: $("extraInstruction"),
 
@@ -429,6 +443,9 @@
     btnSaveAuto: $("btnSaveAuto"),
     btnClearChat: $("btnClearChat"),
     btnSaveLog: $("btnSaveLog"),
+    btnExportConfig: $("btnExportConfig"),
+    btnImportConfig: $("btnImportConfig"),
+    configImportInput: $("configImportInput"),
 
     panelPilot: $("panelPilot"),
     chkPilotEnabled: $("chkPilotEnabled"),
@@ -461,6 +478,8 @@
     btnPilotLogRefresh: $("btnPilotLogRefresh"),
     btnPilotLogCopy: $("btnPilotLogCopy"),
     btnPilotLogClose: $("btnPilotLogClose"),
+    shortcutsModal: $("shortcutsModal"),
+    btnShortcutsClose: $("btnShortcutsClose"),
     pilotConfirmBanner: $("pilotConfirmBanner"),
     pilotConfirmText: $("pilotConfirmText"),
     btnPilotApprove: $("btnPilotApprove"),
@@ -550,6 +569,13 @@
     pilotCohostsSig: "",
     pendingPilotCohostsRender: false,
     pilotDotTimer: null,
+    pilotPointDot: null,
+    previewPointMode: false,
+    activeEditRow: null,
+    ttsCacheClearConfirm: false,
+    ttsCacheClearTimer: null,
+    ttsCacheBusy: false,
+    shortcutsPrevFocus: null,
     lastPilotTtsPlaying: false,
     lastPilotTtsPending: 0,
     lastPilotTtsTurnId: "",
@@ -5761,6 +5787,7 @@
     if (opts.persistLocal !== false) {
       writeStorage(LS_KEYS.previewShield, val);
     }
+    syncPreviewPointModeUi();
   }
 
   function parsePilotActionTs(tsOrAction) {
@@ -5808,6 +5835,71 @@
     };
   }
 
+  function getPreviewImageRenderRect() {
+    const img = el.previewImg;
+    const box = el.previewBox;
+    if (!img || img.hidden || !box || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
+      return null;
+    }
+    const imgRect = img.getBoundingClientRect();
+    const boxRect = box.getBoundingClientRect();
+    if (!(imgRect.width > 0) || !(imgRect.height > 0)) {
+      return null;
+    }
+    const nw = img.naturalWidth;
+    const nh = img.naturalHeight;
+    const scale = Math.min(imgRect.width / nw, imgRect.height / nh);
+    const rw = nw * scale;
+    const rh = nh * scale;
+    const padX = (imgRect.width - rw) / 2;
+    const padY = (imgRect.height - rh) / 2;
+    const ox = (imgRect.left - boxRect.left) - (box.clientLeft || 0) + padX;
+    const oy = (imgRect.top - boxRect.top) - (box.clientTop || 0) + padY;
+    const left = boxRect.left + (box.clientLeft || 0) + ox;
+    const top = boxRect.top + (box.clientTop || 0) + oy;
+    return { left, top, ox, oy, rw, rh };
+  }
+
+  function syncPreviewPointModeUi() {
+    const enabled = Boolean(state.pilotEnabled);
+    if (!enabled && state.previewPointMode) {
+      state.previewPointMode = false;
+    }
+    const active = enabled && Boolean(state.previewPointMode);
+    if (el.previewPointRow) el.previewPointRow.hidden = !enabled;
+    if (el.btnPreviewPointMode) {
+      el.btnPreviewPointMode.hidden = !enabled;
+      el.btnPreviewPointMode.disabled = !enabled || Boolean(state.pilotBusy || state.busy);
+      el.btnPreviewPointMode.classList.toggle("active", active);
+      el.btnPreviewPointMode.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    if (el.previewBox) {
+      el.previewBox.classList.toggle("is-point-mode", active && state.previewShield !== "hide");
+    }
+  }
+
+  function handlePreviewImgClick(ev) {
+    if (!ev || !(ev.shiftKey || state.previewPointMode)) return;
+    if (!state.pilotEnabled || state.previewShield === "hide") return;
+    if (state.pilotBusy || state.busy) return;
+    if (typeof ev.clientX !== "number" || typeof ev.clientY !== "number") return;
+    const rect = getPreviewImageRenderRect();
+    if (!rect || !(rect.rw > 0) || !(rect.rh > 0)) return;
+    const nx = (ev.clientX - rect.left) / rect.rw;
+    const ny = (ev.clientY - rect.top) / rect.rh;
+    if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+    if (typeof ev.preventDefault === "function") ev.preventDefault();
+    const hx = Math.max(0, Math.min(1, Number(nx.toFixed(4))));
+    const hy = Math.max(0, Math.min(1, Number(ny.toFixed(4))));
+    state.pilotPointDot = { x: hx, y: hy, ts: Date.now() };
+    renderPilotTargetDot();
+    postPilotAction(
+      "/api/pilot/step",
+      buildPilotHwndBody({ user_text: "여기 눌러줘", hint_x: hx, hint_y: hy }),
+      null
+    );
+  }
+
   function renderPilotTargetDot() {
     if (state.pilotDotTimer) {
       window.clearTimeout(state.pilotDotTimer);
@@ -5820,43 +5912,45 @@
       dot.className = "pilot-target-dot";
     };
     const placeDot = (coords, cls) => {
-      const img = el.previewImg;
-      const box = el.previewBox;
-      if (!img || img.hidden || !box || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
+      const rect = getPreviewImageRenderRect();
+      if (!rect) {
         hideDot();
         return;
       }
-      const imgRect = img.getBoundingClientRect();
-      const boxRect = box.getBoundingClientRect();
-      if (!(imgRect.width > 0) || !(imgRect.height > 0)) {
-        hideDot();
-        return;
-      }
-      const nw = img.naturalWidth;
-      const nh = img.naturalHeight;
-      const scale = Math.min(imgRect.width / nw, imgRect.height / nh);
-      const rw = nw * scale;
-      const rh = nh * scale;
-      const ox = (imgRect.left - boxRect.left) - (box.clientLeft || 0) + (imgRect.width - rw) / 2;
-      const oy = (imgRect.top - boxRect.top) - (box.clientTop || 0) + (imgRect.height - rh) / 2;
       dot.className = cls;
-      dot.style.left = `${(ox + coords.x * rw).toFixed(2)}px`;
-      dot.style.top = `${(oy + coords.y * rh).toFixed(2)}px`;
+      dot.style.left = `${(rect.ox + coords.x * rect.rw).toFixed(2)}px`;
+      dot.style.top = `${(rect.oy + coords.y * rect.rh).toFixed(2)}px`;
       dot.hidden = false;
     };
     const pending = state.pilot && state.pilot.pending_action;
     const pendingCoords = getPilotClickCoords(pending);
     if (pendingCoords) {
+      state.pilotPointDot = null;
       placeDot(pendingCoords, "pilot-target-dot is-pending");
       return;
     }
     const last = state.pilot && state.pilot.last_action;
     const lastDone = Boolean(last && typeof last === "object" && String(last.status || "").toLowerCase() === "done");
     const lastCoords = lastDone ? getPilotClickCoords(last) : null;
+    const lastTsMs = lastCoords ? parsePilotActionTs(last) : null;
+    if (state.pilotPointDot) {
+      const pAge = Date.now() - state.pilotPointDot.ts;
+      const superseded = lastTsMs !== null && lastTsMs >= state.pilotPointDot.ts;
+      if (!state.pilotEnabled || superseded || pAge < -30000 || pAge > PILOT_DOT_TTL_MS) {
+        state.pilotPointDot = null;
+      } else {
+        placeDot(state.pilotPointDot, "pilot-target-dot is-pending");
+        const remain = Math.max(50, PILOT_DOT_TTL_MS - Math.max(0, pAge) + 50);
+        state.pilotDotTimer = window.setTimeout(() => {
+          state.pilotDotTimer = null;
+          renderPilotTargetDot();
+        }, remain);
+        return;
+      }
+    }
     if (lastCoords) {
-      const tsMs = parsePilotActionTs(last);
-      if (tsMs !== null) {
-        const age = Date.now() - tsMs;
+      if (lastTsMs !== null) {
+        const age = Date.now() - lastTsMs;
         if (age >= -30000 && age <= PILOT_DOT_TTL_MS) {
           placeDot(lastCoords, "pilot-target-dot is-done");
           const remain = Math.max(50, PILOT_DOT_TTL_MS - Math.max(0, age) + 50);
@@ -6241,6 +6335,7 @@
       el.chatInput.placeholder = pending ? CHAT_INPUT_PLACEHOLDER_PENDING : CHAT_INPUT_PLACEHOLDER_DEFAULT;
     }
 
+    syncPreviewPointModeUi();
     renderPilotTargetDot();
     syncBrandLiveState();
     syncTopStatusPill();
@@ -6502,6 +6597,31 @@
     if (prev && typeof prev.focus === "function") prev.focus();
   }
 
+  function openShortcutsModal() {
+    if (!el.shortcutsModal) return;
+    state.shortcutsPrevFocus = document.activeElement;
+    el.shortcutsModal.hidden = false;
+    if (el.btnShortcutsClose && typeof el.btnShortcutsClose.focus === "function") {
+      el.btnShortcutsClose.focus();
+    }
+  }
+
+  function closeShortcutsModal() {
+    if (!el.shortcutsModal || el.shortcutsModal.hidden) return;
+    el.shortcutsModal.hidden = true;
+    const prev = state.shortcutsPrevFocus;
+    state.shortcutsPrevFocus = null;
+    if (prev && typeof prev.focus === "function") prev.focus();
+  }
+
+  function isEditableTarget(target) {
+    const node = target || document.activeElement;
+    if (!node || !node.tagName) return false;
+    const tag = String(node.tagName).toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return Boolean(node.isContentEditable);
+  }
+
   function stopPilot() {
     return postPilotAction("/api/pilot/stop", {}, "자동 진행을 멈췄어요.", { allowWhileBusy: true });
   }
@@ -6656,9 +6776,17 @@
         if (ev.target === el.pilotLogModal) closePilotLogModal();
       });
     }
+    if (el.btnPreviewPointMode) {
+      el.btnPreviewPointMode.addEventListener("click", () => {
+        if (!state.pilotEnabled) return;
+        state.previewPointMode = !state.previewPointMode;
+        syncPreviewPointModeUi();
+      });
+    }
     if (el.previewImg) {
       el.previewImg.addEventListener("load", () => renderPilotTargetDot());
       el.previewImg.addEventListener("error", () => renderPilotTargetDot());
+      el.previewImg.addEventListener("click", handlePreviewImgClick);
     }
     if (typeof ResizeObserver === "function" && el.previewBox) {
       if (state.previewBoxObserver) state.previewBoxObserver.disconnect();
@@ -6867,6 +6995,9 @@
     el.sessionSelect.disabled = state.sessionBusy || list.length === 0;
     if (el.btnSessionNew) el.btnSessionNew.disabled = state.sessionBusy;
     if (el.btnSessionRename) el.btnSessionRename.disabled = state.sessionBusy || !activeId;
+    if (el.btnDupSession) el.btnDupSession.disabled = state.sessionBusy || !activeId;
+    if (el.btnExportSession) el.btnExportSession.disabled = state.sessionBusy || !activeId;
+    if (el.sessionExportFormat) el.sessionExportFormat.disabled = state.sessionBusy || !activeId;
     if (el.btnSessionDelete) {
       el.btnSessionDelete.disabled = state.sessionBusy || !activeId || list.length <= 1;
       el.btnSessionDelete.title = list.length <= 1 ? "대화방이 1개뿐이면 지울 수 없어요" : "현재 대화방 삭제";
@@ -6879,6 +7010,7 @@
   async function createSession() {
     if (state.sessionBusy) return;
     stopTts();
+    clearMessageDrafts();
     resetSessionDeleteConfirm();
     closeSessionRename();
     const prevId = state.activeSessionId;
@@ -6913,6 +7045,7 @@
   async function switchSession(id) {
     if (state.sessionBusy || !id || String(id) === String(state.activeSessionId)) return;
     stopTts();
+    clearMessageDrafts();
     resetSessionDeleteConfirm();
     closeSessionRename();
     const prevId = state.activeSessionId;
@@ -7011,6 +7144,7 @@
     }
     resetSessionDeleteConfirm();
     stopTts();
+    clearMessageDrafts();
     setSessionBusy(true);
     try {
       const res = await apiFetch("/api/sessions/delete", {
@@ -7037,6 +7171,72 @@
     } finally {
       setSessionBusy(false);
     }
+  }
+
+  function triggerFileDownload(url, fallbackFilename = "") {
+    const a = document.createElement("a");
+    a.href = url;
+    if (fallbackFilename) a.download = fallbackFilename;
+    else a.setAttribute("download", "");
+    a.hidden = true;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  async function duplicateSession() {
+    if (state.sessionBusy) return;
+    const sid = (el.sessionSelect && el.sessionSelect.value) || state.activeSessionId || "";
+    stopTts();
+    clearMessageDrafts();
+    resetSessionDeleteConfirm();
+    closeSessionRename();
+    setSessionBusy(true);
+    try {
+      const payload = sid ? { id: String(sid), switch: true } : { switch: true };
+      const res = await apiFetch("/api/sessions/duplicate", {
+        method: "POST",
+        body: payload,
+      });
+      if (!res || typeof res !== "object" || res.ok === false) {
+        throw new Error((res && res.error) || "대화방을 복제하지 못했어요.");
+      }
+      if (res.state) {
+        applyState(res.state);
+      } else {
+        const nextId = res.id || (res.session && res.session.id) || "";
+        if (nextId) state.activeSessionId = String(nextId);
+        if (res.session && res.session.id && !state.sessions.some((s) => s && String(s.id) === String(res.session.id))) {
+          state.sessions = [...state.sessions, res.session];
+        }
+        renderSessions({ force: true });
+        await syncState();
+      }
+      if (Array.isArray(res.messages)) {
+        renderMessagesBulk(res.messages);
+      } else {
+        await loadMessages();
+      }
+      showToast("대화방을 복제했어요.", "ok");
+    } catch (err) {
+      showToast(`대화방 복제 실패: ${formatError(err)}`, "err");
+    } finally {
+      setSessionBusy(false);
+    }
+  }
+
+  function exportSession() {
+    const sid = (el.sessionSelect && el.sessionSelect.value) || state.activeSessionId || "";
+    if (!sid) {
+      showToast("내보낼 대화방이 없어요.", "warn");
+      return;
+    }
+    const rawFmt = el.sessionExportFormat ? String(el.sessionExportFormat.value || "md").toLowerCase() : "md";
+    const fmt = rawFmt === "txt" || rawFmt === "json" ? rawFmt : "md";
+    triggerFileDownload(
+      `/api/sessions/export?id=${encodeURIComponent(String(sid))}&format=${encodeURIComponent(fmt)}`,
+      `twoitch-chat.${fmt}`
+    );
   }
 
   function updateMemoryCount() {
@@ -7338,6 +7538,7 @@
 
       const label = document.createElement("label");
       label.className = "entry-item";
+      label.dataset.entrySearch = title.toLowerCase();
 
       const left = document.createElement("span");
       left.className = "entry-left";
@@ -7385,6 +7586,7 @@
       label.appendChild(right);
       el.entryList.appendChild(label);
     });
+    filterCardEntries();
     renderAvatarPanel();
   }
 
@@ -7447,6 +7649,29 @@
     });
     if (mode === "char" && !hasCharFlag && state.cardEntries.length > 0) {
       showToast("인물 구분 정보가 없어 첫 항목만 선택했습니다.", "warn");
+    }
+    state.selectedEntries = collectSelectedEntries();
+    renderAvatarPanel();
+    scheduleCardSelect(true);
+  }
+
+  function filterCardEntries() {
+    if (!el.entryList) return;
+    const q = el.cardEntrySearch ? String(el.cardEntrySearch.value || "").trim().toLowerCase() : "";
+    for (const row of Array.from(el.entryList.children || [])) {
+      if (!row || !row.classList || !row.classList.contains("entry-item")) continue;
+      const hay = String((row.dataset && row.dataset.entrySearch) || row.textContent || "").toLowerCase();
+      row.hidden = Boolean(q) && !hay.includes(q);
+    }
+  }
+
+  function setVisibleEntriesChecked(checked) {
+    if (!el.entryList) return;
+    const next = Boolean(checked);
+    for (const row of Array.from(el.entryList.children || [])) {
+      if (!row || row.hidden || !row.classList || !row.classList.contains("entry-item")) continue;
+      const cb = typeof row.querySelector === "function" ? row.querySelector('input[type="checkbox"]') : null;
+      if (cb) cb.checked = next;
     }
     state.selectedEntries = collectSelectedEntries();
     renderAvatarPanel();
@@ -7712,7 +7937,12 @@
     let matched = 0;
     for (const row of rows) {
       const isAi = row.classList && row.classList.contains("msg-ai");
+      const isDraft = row.classList && row.classList.contains("msg-draft");
       const speakerHide = isAi && Boolean(target) && normalizeSpeakerName(row.dataset.speaker) !== target;
+      if (isDraft) {
+        row.hidden = speakerHide;
+        continue;
+      }
       const searchHide = Boolean(q) && !String(row.textContent || "").toLowerCase().includes(q);
       row.hidden = speakerHide || searchHide;
       if (!row.hidden && q) matched += 1;
@@ -7800,7 +8030,7 @@
     let lastAi = null;
     for (let i = rows.length - 1; i >= 0; i -= 1) {
       const r = rows[i];
-      if (r && r.classList && r.classList.contains("msg-ai")) {
+      if (r && r.classList && r.classList.contains("msg-ai") && !r.classList.contains("msg-draft")) {
         lastAi = r;
         break;
       }
@@ -7840,11 +8070,12 @@
     }
     const row = findMessageRowByKey(id);
     if (!row) return false;
+    if (state.activeEditRow === row) state.activeEditRow = null;
     if (row.parentNode === el.chatList) el.chatList.removeChild(row);
     state.lastRenderedMsg = null;
     const nextSpeakers = [];
     for (const child of Array.from(el.chatList.children || [])) {
-      if (child && child.classList && child.classList.contains("msg-ai")) {
+      if (child && child.classList && child.classList.contains("msg-ai") && !child.classList.contains("msg-draft")) {
         const clean = normalizeSpeakerName(child.dataset && child.dataset.speaker);
         if (clean && !nextSpeakers.includes(clean)) nextSpeakers.push(clean);
       }
@@ -7877,6 +8108,249 @@
       }
     }
     return Boolean(row);
+  }
+
+  function upsertMessageDraft(data) {
+    if (!data || typeof data !== "object" || !el.chatList) return null;
+    const turnId = data.turn_id !== undefined && data.turn_id !== null ? String(data.turn_id).trim() : "";
+    const hasIdx = data.msg_idx !== undefined && data.msg_idx !== null && data.msg_idx !== "";
+    if (!turnId || !hasIdx || typeof data.text !== "string") return null;
+    const draftKey = `${turnId}:${String(data.msg_idx)}`;
+    const follow = state.autoFollow || isNearBottom();
+    let row = null;
+    for (const child of Array.from(el.chatList.children || [])) {
+      if (child && child.dataset && child.dataset.draftKey === draftKey) {
+        row = child;
+        break;
+      }
+    }
+    const rawSpeaker = String(data.speaker || "").trim();
+    const displaySpeaker = rawSpeaker || "응답 작성 중...";
+    const cleanSpeaker = rawSpeaker ? (normalizeSpeakerName(rawSpeaker) || rawSpeaker) : "";
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "msg msg-ai msg-draft";
+      row.dataset.draftKey = draftKey;
+      row.dataset.draftTurnId = turnId;
+      const body = document.createElement("div");
+      body.className = "msg-body";
+      const head = document.createElement("div");
+      head.className = "msg-head";
+      const who = document.createElement("span");
+      who.className = "msg-speaker";
+      head.appendChild(who);
+      const bubble = document.createElement("div");
+      bubble.className = "msg-bubble";
+      body.appendChild(head);
+      body.appendChild(bubble);
+      row.appendChild(body);
+      el.chatList.appendChild(row);
+    }
+    row.dataset.speaker = rawSpeaker;
+    if (cleanSpeaker) applySpeakerColorVars(row, cleanSpeaker);
+    if (state.activeSpeaker && cleanSpeaker && cleanSpeaker !== state.activeSpeaker) {
+      row.hidden = true;
+    } else if (!state.activeSpeaker) {
+      row.hidden = false;
+    }
+    const whoEl = row.querySelector(".msg-speaker");
+    if (whoEl) whoEl.textContent = displaySpeaker;
+    const bubbleEl = row.querySelector(".msg-bubble");
+    if (bubbleEl) bubbleEl.textContent = data.text;
+    updateEmptyBanner();
+    if (follow) scrollToBottom(true);
+    return row;
+  }
+
+  function removeMessageDraft(draftKey) {
+    if (!draftKey || !el.chatList) return false;
+    const key = String(draftKey);
+    let removed = false;
+    for (const child of Array.from(el.chatList.children || [])) {
+      if (child && child.classList && child.classList.contains("msg-draft") && child.dataset && child.dataset.draftKey === key) {
+        if (child.parentNode === el.chatList) el.chatList.removeChild(child);
+        removed = true;
+      }
+    }
+    if (removed) updateEmptyBanner();
+    return removed;
+  }
+
+  function clearMessageDrafts(turnId = "") {
+    if (!el.chatList) return 0;
+    const target = turnId !== undefined && turnId !== null ? String(turnId).trim() : "";
+    let count = 0;
+    for (const child of Array.from(el.chatList.children || [])) {
+      if (!child || !child.classList || !child.classList.contains("msg-draft")) continue;
+      if (target && (!child.dataset || child.dataset.draftTurnId !== target)) continue;
+      if (child.parentNode === el.chatList) el.chatList.removeChild(child);
+      count += 1;
+    }
+    if (count > 0) updateEmptyBanner();
+    return count;
+  }
+
+  function setMessageEditedBadge(row, edited) {
+    if (!row || !edited) return;
+    const head = typeof row.querySelector === "function" ? row.querySelector(".msg-head") : null;
+    if (!head) return;
+    if (typeof head.querySelector === "function" && head.querySelector(".msg-edited")) return;
+    const badge = document.createElement("span");
+    badge.className = "msg-edited";
+    badge.textContent = "(수정됨)";
+    head.appendChild(badge);
+  }
+
+  function applyMessageUpdated(data) {
+    if (!data || typeof data !== "object") return false;
+    const id = data.id !== undefined && data.id !== null ? String(data.id) : "";
+    if (!id) return false;
+    const row = findMessageRowByKey(id);
+    if (row && typeof data.text === "string") {
+      row.dataset.rawText = data.text;
+      const body = typeof row.querySelector === "function" ? row.querySelector(".msg-body") : null;
+      const bubble = body && typeof body.querySelector === "function" ? body.querySelector(".msg-bubble") : null;
+      if (body) body.dataset.rawText = data.text;
+      if (body && bubble && (!row.classList || !row.classList.contains("is-editing"))) {
+        renderMessageContent(body, bubble, data.text);
+      }
+    }
+    if (typeof data.tts === "string") {
+      updateMessageTtsById(id, data.tts);
+    }
+    if (row && data.edited === true) {
+      setMessageEditedBadge(row, true);
+    }
+    if (row && state.chatSearchQuery) applySpeakerFilter();
+    return Boolean(row);
+  }
+
+  function cancelInlineMessageEdit(row, opts = {}) {
+    if (!row) return;
+    const body = typeof row.querySelector === "function" ? row.querySelector(".msg-body") : null;
+    if (body) {
+      for (const child of Array.from(body.children || [])) {
+        if (child && child.classList && child.classList.contains("msg-edit-wrap")) {
+          body.removeChild(child);
+        } else if (child && child.classList && child.classList.contains("msg-stickers")) {
+          child.hidden = false;
+        }
+      }
+      const bubble = typeof body.querySelector === "function" ? body.querySelector(".msg-bubble") : null;
+      if (bubble) {
+        bubble.hidden = false;
+        if (!opts.skipRender && row.dataset && typeof row.dataset.rawText === "string") {
+          renderMessageContent(body, bubble, row.dataset.rawText);
+        }
+      }
+    }
+    if (row.classList) row.classList.remove("is-editing");
+    if (state.activeEditRow === row) state.activeEditRow = null;
+  }
+
+  function startInlineMessageEdit(row, rawId) {
+    if (!row || (row.classList && row.classList.contains("is-editing"))) return;
+    if (state.activeEditRow && state.activeEditRow !== row) {
+      cancelInlineMessageEdit(state.activeEditRow);
+    }
+    const body = typeof row.querySelector === "function" ? row.querySelector(".msg-body") : null;
+    const bubble = body && typeof body.querySelector === "function" ? body.querySelector(".msg-bubble") : null;
+    if (!body || !bubble) return;
+    row.classList.add("is-editing");
+    state.activeEditRow = row;
+    bubble.hidden = true;
+    for (const child of Array.from(body.children || [])) {
+      if (child && child.classList && child.classList.contains("msg-stickers")) {
+        child.hidden = true;
+      }
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "msg-edit-wrap";
+    const ta = document.createElement("textarea");
+    ta.className = "control textarea msg-edit-input";
+    ta.maxLength = MSG_EDIT_MAX;
+    ta.rows = 3;
+    ta.value = String((row.dataset && row.dataset.rawText) || "");
+    ta.setAttribute("aria-label", "메시지 편집");
+    const actions = document.createElement("div");
+    actions.className = "msg-edit-actions";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-primary btn-xs btn-msg-edit-save";
+    saveBtn.textContent = "저장";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-xs btn-msg-edit-cancel";
+    cancelBtn.textContent = "취소";
+    let saving = false;
+    const save = async () => {
+      if (saving) return;
+      const next = String(ta.value || "").trim();
+      if (!next) {
+        showToast("메시지 내용을 입력해 주세요.", "warn");
+        return;
+      }
+      if (next.length > MSG_EDIT_MAX) {
+        showToast(`메시지는 ${MSG_EDIT_MAX.toLocaleString("ko-KR")}자까지 입력할 수 있어요.`, "warn");
+        return;
+      }
+      saving = true;
+      ta.disabled = true;
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/chat/edit", {
+          method: "POST",
+          body: { id: String(rawId), text: next },
+        });
+        if (res && res.ok === false) {
+          throw new Error(res.error || "메시지를 수정하지 못했어요.");
+        }
+        cancelInlineMessageEdit(row, { skipRender: true });
+        applyMessageUpdated({
+          id: res && res.id !== undefined ? res.id : rawId,
+          text: res && typeof res.text === "string" ? res.text : next,
+          tts: res && typeof res.tts === "string" ? res.tts : undefined,
+          edited: true,
+        });
+      } catch (err) {
+        showToast(`메시지 수정 실패: ${formatError(err)}`, "err");
+        ta.disabled = false;
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+      } finally {
+        saving = false;
+      }
+    };
+    saveBtn.addEventListener("click", save);
+    cancelBtn.addEventListener("click", () => cancelInlineMessageEdit(row));
+    ta.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        save();
+      } else if (ev.key === "Escape") {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        cancelInlineMessageEdit(row);
+      }
+    });
+    actions.appendChild(saveBtn);
+    actions.appendChild(cancelBtn);
+    wrap.appendChild(ta);
+    wrap.appendChild(actions);
+    body.appendChild(wrap);
+    if (typeof ta.focus === "function") ta.focus();
+  }
+
+  function createEditMessageButton(row, rawId, msgKey) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "msg-copy btn-msg-edit";
+    btn.dataset.msgKey = msgKey;
+    btn.textContent = "수정";
+    btn.setAttribute("aria-label", "메시지 수정");
+    btn.addEventListener("click", () => startInlineMessageEdit(row, rawId));
+    return btn;
   }
 
   async function regenerateLastTurn() {
@@ -8097,7 +8571,10 @@
     copyBtn.className = "msg-copy";
     copyBtn.textContent = "복사";
     copyBtn.setAttribute("aria-label", "메시지 복사");
-    copyBtn.addEventListener("click", () => copyTextToClipboard(text, copyBtn));
+    copyBtn.addEventListener("click", () => {
+      const latest = row.dataset.rawText !== undefined ? row.dataset.rawText : text;
+      copyTextToClipboard(latest, copyBtn);
+    });
 
     const hasServerId = msg.id !== undefined && msg.id !== null;
     row.dataset.rawText = text;
@@ -8105,7 +8582,14 @@
     row.dataset.hasMsgTts = hasMsgTts ? "1" : "0";
     if (role === "user") {
       if (hasServerId) head.appendChild(createDeleteMessageButton(msg.id, msgKey));
+      if (hasServerId) head.appendChild(createEditMessageButton(row, msg.id, msgKey));
       head.appendChild(copyBtn);
+      if (msg.edited === true) {
+        const ed = document.createElement("span");
+        ed.className = "msg-edited";
+        ed.textContent = "(수정됨)";
+        head.appendChild(ed);
+      }
       if (msg.has_image) {
         const badge = document.createElement("span");
         badge.className = "img-badge";
@@ -8139,6 +8623,12 @@
         badge.textContent = "화면 첨부";
         head.appendChild(badge);
       }
+      if (msg.edited === true) {
+        const ed = document.createElement("span");
+        ed.className = "msg-edited";
+        ed.textContent = "(수정됨)";
+        head.appendChild(ed);
+      }
       const ttsBtn = document.createElement("button");
       ttsBtn.type = "button";
       ttsBtn.className = "msg-copy btn-msg-tts";
@@ -8160,6 +8650,7 @@
       regenBtn.hidden = true;
       regenBtn.addEventListener("click", () => regenerateLastTurn());
       head.appendChild(copyBtn);
+      if (hasServerId) head.appendChild(createEditMessageButton(row, msg.id, msgKey));
       head.appendChild(ttsBtn);
       head.appendChild(regenBtn);
       if (hasServerId) head.appendChild(createDeleteMessageButton(msg.id, msgKey));
@@ -8205,9 +8696,24 @@
         renderAvatarPanel();
       }
     }
+    const draftTurnId = msg.pilot_turn_id !== undefined && msg.pilot_turn_id !== null && msg.pilot_turn_id !== ""
+      ? String(msg.pilot_turn_id).trim()
+      : (msg.turn_id !== undefined && msg.turn_id !== null && msg.turn_id !== "" ? String(msg.turn_id).trim() : "");
+    const draftMsgIdx = msg.pilot_msg_idx !== undefined && msg.pilot_msg_idx !== null && msg.pilot_msg_idx !== ""
+      ? msg.pilot_msg_idx
+      : (msg.msg_idx !== undefined && msg.msg_idx !== null && msg.msg_idx !== "" ? msg.msg_idx : null);
+    if (draftTurnId && draftMsgIdx !== null) {
+      removeMessageDraft(`${draftTurnId}:${String(draftMsgIdx)}`);
+    }
     const grouped = shouldGroupWithPrev(msg);
     const node = buildMessageNode(msg, { animate: true, grouped });
+    const trailingDrafts = Array.from(el.chatList.children || []).filter(
+      (c) => c && c.classList && c.classList.contains("msg-draft")
+    );
     el.chatList.appendChild(node);
+    for (const d of trailingDrafts) {
+      el.chatList.appendChild(d);
+    }
     while (el.chatList.children.length > CHAT_DOM_MAX) {
       const removed = el.chatList.firstChild;
       if (!removed) break;
@@ -8229,6 +8735,7 @@
   }
 
   function clearMessageList() {
+    state.activeEditRow = null;
     clearChildren(el.chatList);
     state.seenMsgIds.clear();
     state.lastRenderedMsg = null;
@@ -8385,6 +8892,112 @@
     }
   }
 
+  function formatBytes(raw) {
+    const n = Math.max(0, Number(raw) || 0);
+    if (n === 0) return "0 KB";
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+    return `${Math.round(n)} B`;
+  }
+
+  function resetTtsCacheClearConfirm() {
+    if (state.ttsCacheClearTimer) {
+      window.clearTimeout(state.ttsCacheClearTimer);
+      state.ttsCacheClearTimer = null;
+    }
+    state.ttsCacheClearConfirm = false;
+    if (el.btnClearTtsCache) {
+      el.btnClearTtsCache.textContent = "비우기";
+      el.btnClearTtsCache.classList.remove("is-confirming");
+    }
+  }
+
+  async function loadTtsCacheStats() {
+    if (!el.ttsCacheInfo) return;
+    try {
+      const res = await apiFetch("/api/tts/cache");
+      if (!res || res.ok === false) return;
+      const files = Math.max(0, Number(res.files) || 0);
+      const bytes = Math.max(0, Number(res.bytes) || 0);
+      el.ttsCacheInfo.textContent = `캐시: ${files}개 (${formatBytes(bytes)})`;
+    } catch {
+      // ignore transient cache stat lookup failures
+    }
+  }
+
+  async function clearTtsCache() {
+    if (state.ttsCacheBusy || !el.btnClearTtsCache) return;
+    if (!state.ttsCacheClearConfirm) {
+      resetTtsCacheClearConfirm();
+      state.ttsCacheClearConfirm = true;
+      el.btnClearTtsCache.textContent = "비울까요?";
+      el.btnClearTtsCache.classList.add("is-confirming");
+      state.ttsCacheClearTimer = window.setTimeout(resetTtsCacheClearConfirm, TTS_CACHE_CLEAR_CONFIRM_MS);
+      return;
+    }
+    resetTtsCacheClearConfirm();
+    state.ttsCacheBusy = true;
+    el.btnClearTtsCache.disabled = true;
+    try {
+      const res = await apiFetch("/api/tts/cache/clear", { method: "POST", body: {} });
+      if (res && res.ok === false) {
+        throw new Error(res.error || "TTS 캐시를 비우지 못했어요.");
+      }
+      const removed = Math.max(0, Number(res && res.removed_files) || 0);
+      const freed = Math.max(0, Number(res && res.freed_bytes) || 0);
+      showToast(`TTS 캐시 ${removed}개(${formatBytes(freed)})를 비웠어요.`, "ok");
+      await loadTtsCacheStats();
+    } catch (err) {
+      showToast(`TTS 캐시 비우기 실패: ${formatError(err)}`, "err");
+    } finally {
+      state.ttsCacheBusy = false;
+      if (el.btnClearTtsCache) el.btnClearTtsCache.disabled = false;
+    }
+  }
+
+  async function importConfigFile(file) {
+    if (!file) return;
+    if (typeof file.size === "number" && file.size > CONFIG_IMPORT_MAX_BYTES) {
+      showToast("설정 파일은 256 KB 이하만 불러올 수 있어요.", "warn");
+      return;
+    }
+    try {
+      const rawText = typeof file.text === "function"
+        ? await file.text()
+        : await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(new Error("파일을 읽지 못했어요."));
+            reader.readAsText(file, "utf-8");
+          });
+      if (rawText.length > CONFIG_IMPORT_MAX_BYTES) {
+        showToast("설정 파일은 256 KB 이하만 불러올 수 있어요.", "warn");
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        showToast("올바른 JSON 설정 파일이 아니에요.", "err");
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        showToast("설정 JSON 형식이 올바르지 않아요.", "err");
+        return;
+      }
+      const res = await apiFetch("/api/config/import", { method: "POST", body: parsed });
+      if (res && res.ok === false) {
+        throw new Error(res.error || "설정을 불러오지 못했어요.");
+      }
+      const applied = Array.isArray(res && res.applied_keys) ? res.applied_keys.length : 0;
+      await loadConfig({ forceControls: true });
+      await syncState();
+      showToast(`설정 ${applied}개 항목을 불러왔어요.`, "ok");
+    } catch (err) {
+      showToast(`설정 불러오기 실패: ${formatError(err)}`, "err");
+    }
+  }
+
   /* ---------- SSE ---------- */
 
   function parseEventData(raw) {
@@ -8422,6 +9035,7 @@
       state.sse.close();
       state.sse = null;
     }
+    if (isReconnect) clearMessageDrafts();
     const es = new EventSource("/api/events");
     state.sse = es;
 
@@ -8430,6 +9044,7 @@
       state.sseRetryMs = SSE_BACKOFF_STEPS_MS[0];
       state.sseDisconnected = false;
       if (isReconnect) {
+        clearMessageDrafts();
         syncState();
         loadMessages({ preserveView: true });
       } else {
@@ -8461,11 +9076,18 @@
       removeMessageNodeById(id);
     });
 
-    es.addEventListener("message_updated", (ev) => {
+    es.addEventListener("message_delta", (ev) => {
+      upsertMessageDraft(parseEventData(ev.data));
+    });
+
+    es.addEventListener("message_draft_clear", (ev) => {
       const data = parseEventData(ev.data);
-      if (data && typeof data === "object" && typeof data.tts === "string") {
-        updateMessageTtsById(data.id, data.tts);
-      }
+      const turnId = data && typeof data === "object" ? data.turn_id : "";
+      clearMessageDrafts(turnId || "");
+    });
+
+    es.addEventListener("message_updated", (ev) => {
+      applyMessageUpdated(parseEventData(ev.data));
     });
 
     es.addEventListener("notice", (ev) => {
@@ -8645,6 +9267,12 @@
     });
     if (el.chkOpenaiTtsReuse) el.chkOpenaiTtsReuse.addEventListener("change", syncTtsProviderView);
     if (el.btnSaveTts) el.btnSaveTts.addEventListener("click", () => saveTtsConfig());
+    if (el.panelTts) {
+      el.panelTts.addEventListener("toggle", () => {
+        if (el.panelTts.open) loadTtsCacheStats();
+      });
+    }
+    if (el.btnClearTtsCache) el.btnClearTtsCache.addEventListener("click", clearTtsCache);
     if (el.btnSaveElevenKey) el.btnSaveElevenKey.addEventListener("click", () => saveTtsConfig({}, "ElevenLabs 키를 저장했어요."));
     if (el.btnClearElevenKey) {
       el.btnClearElevenKey.addEventListener("click", () => {
@@ -8743,6 +9371,8 @@
       });
     }
     if (el.btnSessionDelete) el.btnSessionDelete.addEventListener("click", deleteSession);
+    if (el.btnDupSession) el.btnDupSession.addEventListener("click", duplicateSession);
+    if (el.btnExportSession) el.btnExportSession.addEventListener("click", exportSession);
 
     if (el.chkMemoryEnabled) {
       el.chkMemoryEnabled.addEventListener("change", () => {
@@ -9256,6 +9886,9 @@
     el.btnEntriesAll.addEventListener("click", () => setEntriesFilter("all"));
     el.btnEntriesChar.addEventListener("click", () => setEntriesFilter("char"));
     el.btnEntriesNone.addEventListener("click", () => setEntriesFilter("none"));
+    if (el.cardEntrySearch) el.cardEntrySearch.addEventListener("input", filterCardEntries);
+    if (el.btnCardSelectVisible) el.btnCardSelectVisible.addEventListener("click", () => setVisibleEntriesChecked(true));
+    if (el.btnCardClearVisible) el.btnCardClearVisible.addEventListener("click", () => setVisibleEntriesChecked(false));
 
     el.outputLanguage.addEventListener("change", () => {
       savePartialConfig({ output_lang: el.outputLanguage.value }, "출력 언어를 저장했습니다.");
@@ -9274,6 +9907,33 @@
 
     el.btnClearChat.addEventListener("click", clearChat);
     el.btnSaveLog.addEventListener("click", saveChatLog);
+    if (el.btnExportConfig) {
+      el.btnExportConfig.addEventListener("click", () => {
+        triggerFileDownload("/api/config/export", "twoitch-config.json");
+      });
+    }
+    if (el.btnImportConfig) {
+      el.btnImportConfig.addEventListener("click", () => {
+        if (el.configImportInput) el.configImportInput.click();
+      });
+    }
+    if (el.configImportInput) {
+      el.configImportInput.addEventListener("change", async () => {
+        const file = el.configImportInput.files && el.configImportInput.files[0];
+        try {
+          if (file) await importConfigFile(file);
+        } finally {
+          el.configImportInput.value = "";
+        }
+      });
+    }
+    if (el.btnShortcuts) el.btnShortcuts.addEventListener("click", openShortcutsModal);
+    if (el.btnShortcutsClose) el.btnShortcutsClose.addEventListener("click", closeShortcutsModal);
+    if (el.shortcutsModal) {
+      el.shortcutsModal.addEventListener("click", (ev) => {
+        if (ev.target === el.shortcutsModal) closeShortcutsModal();
+      });
+    }
 
     el.chatScroll.addEventListener("scroll", () => {
       const near = isNearBottom();
@@ -9315,8 +9975,24 @@
     });
 
     document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && el.shortcutsModal && !el.shortcutsModal.hidden) {
+        closeShortcutsModal();
+        return;
+      }
       if (ev.key === "Escape" && el.pilotLogModal && !el.pilotLogModal.hidden) {
         closePilotLogModal();
+        return;
+      }
+      if (ev.key === "Escape" && state.activeEditRow) {
+        cancelInlineMessageEdit(state.activeEditRow);
+        return;
+      }
+      if (ev.key === "Escape" && (state.chatSearchOpen || state.chatSearchQuery)) {
+        state.chatSearchQuery = "";
+        state.chatSearchOpen = false;
+        if (el.chatSearchInput) el.chatSearchInput.value = "";
+        applySpeakerFilter();
+        renderSpeakerBar();
         return;
       }
       if (ev.key === "Escape" && el.stickerPopover && !el.stickerPopover.hidden) {
@@ -9325,6 +10001,12 @@
       }
       if (ev.key === "Escape" && !isDesktop() && el.app.dataset.sidebar === "open") {
         setSidebarOpen(false);
+        return;
+      }
+      if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.isComposing && !isEditableTarget(ev.target)) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (el.shortcutsModal && !el.shortcutsModal.hidden) closeShortcutsModal();
+        else openShortcutsModal();
         return;
       }
       if (ev.key === "F8" && !state.hotkeys.f8) {

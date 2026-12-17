@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 import time
 from typing import Any
@@ -520,32 +521,110 @@ def _is_link_or_junction(path: Path) -> bool:
     return False
 
 
-def _prune_cache_locked(cache_dir: Path) -> None:
-    if _is_link_or_junction(cache_dir):
-        return
+def _resolve_safe_cache_dir(cache_dir: Path | str | None) -> Path | None:
+    if not cache_dir:
+        return None
     try:
-        base = cache_dir.resolve()
+        raw = Path(cache_dir)
+    except (TypeError, ValueError):
+        return None
+    if _is_link_or_junction(raw):
+        return None
+    try:
+        if not raw.exists() or not raw.is_dir():
+            return None
+        base = raw.resolve()
     except OSError:
-        return
-    if base.is_relative_to(_PROJECT_ROOT):
-        return
+        return None
+    if base == base.parent or base.is_relative_to(_PROJECT_ROOT):
+        return None
+    if _is_link_or_junction(base):
+        return None
+    try:
+        if not base.is_dir():
+            return None
+    except OSError:
+        return None
+    return base
+
+
+def _iter_cache_audio_entries_locked(base: Path) -> tuple[list[tuple[float, int, Path]], int]:
     files: list[tuple[float, int, Path]] = []
     total_bytes = 0
-    for p in base.iterdir():
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        return files, 0
+    for p in children:
         if _is_link_or_junction(p) or p.suffix.lower() not in (".mp3", ".wav"):
             continue
         try:
-            if not p.is_file():
+            st = p.lstat()
+            if not stat.S_ISREG(st.st_mode):
                 continue
             rp = p.resolve()
             if rp.parent != base or rp.is_relative_to(_PROJECT_ROOT):
                 continue
-            st = p.stat()
             sz = max(0, int(st.st_size))
             files.append((float(st.st_mtime), sz, p))
             total_bytes += sz
         except OSError:
             pass
+    return files, total_bytes
+
+
+def get_cache_stats(cache_dir: Path | str) -> dict[str, int]:
+    """TTS 디스크 캐시 폴더의 정규 오디오(.mp3/.wav) 파일 수와 총 크기를 반환합니다."""
+    with _CACHE_LOCK:
+        base = _resolve_safe_cache_dir(cache_dir)
+        if base is None:
+            return {
+                "files": 0,
+                "bytes": 0,
+                "max_files": int(_MAX_CACHE_FILES),
+                "max_bytes": int(_MAX_CACHE_BYTES),
+            }
+        files, total_bytes = _iter_cache_audio_entries_locked(base)
+        return {
+            "files": len(files),
+            "bytes": int(total_bytes),
+            "max_files": int(_MAX_CACHE_FILES),
+            "max_bytes": int(_MAX_CACHE_BYTES),
+        }
+
+
+def clear_cache(cache_dir: Path | str) -> dict[str, int]:
+    """TTS 디스크 캐시 폴더의 정규 오디오(.mp3/.wav) 파일만 안전하게 삭제합니다."""
+    removed_files = 0
+    freed_bytes = 0
+    with _CACHE_LOCK:
+        base = _resolve_safe_cache_dir(cache_dir)
+        if base is None:
+            return {"removed_files": 0, "freed_bytes": 0}
+        files, _ = _iter_cache_audio_entries_locked(base)
+        for _, _, target in files:
+            try:
+                if _is_link_or_junction(target):
+                    continue
+                st = target.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                rp = target.resolve()
+                if rp.parent != base or rp.is_relative_to(_PROJECT_ROOT):
+                    continue
+                target.unlink()
+                removed_files += 1
+                freed_bytes += max(0, int(st.st_size))
+            except OSError:
+                pass
+    return {"removed_files": removed_files, "freed_bytes": freed_bytes}
+
+
+def _prune_cache_locked(cache_dir: Path) -> None:
+    base = _resolve_safe_cache_dir(cache_dir)
+    if base is None:
+        return
+    files, total_bytes = _iter_cache_audio_entries_locked(base)
     if len(files) <= _MAX_CACHE_FILES and total_bytes <= _MAX_CACHE_BYTES:
         return
     files.sort(key=lambda x: x[0])
@@ -555,6 +634,9 @@ def _prune_cache_locked(cache_dir: Path) -> None:
             break
         try:
             if _is_link_or_junction(old_p):
+                continue
+            st = old_p.lstat()
+            if not stat.S_ISREG(st.st_mode):
                 continue
             rp = old_p.resolve()
             if rp.parent == base and not rp.is_relative_to(_PROJECT_ROOT):
