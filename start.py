@@ -227,7 +227,8 @@ def _ensure_app_window_onscreen(
                         return True
                     t_buf = ctypes.create_unicode_buffer(t_len + 1)
                     user32.GetWindowTextW(hwnd, t_buf, len(t_buf))
-                    if t_buf.value.strip() != target_title:
+                    win_title = t_buf.value.strip()
+                    if win_title != target_title and target_title not in win_title:
                         return True
                     rc = _RECT()
                     if user32.GetWindowRect(hwnd, ctypes.byref(rc)):

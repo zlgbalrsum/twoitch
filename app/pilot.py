@@ -9,6 +9,7 @@ import io
 import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -511,13 +512,27 @@ def validate_action(raw: Any) -> dict[str, Any] | None:
     }
 
 
+_ASCII_WORD_KW_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _keyword_matches_reason(reason_low: str, kw: str) -> bool:
+    """영문 ASCII 키워드는 단어 경계로 매칭해 information/background 등의 오탐을 막습니다."""
+    if kw.isascii():
+        pat = _ASCII_WORD_KW_CACHE.get(kw)
+        if pat is None:
+            pat = re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])")
+            _ASCII_WORD_KW_CACHE[kw] = pat
+        return bool(pat.search(reason_low))
+    return kw in reason_low
+
+
 def has_destructive_keyword(action: dict[str, Any], *, strict: bool = False) -> bool:
     """동작 사유(reason)에 파괴·중요 키워드가 포함되어 있는지 판별합니다."""
     if not isinstance(action, dict):
         return False
     reason_low = str(action.get("reason") or "").lower()
     keywords = DESTRUCTIVE_KEYWORDS if strict else HARD_DESTRUCTIVE_KEYWORDS
-    return any(kw in reason_low for kw in keywords)
+    return any(_keyword_matches_reason(reason_low, kw) for kw in keywords)
 
 
 def is_destructive_action(action: dict[str, Any], *, strict: bool = True) -> bool:

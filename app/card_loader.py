@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import struct
 from typing import Any
+import zlib
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SUPPORTED_CARD_EXTS = {".png", ".json", ".txt", ".md"}
@@ -55,6 +56,15 @@ def _b64_decode_utf8(data: bytes) -> str:
     return raw.decode("utf-8")
 
 
+def _decompress_bounded(data: bytes, max_bytes: int = MAX_CARD_BYTES) -> bytes:
+    """zlib 압축 청크를 상한(max_bytes) 내에서 안전하게 해제합니다."""
+    decomp = zlib.decompressobj()
+    out = decomp.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes or not decomp.eof:
+        raise ValueError("압축된 PNG 카드 데이터가 허용 크기를 초과했습니다.")
+    return out
+
+
 def _extract_png_card_json(raw: bytes) -> tuple[dict[str, Any], str]:
     if not raw.startswith(PNG_SIGNATURE):
         raise ValueError("올바른 PNG 파일이 아닙니다.")
@@ -76,26 +86,39 @@ def _extract_png_card_json(raw: bytes) -> tuple[dict[str, Any], str]:
                     found[kw] = _b64_decode_utf8(val_b)
                 except Exception:
                     pass
+        elif ctype == b"zTXt" and b"\x00" in data:
+            kw_b, rest = data.split(b"\x00", 1)
+            kw = kw_b.decode("latin1", errors="ignore").strip().lower()
+            if kw in ("ccv3", "chara") and kw not in found and len(rest) >= 2 and rest[0] == 0:
+                try:
+                    found[kw] = _b64_decode_utf8(_decompress_bounded(rest[1:]))
+                except Exception:
+                    pass
         elif ctype == b"iTXt" and b"\x00" in data:
-            parts = data.split(b"\x00", 2)
-            if len(parts) == 3:
-                kw = parts[0].decode("latin1", errors="ignore").strip().lower()
-                if kw in ("ccv3", "chara") and kw not in found and len(parts[1]) == 0:
-                    # iTXt: keyword\0compression_flag(1)compression_method(1)lang\0translated\0text
-                    rest = data[len(parts[0]) + 1 :]
-                    if len(rest) >= 4 and rest[0] == 0:
-                        tail = rest[2:].split(b"\x00", 2)
-                        if len(tail) == 3:
-                            try:
-                                found[kw] = _b64_decode_utf8(tail[2])
-                            except Exception:
-                                pass
+            kw_b, rest = data.split(b"\x00", 1)
+            kw = kw_b.decode("latin1", errors="ignore").strip().lower()
+            # iTXt: keyword\0compression_flag(1)compression_method(1)lang\0translated\0text
+            if kw in ("ccv3", "chara") and kw not in found and len(rest) >= 4:
+                comp_flag = rest[0]
+                comp_method = rest[1]
+                tail = rest[2:].split(b"\x00", 2)
+                if len(tail) == 3:
+                    try:
+                        if comp_flag == 0:
+                            found[kw] = _b64_decode_utf8(tail[2])
+                        elif comp_flag == 1 and comp_method == 0:
+                            found[kw] = _b64_decode_utf8(_decompress_bounded(tail[2]))
+                    except Exception:
+                        pass
         elif ctype == b"IEND":
             break
 
     for key in ("ccv3", "chara"):
         if key in found:
-            obj = json.loads(found[key])
+            try:
+                obj = json.loads(found[key])
+            except Exception:
+                continue
             if isinstance(obj, dict):
                 return obj, key
     raise ValueError("PNG 파일에 SillyTavern 캐릭터 카드 메타데이터(ccv3/chara)가 없습니다.")

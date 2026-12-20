@@ -1337,6 +1337,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "removed_ids": list(res.get("removed_ids") or [])})
                 return
 
+            if path == "/api/chat/cancel":
+                self._read_body(MAX_JSON_BYTES)
+                res = self.server.engine.cancel_current_generation()
+                self._send_json(res)
+                return
+
             if path == "/api/test-connection":
                 body = self._read_json()
                 saved_cfg = self.server.config_store.get_config()

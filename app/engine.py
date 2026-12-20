@@ -611,6 +611,11 @@ class WatcherEngine:
         self._summarized_count: int = 0
         self._dropped_ua_total: int = 0
         self._memory_summarizing: bool = False
+        self._memory_summarize_epoch: int = 0
+        self._gen_cancel_epoch: int = 0
+        self._in_job: bool = False
+        self._job_idle_event = threading.Event()
+        self._job_idle_event.set()
         self._session_epoch: int = 0
         self._summarize_thread: threading.Thread | None = None
 
@@ -635,6 +640,7 @@ class WatcherEngine:
         self._pilot_client_seq: int | None = None
         self._pilot_client_turn_id: str = ""
         self._pilot_client_is_lead: bool | None = None
+        self._pilot_last_lead_done_turn_id: str = ""
         self._pilot_turn_seq: int = 0
         self._pilot_active_turn_id: str = ""
         self._pilot_last_phase: str = ""
@@ -729,6 +735,7 @@ class WatcherEngine:
         self._summarized_count = min(sum_cnt, ua_total)
         self._dropped_ua_total = 0
         self._session_epoch += 1
+        self._memory_summarize_epoch += 1
         self._pilot_epoch += 1
         self._pilot_auto_running = False
         self._pilot_next_ts = 0.0
@@ -1346,10 +1353,15 @@ class WatcherEngine:
     def set_paused(self, val: bool | None = None) -> dict[str, Any]:
         cfg = self._store.get_config()
         stopped_pilot = False
+        cleared_pending: dict[str, Any] | None = None
+        cleared_deferred: dict[str, Any] | None = None
+        ts = datetime.now().strftime("%H:%M:%S")
+        ts_ms = int(time.time() * 1000)
         with self._lock:
             was_pilot = bool(
                 self._pilot_auto_running
                 or self._pilot_resume_auto_after_pending
+                or self._pilot_pending_action is not None
                 or self._pilot_deferred_action is not None
             )
             if val is None and was_pilot:
@@ -1359,14 +1371,40 @@ class WatcherEngine:
             if self._paused or (val is None and was_pilot):
                 self._pending = False
                 self._pilot_epoch += 1
+                cleared_pending = self._pilot_pending_action
+                cleared_deferred = self._pilot_deferred_action
                 self._clear_pilot_pending_and_deferred_locked()
                 self._pilot_auto_running = False
                 self._pilot_next_ts = 0.0
+                if cleared_deferred is not None or cleared_pending is not None:
+                    act_src = (
+                        dict(cleared_deferred.get("action") or {})
+                        if isinstance(cleared_deferred, dict)
+                        else dict(cleared_pending or {})
+                    )
+                    spk_c = str(
+                        (cleared_deferred.get("speaker") if isinstance(cleared_deferred, dict) else None)
+                        or (cleared_pending.get("speaker") if isinstance(cleared_pending, dict) else None)
+                        or self._default_speaker_locked(pilot_mode=True)
+                    )
+                    self._pilot_last_action = {
+                        **act_src,
+                        "speaker": spk_c,
+                        "status": "cancelled",
+                        "error": "paused_f9",
+                        "ts": ts,
+                        "ts_ms": ts_ms,
+                    }
                 if was_pilot:
                     stopped_pilot = True
                     self._sync_watch_mode_locked(cfg)
             self._refresh_status_locked(cfg)
+        if cleared_pending is not None:
+            self._write_pilot_log(cleared_pending, "cancelled", error="paused_f9")
+        if cleared_deferred is not None:
+            self._write_pilot_log(cleared_deferred.get("action") or {}, "cancelled", error="paused_f9")
         if stopped_pilot:
+            self._wake_pilot()
             self.emit_notice("일시정지(F9)로 대리 플레이를 즉시 멈췄어요.", "info")
         self.broadcast_state()
         return self.get_state()
@@ -1437,6 +1475,7 @@ class WatcherEngine:
             self._session_source_process = ""
             self._latest_send_jpeg = None
             self._session_epoch += 1
+            self._memory_summarize_epoch += 1
             self._pilot_epoch += 1
             self._pilot_auto_running = False
             self._pilot_next_ts = 0.0
@@ -1544,6 +1583,7 @@ class WatcherEngine:
                     self._summarized_count = max(0, self._summarized_count - 1)
                 ua_left = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
                 self._summarized_count = min(self._summarized_count, ua_left)
+                self._memory_summarize_epoch += 1
             deferred = self._pilot_deferred_action
             if deferred is not None:
                 rem_tid = str(removed.get("pilot_turn_id") or "")
@@ -1572,6 +1612,7 @@ class WatcherEngine:
         cancelled_deferred: dict[str, Any] | None = None
         cancelled_pending: dict[str, Any] | None = None
         prev_summarized = 0
+        prev_sum_epoch = 0
         prev_epoch = 0
         new_epoch = 0
         with self._lock:
@@ -1580,21 +1621,25 @@ class WatcherEngine:
             cut = len(self._messages)
             while cut > 0 and self._messages[cut - 1].get("role") == "assistant":
                 cut -= 1
-            if cut == len(self._messages):
-                return {"ok": False, "status": 400, "error": "다시 생성할 마지막 AI 응답이 없어요."}
+            has_trailing_ai = cut < len(self._messages)
             remaining = self._messages[:cut]
             last_user: dict[str, Any] | None = None
             if remaining and remaining[-1].get("role") == "user":
                 last_user = remaining[-1]
+            if not has_trailing_ai and last_user is None:
+                return {"ok": False, "status": 400, "error": "다시 생성할 마지막 AI 응답이 없어요."}
             last_img = self._latest_send_jpeg or self._latest_preview
             if last_user is None and last_img is None:
                 return {"ok": False, "status": 400, "error": "다시 생성할 이전 메시지나 화면 캡처가 없어요."}
             removed_msgs = self._messages[cut:]
             removed_ids = [m.get("id") for m in removed_msgs]
             prev_summarized = self._summarized_count
+            prev_sum_epoch = self._memory_summarize_epoch
             self._messages = remaining
             ua_left = sum(1 for m in remaining if m.get("role") in ("user", "assistant"))
             self._summarized_count = min(self._summarized_count, ua_left)
+            if removed_msgs:
+                self._memory_summarize_epoch += 1
             prev_epoch = self._pilot_epoch
             cancelled_deferred = self._pilot_deferred_action
             cancelled_pending = self._pilot_pending_action
@@ -1642,6 +1687,7 @@ class WatcherEngine:
             with self._lock:
                 self._messages.extend(removed_msgs)
                 self._summarized_count = prev_summarized
+                self._memory_summarize_epoch = prev_sum_epoch
                 if self._pilot_epoch == new_epoch:
                     self._pilot_epoch = prev_epoch
                     self._pilot_deferred_action = cancelled_deferred
@@ -1651,6 +1697,8 @@ class WatcherEngine:
                 self._save_active_session_locked()
             return {"ok": False, "status": 409, "error": "요청 대기열이 가득 찼어요."}
 
+        if cancelled_pending is not None:
+            self._write_pilot_log(cancelled_pending, "cancelled", error="regenerated")
         if cancelled_deferred is not None:
             self._wake_pilot()
             self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="regenerated")
@@ -1658,6 +1706,47 @@ class WatcherEngine:
             self._broadcast("message_deleted", {"id": rid})
         self.broadcast_state()
         return {"ok": True, "removed_ids": removed_ids}
+
+    def cancel_current_generation(self) -> dict[str, Any]:
+        """진행 중이거나 대기 중인 AI 응답 생성을 안전하게 취소합니다."""
+        cfg = self._store.get_config()
+        had_work = False
+        cleared_deferred: dict[str, Any] | None = None
+        with self._lock:
+            had_queue = False
+            while True:
+                try:
+                    queued = self._job_queue.get_nowait()
+                    if queued is None:
+                        try:
+                            self._job_queue.put_nowait(None)
+                        except queue.Full:
+                            pass
+                        break
+                    had_queue = True
+                except queue.Empty:
+                    break
+            had_work = bool(self._busy or self._in_job or had_queue or self._pilot_pipeline_active)
+            if had_work:
+                self._gen_cancel_epoch += 1
+                self._pending = False
+                if self._pilot_pipeline_active:
+                    self._pilot_pipeline_active = False
+                    self._pilot_epoch += 1
+                    cleared_deferred = self._pilot_deferred_action
+                    self._pilot_deferred_action = None
+                if not self._in_job:
+                    self._busy = False
+                self._refresh_status_locked(cfg)
+        if cleared_deferred is not None:
+            self._write_pilot_log(cleared_deferred.get("action") or {}, "cancelled", error="user_cancelled")
+            self._wake_pilot()
+        if had_work:
+            self._job_idle_event.wait(0.25)
+            self._broadcast("message_draft_clear", {})
+            self.emit_notice("응답 생성을 취소했어요.", "info")
+            self.broadcast_state()
+        return {"ok": True, "cancelled": had_work, "state": self.get_state()}
 
     def update_session_author_note(self, sid: str | None, note: str) -> dict[str, Any]:
         """세션별 작가 노트를 저장합니다(비면 전역 author_note 사용)."""
@@ -1948,6 +2037,7 @@ class WatcherEngine:
                     return
                 max_hist = int(cfg.get("max_history", 10))
                 start_dropped = self._dropped_ua_total
+                start_sum_epoch = self._memory_summarize_epoch
                 ua_msgs = [m for m in self._messages if m.get("role") in ("user", "assistant")]
                 end_idx = len(ua_msgs) if manual else max(0, len(ua_msgs) - max_hist)
                 start_idx = min(self._summarized_count, end_idx)
@@ -2006,7 +2096,11 @@ class WatcherEngine:
 
             applied = False
             with self._lock:
-                if self._active_session_id == target_sid and self._session_epoch == target_epoch:
+                if (
+                    self._active_session_id == target_sid
+                    and self._session_epoch == target_epoch
+                    and self._memory_summarize_epoch == start_sum_epoch
+                ):
                     delta_dropped = max(0, self._dropped_ua_total - start_dropped)
                     adjusted_end = max(0, end_idx - delta_dropped)
                     ua_now = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
@@ -2068,6 +2162,9 @@ class WatcherEngine:
         return {"ok": True, "filename": fname, "rel_path": f"logs/{fname}", "count": len(msgs)}
 
     def _enqueue_job(self, job: dict[str, Any]) -> bool:
+        if isinstance(job, dict) and "cancel_epoch" not in job:
+            with self._lock:
+                job["cancel_epoch"] = self._gen_cancel_epoch
         try:
             self._job_queue.put_nowait(job)
             return True
@@ -2104,6 +2201,7 @@ class WatcherEngine:
             }
         sig = self._capture.frame_signature(img)
         jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
+        prev_last_sent_sig: Any = None
         with self._lock:
             if self._busy:
                 return {"ok": True, "accepted": False, "reason": "이전 응답을 생성 중이에요.", "state": self.get_state()}
@@ -2111,6 +2209,7 @@ class WatcherEngine:
                 return {"ok": True, "accepted": False, "reason": "대상 창이 변경되어 요청을 취소했어요.", "state": self.get_state()}
             if cfg.get("preview_enabled", True):
                 self._latest_preview = jpeg
+            prev_last_sent_sig = self._last_sent_sig
             self._last_sent_sig = sig
             self._pending = False
             self._busy = True
@@ -2132,6 +2231,8 @@ class WatcherEngine:
             }
         if not self._enqueue_job(job):
             with self._lock:
+                if self._last_sent_sig is sig:
+                    self._last_sent_sig = prev_last_sent_sig
                 self._busy = False
                 self._refresh_status_locked(cfg)
             return {"ok": True, "accepted": False, "reason": "요청 대기열이 가득 찼어요.", "state": self.get_state()}
@@ -2360,6 +2461,7 @@ class WatcherEngine:
         self._pilot_resume_auto_after_pending = False
         self._pilot_pipeline_active = False
         self._pilot_first_auto_turn = False
+        self._pilot_last_lead_done_turn_id = ""
         self._clear_pilot_wait_and_settle_locked()
 
     def _maybe_resume_auto_from_chat_locked(self, cur_cfg: dict[str, Any]) -> bool:
@@ -2387,6 +2489,7 @@ class WatcherEngine:
         self._pilot_consec_errors = 0
         self._pilot_resume_auto_after_pending = False
         self._pilot_active_turn_id = ""
+        self._pilot_last_lead_done_turn_id = ""
         self._pilot_pipeline_active = False
         self._pilot_first_auto_turn = False
         self._pilot_last_action_exec_ts = 0.0
@@ -2482,6 +2585,8 @@ class WatcherEngine:
                 self._pilot_client_typing_ts = now
             has_turn_id = turn_id is not None
             norm_turn_id = str(turn_id or "").strip()[:64] if has_turn_id else ""
+            prev_tid = self._pilot_client_turn_id
+            prev_is_lead = self._pilot_client_is_lead
             if has_turn_id:
                 self._pilot_client_turn_id = norm_turn_id
             if is_lead is not None:
@@ -2490,6 +2595,13 @@ class WatcherEngine:
             tts_done = (tts_playing is False and self._pilot_client_tts_pending == 0) or (
                 tts_pending == 0 and not self._pilot_client_tts_playing
             )
+            if prev_tid and prev_is_lead is True:
+                if (
+                    tts_done
+                    or (is_lead is False and (not has_turn_id or norm_turn_id in ("", prev_tid)))
+                    or (has_turn_id and norm_turn_id != prev_tid)
+                ):
+                    self._pilot_last_lead_done_turn_id = prev_tid
             deferred = self._pilot_deferred_action
             lead_just_done = False
             if deferred is not None:
@@ -3147,17 +3259,47 @@ class WatcherEngine:
     def pilot_stop_auto(self, reason: str = "") -> dict[str, Any]:
         """AI 대리 플레이 자동 반복 모드를 즉시 중지합니다."""
         cfg = self._store.get_config()
+        cleared_pending: dict[str, Any] | None = None
+        cleared_deferred: dict[str, Any] | None = None
+        ts = datetime.now().strftime("%H:%M:%S")
+        ts_ms = int(time.time() * 1000)
         with self._lock:
             was_running = bool(
                 self._pilot_auto_running
                 or self._pilot_resume_auto_after_pending
+                or self._pilot_pending_action is not None
                 or self._pilot_deferred_action is not None
             )
             self._pilot_epoch += 1
             self._pilot_auto_running = False
             self._pilot_next_ts = 0.0
+            cleared_pending = self._pilot_pending_action
+            cleared_deferred = self._pilot_deferred_action
             self._clear_pilot_pending_and_deferred_locked()
+            if cleared_deferred is not None or cleared_pending is not None:
+                act_src = (
+                    dict(cleared_deferred.get("action") or {})
+                    if isinstance(cleared_deferred, dict)
+                    else dict(cleared_pending or {})
+                )
+                spk_c = str(
+                    (cleared_deferred.get("speaker") if isinstance(cleared_deferred, dict) else None)
+                    or (cleared_pending.get("speaker") if isinstance(cleared_pending, dict) else None)
+                    or self._default_speaker_locked(pilot_mode=True)
+                )
+                self._pilot_last_action = {
+                    **act_src,
+                    "speaker": spk_c,
+                    "status": "cancelled",
+                    "error": "stopped",
+                    "ts": ts,
+                    "ts_ms": ts_ms,
+                }
             self._sync_watch_mode_locked(cfg)
+        if cleared_pending is not None:
+            self._write_pilot_log(cleared_pending, "cancelled", error="stopped")
+        if cleared_deferred is not None:
+            self._write_pilot_log(cleared_deferred.get("action") or {}, "cancelled", error="stopped")
         self._wake_pilot()
         note = str(reason or "").strip()
         if was_running and note:
@@ -4011,9 +4153,14 @@ class WatcherEngine:
                     already_emitted_lead
                     and wait_lead_only
                     and norm_tid
-                    and self._pilot_client_turn_id == norm_tid
-                    and self._pilot_client_tts_ts >= ref_emit_ts
-                    and self._pilot_client_is_lead is False
+                    and (
+                        (
+                            self._pilot_client_turn_id == norm_tid
+                            and self._pilot_client_tts_ts >= ref_emit_ts
+                            and self._pilot_client_is_lead is False
+                        )
+                        or self._pilot_last_lead_done_turn_id == norm_tid
+                    )
                 )
                 min_exec_span = 0.5 if already_emitted_lead else 2.8
                 self._pilot_deferred_action = {
@@ -4234,6 +4381,7 @@ class WatcherEngine:
                             auto_prompt = "The screen just changed and settled. React naturally to what is currently visible on screen!"
                         else:
                             auto_prompt = "The game screen just changed and settled. React naturally to what is currently on screen!"
+                        prev_auto_sent_sig = self._last_sent_sig
                         self._last_sent_sig = sig
                         self._pending = False
                         self._busy = True
@@ -4255,11 +4403,15 @@ class WatcherEngine:
             except Exception:
                 should_enqueue = None
                 with self._lock:
+                    if self._last_sent_sig is sig:
+                        self._last_sent_sig = prev_auto_sent_sig
                     self._busy = not self._job_queue.empty()
                     self._refresh_status_locked(cfg)
 
         if should_enqueue is not None and not self._enqueue_job(should_enqueue):
             with self._lock:
+                if self._last_sent_sig is sig:
+                    self._last_sent_sig = prev_auto_sent_sig
                 self._busy = False
                 self._refresh_status_locked(cfg)
 
@@ -4291,9 +4443,12 @@ class WatcherEngine:
         items: list[tuple[int, str, str]],
         tts_lang: str,
         secrets: list[str],
+        should_cancel: Any = None,
     ) -> dict[int, str]:
         """누락되거나 언어가 틀린 tts 줄만 텍스트 전용 1회 호출로 일괄 번역합니다."""
         if not items:
+            return {}
+        if callable(should_cancel) and should_cancel():
             return {}
         tl_label = _TTS_REPAIR_LANG_LABELS.get(tts_lang, tts_lang)
         extra_rule = " Do NOT include any Korean Hangul characters." if tts_lang == "ja" else ""
@@ -4328,6 +4483,15 @@ class WatcherEngine:
         if cfg.get("provider") == "vertex_sa":
             kwargs["vertex_sa"] = vertex_sa
             kwargs["vertex_proxy_key"] = vertex_proxy_key
+        if callable(should_cancel):
+            try:
+                sig_rep = inspect.signature(self._llm.call_llm)
+                if "should_cancel" in sig_rep.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_rep.parameters.values()
+                ):
+                    kwargs["should_cancel"] = should_cancel
+            except (TypeError, ValueError):
+                pass
         try:
             raw = self._llm.call_llm(**kwargs)
         except Exception:
@@ -4361,6 +4525,7 @@ class WatcherEngine:
             exclude_id = job.get("exclude_msg_id")
             job_sid = job.get("session_id")
             job_session_epoch = job.get("session_epoch")
+            job_cancel_epoch = job.get("cancel_epoch")
             store_lock = getattr(self._store, "_lock", None)
             with (store_lock if store_lock is not None else contextlib.nullcontext()):
                 cfg = self._store.get_config()
@@ -4373,13 +4538,18 @@ class WatcherEngine:
                 secrets.append(api_key)
 
             with self._lock:
-                if (job_sid is not None and job_sid != self._active_session_id) or (
-                    job_session_epoch is not None and job_session_epoch != self._session_epoch
+                if (
+                    (job_sid is not None and job_sid != self._active_session_id)
+                    or (job_session_epoch is not None and job_session_epoch != self._session_epoch)
+                    or (job_cancel_epoch is not None and job_cancel_epoch != self._gen_cancel_epoch)
                 ):
                     return
                 self._busy = True
+                self._in_job = True
+                self._job_idle_event.clear()
                 start_sid = self._active_session_id
                 start_session_epoch = self._session_epoch
+                start_cancel_epoch = job_cancel_epoch if job_cancel_epoch is not None else self._gen_cancel_epoch
                 job_img = job.get("image_jpeg")
                 if isinstance(job_img, (bytes, bytearray)) and job_img:
                     self._latest_send_jpeg = bytes(job_img)
@@ -4604,7 +4774,11 @@ class WatcherEngine:
                     stream_cancelled = True
                     return True
                 with self._lock:
-                    if self._active_session_id != start_sid or self._session_epoch != start_session_epoch:
+                    if (
+                        self._active_session_id != start_sid
+                        or self._session_epoch != start_session_epoch
+                        or self._gen_cancel_epoch != start_cancel_epoch
+                    ):
                         stream_cancelled = True
                         return True
                     if is_pilot and self._is_pilot_job_stale_locked(job, self._store.get_config()):
@@ -4692,6 +4866,8 @@ class WatcherEngine:
                 call_kwargs["should_cancel"] = _should_cancel_stream
                 if has_llm_var_kw or "on_text_delta" in sig_llm_params:
                     call_kwargs["on_text_delta"] = _on_text_delta
+            elif sig_llm_params is not None and (has_llm_var_kw or "should_cancel" in sig_llm_params):
+                call_kwargs["should_cancel"] = _should_cancel_stream
 
             t_llm_start = time.monotonic()
             raw = self._llm.call_llm(**call_kwargs)
@@ -4762,11 +4938,18 @@ class WatcherEngine:
                     for ri, (spk, txt, tts_txt) in enumerate(remaining_prepared):
                         if _needs_tts_repair(txt, tts_txt, tts_lang, output_lang):
                             combined_need.append(("r", ri, spk, txt))
-                    if combined_need:
+                    if combined_need and not _should_cancel_stream():
                         need_items = [(i, spk, txt) for i, (_, _, spk, txt) in enumerate(combined_need)]
                         t_rep_start = time.monotonic()
                         repaired = self._repair_missing_tts(
-                            cfg, api_key, vertex_sa, vertex_proxy_key, need_items, tts_lang, secrets
+                            cfg,
+                            api_key,
+                            vertex_sa,
+                            vertex_proxy_key,
+                            need_items,
+                            tts_lang,
+                            secrets,
+                            should_cancel=_should_cancel_stream,
                         )
                         tts_repair_ms = int(round((time.monotonic() - t_rep_start) * 1000))
                         for i, (kind, orig_i, spk, txt) in enumerate(combined_need):
@@ -4959,6 +5142,8 @@ class WatcherEngine:
             except Exception:
                 cur_cfg = cfg
             with self._lock:
+                self._in_job = False
+                self._job_idle_event.set()
                 if is_pilot and bool(job.get("pilot_pipeline")):
                     self._pilot_pipeline_active = False
                 self._busy = (not self._shutdown_event.is_set()) and (not self._job_queue.empty())

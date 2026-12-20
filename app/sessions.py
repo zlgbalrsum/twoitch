@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import threading
 from typing import Any
 import uuid
@@ -64,17 +65,53 @@ def _sanitize_messages(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
 def _sanitize_memory(raw: Any) -> str:
-    return str(raw if raw is not None else "").replace("\r\n", "\n").strip()[:MAX_MEMORY_CHARS]
+    return str(raw if raw is not None else "").replace("\r\n", "\n").replace("\r", "\n").strip()[:MAX_MEMORY_CHARS]
+
+
+def _parse_summarized_count(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 0
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    with tmp.open("w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _make_summary(data: dict[str, Any]) -> dict[str, Any]:
@@ -110,7 +147,10 @@ class SessionStore:
         if not SESSION_ID_RE.fullmatch(norm):
             raise ValueError("올바르지 않은 세션 ID입니다.")
         base = self._dir.resolve()
-        cand = (base / f"{norm}.json").resolve()
+        raw_cand = base / f"{norm}.json"
+        if _is_link_or_junction(raw_cand):
+            raise ValueError("심볼릭 링크 세션 파일은 허용되지 않습니다.")
+        cand = raw_cand.resolve()
         if cand.parent != base:
             raise ValueError("올바르지 않은 세션 경로입니다.")
         return cand
@@ -341,10 +381,7 @@ class SessionStore:
                 return None
             if not isinstance(raw, dict):
                 return None
-            try:
-                sum_cnt = max(0, int(raw.get("summarized_count") or 0))
-            except (TypeError, ValueError):
-                sum_cnt = 0
+            sum_cnt = _parse_summarized_count(raw.get("summarized_count"))
             return {
                 "id": norm,
                 "title": _sanitize_title(raw.get("title"), "새 대화"),
@@ -364,10 +401,7 @@ class SessionStore:
             raise ValueError("세션 데이터는 객체여야 합니다.")
         sid = str(data.get("id") or "").strip().lower()
         path = self._session_path(sid)
-        try:
-            sum_cnt = max(0, int(data.get("summarized_count") or 0))
-        except (TypeError, ValueError):
-            sum_cnt = 0
+        sum_cnt = _parse_summarized_count(data.get("summarized_count"))
         with self._lock:
             has_sm = "source_mode" in data
             has_sp = "source_process" in data
@@ -459,9 +493,11 @@ class SessionStore:
             if removed_index:
                 self._write_index_locked(kept)
             base = self._dir.resolve()
-            path = (base / f"{norm}.json").resolve()
+            raw_path = base / f"{norm}.json"
             removed_file = False
-            if path.parent == base and path.is_file():
-                path.unlink(missing_ok=True)
-                removed_file = True
+            if not _is_link_or_junction(raw_path):
+                path = raw_path.resolve()
+                if path.parent == base and path.is_file():
+                    path.unlink(missing_ok=True)
+                    removed_file = True
             return removed_index or removed_file

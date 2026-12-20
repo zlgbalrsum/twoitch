@@ -500,17 +500,20 @@ class IncrementalMessageExtractor:
         self._obj_high_surrogate: int | None = None
         self._obj_text_dirty = False
         self._obj_last_emitted_text = ""
+        self._obj_last_emitted_speaker = ""
 
     def _flush_text_delta(self) -> None:
         if self._on_text_delta is None or not self._obj_text_dirty:
             return
         self._obj_text_dirty = False
         cur_text = "".join(self._obj_text_decoded)
-        if not cur_text or cur_text == self._obj_last_emitted_text:
+        cur_speaker = self._obj_speaker_so_far
+        if not cur_text or (cur_text == self._obj_last_emitted_text and cur_speaker == self._obj_last_emitted_speaker):
             return
         self._obj_last_emitted_text = cur_text
+        self._obj_last_emitted_speaker = cur_speaker
         try:
-            self._on_text_delta(self.count, self._obj_speaker_so_far, cur_text)
+            self._on_text_delta(self.count, cur_speaker, cur_text)
         except Exception:
             pass
 
@@ -585,6 +588,10 @@ class IncrementalMessageExtractor:
                             self._in_str = False
                             self._obj_capturing_field = ""
                             self._flush_text_delta()
+                        elif ch == "\\":
+                            self._obj_u_buf = None
+                            self._obj_high_surrogate = None
+                            self._escape = True
                         else:
                             self._append_text_decoded_char(ch)
                     elif ch == "\\":
@@ -616,6 +623,9 @@ class IncrementalMessageExtractor:
                                     dec_sp = raw_sp
                                 if isinstance(dec_sp, str):
                                     self._obj_speaker_so_far = dec_sp
+                                    if self._obj_text_decoded and dec_sp.strip():
+                                        self._obj_text_dirty = True
+                                        self._flush_text_delta()
                             elif self._obj_capturing_field == "text":
                                 self._obj_capturing_field = ""
                                 self._obj_high_surrogate = None
@@ -1730,7 +1740,18 @@ def call_llm(
                 if resp.status_code in (429, 503) and attempt < retries:
                     if use_stream:
                         _close_resp(resp)
-                    time.sleep(_parse_retry_after(resp, attempt))
+                    wait_sec = _parse_retry_after(resp, attempt)
+                    if cancel_fn is not None and wait_sec > 0.0:
+                        deadline_w = time.monotonic() + wait_sec
+                        while True:
+                            if cancel_fn():
+                                return ""
+                            rem_w = deadline_w - time.monotonic()
+                            if rem_w <= 0.0:
+                                break
+                            time.sleep(min(0.1, rem_w))
+                    else:
+                        time.sleep(wait_sec)
                     continue
                 break
             assert resp is not None
@@ -1764,7 +1785,10 @@ def call_llm(
                         payload_variants[r_idx] = (rm, rp_copy)
                 active_payload = payload_variants[v_idx][1]
                 continue
-            if use_stream and resp.status_code in (400, 422, 501) and _is_stream_error(resp):
+            if use_stream and (
+                (resp.status_code in (400, 422, 501) and _is_stream_error(resp))
+                or (provider in ("gemini_native", "vertex_sa") and resp.status_code in (404, 405))
+            ):
                 _close_resp(resp)
                 _mark_stream_unsupported()
                 use_stream = False
@@ -1828,6 +1852,7 @@ def call_llm(
                 has_reasoning = False
                 finish_reason: Any = None
                 block_reason: str = ""
+                stream_error_msg: str = ""
                 cancelled = False
                 try:
                     try:
@@ -1861,6 +1886,14 @@ def call_llm(
                             if not isinstance(ev_obj, dict):
                                 continue
                             parsed_any = True
+                            err_obj = ev_obj.get("error")
+                            if err_obj:
+                                if isinstance(err_obj, dict):
+                                    em = str(err_obj.get("message") or err_obj.get("status") or err_obj).strip()
+                                else:
+                                    em = str(err_obj).strip()
+                                if em:
+                                    stream_error_msg = em[:400]
                             if provider in ("gemini_native", "vertex_sa"):
                                 pf = ev_obj.get("promptFeedback")
                                 if isinstance(pf, dict) and pf.get("blockReason"):
@@ -1930,6 +1963,8 @@ def call_llm(
                     _mark_stream_unsupported()
                     use_stream = False
                     continue
+                if stream_error_msg:
+                    raise LLMError(redact(f"API 스트리밍 오류: {stream_error_msg}", secrets))
                 if provider in ("gemini_native", "vertex_sa"):
                     if block_reason or str(finish_reason or "") in _GEMINI_SAFETY_REASONS:
                         raise LLMError(f"안전 필터로 응답이 차단되었습니다 ({block_reason or finish_reason}).")

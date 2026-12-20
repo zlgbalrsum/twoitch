@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -670,7 +671,16 @@ def synthesize_speech(
         raise TTSError("지원하지 않는 TTS 공급자예요.", 400)
 
     vmap = cfg.get("tts_voice_map") or {}
-    sp_entry = vmap.get(str(speaker or "").strip()) if isinstance(vmap, dict) else None
+    sp_entry: Any = None
+    if isinstance(vmap, dict):
+        sp_entry = vmap.get(str(speaker or "").strip())
+        if not isinstance(sp_entry, dict) and speaker:
+            try:
+                from . import config as _cfg_mod
+
+                sp_entry = _cfg_mod.resolve_speaker_mapping(vmap, speaker)
+            except Exception:
+                sp_entry = None
     if not isinstance(sp_entry, dict):
         sp_entry = {}
 
@@ -707,9 +717,20 @@ def synthesize_speech(
         if not _ELEVENLABS_VOICE_ID_RE.fullmatch(vid):
             raise TTSError("올바른 ElevenLabs 보이스 ID가 필요해요.", 400)
         model_id = str(cfg.get("elevenlabs_model") or "eleven_v4").strip() or "eleven_v4"
-        stability = round(max(0.0, min(1.0, float(cfg.get("elevenlabs_stability", 1.0)))), 3)
-        similarity = round(max(0.0, min(1.0, float(cfg.get("elevenlabs_similarity", 1.0)))), 3)
-        style = round(max(0.0, min(1.0, float(cfg.get("elevenlabs_style", 0.0)))), 3)
+        def _unit_float(val: Any, default: float) -> float:
+            if isinstance(val, bool) or val is None:
+                return default
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return default
+            if not math.isfinite(f):
+                return default
+            return round(max(0.0, min(1.0, f)), 3)
+
+        stability = _unit_float(cfg.get("elevenlabs_stability", 1.0), 1.0)
+        similarity = _unit_float(cfg.get("elevenlabs_similarity", 1.0), 1.0)
+        style = _unit_float(cfg.get("elevenlabs_style", 0.0), 0.0)
         speaker_boost = bool(cfg.get("elevenlabs_speaker_boost", True))
         text_norm = str(cfg.get("elevenlabs_text_norm") or "auto").strip().lower()
         if text_norm not in ("auto", "on", "off"):

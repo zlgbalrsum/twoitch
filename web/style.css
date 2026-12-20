@@ -3192,11 +3192,16 @@ html[data-theme="halo_dark"] .halo-bar::after {
   white-space: nowrap;
 }
 
+.chat-search-nav,
 .chat-search-clear {
   padding: 0 5px;
   min-width: 20px;
   height: 22px;
   line-height: 1;
+}
+
+.msg.is-search-focus .msg-bubble {
+  box-shadow: 0 0 0 2px var(--accent-soft), 0 0 0 1px var(--accent-text);
 }
 
 .speaker-chip {
@@ -4018,6 +4023,21 @@ html[data-theme="folklore"] .msg-system-pill {
   font-size: 12px;
 }
 
+.typing-cancel-btn {
+  margin-left: 2px;
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-muted);
+  border-color: var(--border);
+}
+
+.typing-cancel-btn:hover:not(:disabled) {
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
 .dots,
 .typing-dots {
   display: inline-flex;
@@ -4694,5 +4714,9 @@ html[data-theme="folklore"] .msg-system-pill {
 
   .typing-row {
     padding-left: 37px;
+  }
+
+  .chat-search-input {
+    width: 112px;
   }
 }

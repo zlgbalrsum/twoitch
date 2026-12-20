@@ -191,6 +191,7 @@
     btnCaptureNow: $("btnCaptureNow"),
     btnPause: $("btnPause"),
     btnTtsToggle: $("btnTtsToggle"),
+    btnTtsSkip: $("btnTtsSkip"),
     btnTtsStop: $("btnTtsStop"),
     btnQuickShield: $("btnQuickShield"),
     btnTheater: $("btnTheater"),
@@ -498,6 +499,8 @@
     chatSearchBox: $("chatSearchBox"),
     chatSearchInput: $("chatSearchInput"),
     chatSearchCount: $("chatSearchCount"),
+    btnChatSearchPrev: $("btnChatSearchPrev"),
+    btnChatSearchNext: $("btnChatSearchNext"),
     btnChatSearchClear: $("btnChatSearchClear"),
     btnChatSearchToggle: $("btnChatSearchToggle"),
     sessionMismatchBanner: $("sessionMismatchBanner"),
@@ -509,6 +512,7 @@
     chatScroll: $("chatScroll"),
     chatList: $("chatList"),
     typingRow: $("typingRow"),
+    btnCancelGen: $("btnCancelGen"),
     btnScrollBottom: $("btnScrollBottom"),
     composerForm: $("composerForm"),
     chkAttachScreen: $("chkAttachScreen"),
@@ -617,7 +621,12 @@
     streamEnabled: true,
     chatSearchOpen: false,
     chatSearchQuery: "",
+    chatSearchMatches: [],
+    chatSearchIdx: -1,
     regeneratingChat: false,
+    cancellingGen: false,
+    messagesLoadSeq: 0,
+    ttsSkipRequested: false,
     quickChipsOpen: false,
     quickChipsSig: "",
     lastUnhandledRejectionAt: 0,
@@ -1967,6 +1976,13 @@
 
     const wasBusyHidden = el.typingRow.hidden;
     el.typingRow.hidden = !state.busy;
+    if (!state.busy) {
+      state.cancellingGen = false;
+    }
+    if (el.btnCancelGen) {
+      el.btnCancelGen.disabled = !state.busy || state.cancellingGen;
+      el.btnCancelGen.textContent = state.cancellingGen ? "취소 중..." : "취소";
+    }
     if (wasBusyHidden && state.busy && state.autoFollow) {
       scrollToBottom(false);
     }
@@ -2028,6 +2044,11 @@
       renderSessions();
     }
     const sessionChanged = state.activeSessionId !== prevSessionId;
+    if (sessionChanged && prevSessionId && !state.sessionBusy) {
+      stopTts();
+      clearMessageDrafts();
+      loadMessages();
+    }
     if (typeof data.session_author_note === "string") {
       state.sessionAuthorNote = data.session_author_note;
       syncAuthorNoteUi({ autoPickScope: sessionChanged || !state.authorNoteScopeInitialized });
@@ -4095,7 +4116,12 @@
               addedCount += Array.isArray(res.added) ? res.added.length : items.length;
               if (Array.isArray(res.errors) && res.errors.length > 0) {
                 errorCount += res.errors.length;
-                if (!firstError) firstError = String(res.errors[0]);
+                if (!firstError) {
+                  const e0 = res.errors[0];
+                  firstError = typeof e0 === "string"
+                    ? e0
+                    : String((e0 && (e0.error || e0.message)) || "업로드에 실패했어요.");
+                }
               }
               if (Array.isArray(res.stickers)) state.stickers = res.stickers;
             }
@@ -5066,7 +5092,15 @@
 
   function syncTtsPlayButtons() {
     const active = state.ttsPlaying || state.ttsQueue.length > 0;
-    if (el.btnTtsStop) el.btnTtsStop.hidden = !active;
+    const queued = Array.isArray(state.ttsQueue) ? state.ttsQueue.length : 0;
+    if (el.btnTtsSkip) {
+      el.btnTtsSkip.hidden = !(state.ttsPlaying && queued > 0);
+      el.btnTtsSkip.title = queued > 0 ? `다음 대사로 건너뛰기 (대기 ${queued}줄)` : "다음 대사로 건너뛰기";
+    }
+    if (el.btnTtsStop) {
+      el.btnTtsStop.hidden = !active;
+      el.btnTtsStop.title = queued > 0 ? `음성 재생 정지 (대기 ${queued}줄 포함)` : "음성 재생 정지";
+    }
     if (el.chatList) {
       el.chatList.querySelectorAll(".btn-msg-tts").forEach((btn) => {
         const playing = Boolean(state.ttsCurrentKey) && btn.dataset.msgKey === state.ttsCurrentKey && state.ttsPlaying;
@@ -5361,6 +5395,7 @@
       try { resolveFn(); } catch {}
     }
     state.ttsPlaying = false;
+    state.ttsSkipRequested = false;
     state.ttsCurrentKey = "";
     state.ttsCurrentTurnId = "";
     state.ttsCurrentIsLead = false;
@@ -5370,6 +5405,49 @@
     if (!silentReport) {
       reportPilotTtsState({ keepalive });
     }
+  }
+
+  function skipCurrentTts() {
+    if (!state.ttsPlaying) return;
+    if (!Array.isArray(state.ttsQueue) || state.ttsQueue.length === 0) {
+      stopTts();
+      return;
+    }
+    state.ttsSkipRequested = true;
+    if (state.ttsAbort) {
+      try { state.ttsAbort.abort(); } catch {}
+      state.ttsAbort = null;
+    }
+    if (state.ttsAudio) {
+      try {
+        state.ttsAudio.pause();
+        state.ttsAudio.onended = null;
+        state.ttsAudio.onerror = null;
+        state.ttsAudio.onabort = null;
+        state.ttsAudio.onloadedmetadata = null;
+        if (typeof state.ttsAudio.removeAttribute === "function") state.ttsAudio.removeAttribute("src");
+        else state.ttsAudio.src = "";
+      } catch {}
+      state.ttsAudio = null;
+    }
+    if (state.ttsUtterance) {
+      try {
+        state.ttsUtterance.onend = null;
+        state.ttsUtterance.onerror = null;
+      } catch {}
+      state.ttsUtterance = null;
+    }
+    try {
+      if (window.speechSynthesis && typeof window.speechSynthesis.cancel === "function") {
+        window.speechSynthesis.cancel();
+      }
+    } catch {}
+    if (state.ttsWaitResolve) {
+      const resolveFn = state.ttsWaitResolve;
+      state.ttsWaitResolve = null;
+      try { resolveFn(); } catch {}
+    }
+    syncTtsPlayButtons();
   }
 
   function handlePageUnloadClientState() {
@@ -5548,6 +5626,7 @@
 
   async function playSingleTtsItem(item, runId) {
     if (runId !== state.ttsRunId) return;
+    state.ttsSkipRequested = false;
     if (item.previewUrl) {
       prefetchNextTtsItem(runId);
       await playAudioUrl(item.previewUrl, runId);
@@ -5576,7 +5655,8 @@
         await entry.promise;
       }
       if (state.ttsAbort === entry.controller) state.ttsAbort = null;
-      if (runId !== state.ttsRunId) {
+      if (runId !== state.ttsRunId || state.ttsSkipRequested) {
+        state.ttsSkipRequested = false;
         if (entry.blobUrl) {
           try { URL.revokeObjectURL(entry.blobUrl); } catch {}
           entry.blobUrl = "";
@@ -5603,16 +5683,26 @@
       try {
         const blob = await fetchTtsAudioBlob(item, controller, meta);
         if (state.ttsAbort === controller) state.ttsAbort = null;
-        if (runId !== state.ttsRunId) return;
+        if (runId !== state.ttsRunId || state.ttsSkipRequested) {
+          state.ttsSkipRequested = false;
+          return;
+        }
         blobUrl = putTtsBlobCache(cacheKey, blob);
         effectiveSpeed = meta.effectiveSpeed || 0;
         if (effectiveSpeed > 0) state.ttsBlobEffectiveSpeed.set(cacheKey, effectiveSpeed);
       } catch (err) {
         if (state.ttsAbort === controller) state.ttsAbort = null;
-        if (runId !== state.ttsRunId) return;
+        if (runId !== state.ttsRunId || state.ttsSkipRequested) {
+          state.ttsSkipRequested = false;
+          return;
+        }
         showToast(`음성 재생 실패: ${formatError(err)}`, "err");
         return;
       }
+    }
+    if (state.ttsSkipRequested) {
+      state.ttsSkipRequested = false;
+      return;
     }
     const resolvedEff = effectiveSpeed > 0 ? effectiveSpeed : getDefaultEffectiveTtsSpeed(provider, state.ttsSpeed);
     const playbackRate = computeAudioPlaybackRate(provider, state.ttsSpeed, resolvedEff);
@@ -6155,8 +6245,13 @@
     const t = String(action.type || "").toLowerCase();
     const coords = getPilotClickCoords(action);
     const parts = [];
-    if (coords) {
-      const verb = t === "right_click" ? "우클릭" : "클릭";
+    if (t === "scroll") {
+      const dir = String(action.direction || "down").toLowerCase() === "up" ? "위" : "아래";
+      const amt = Math.max(1, Number(action.amount) || 3);
+      parts.push(`스크롤 ${dir} ${amt}칸`);
+      if (coords) parts.push(`${Math.round(coords.x * 100)}%, ${Math.round(coords.y * 100)}%`);
+    } else if (coords) {
+      const verb = t === "right_click" ? "우클릭" : (t === "double_click" ? "더블클릭" : "클릭");
       parts.push(`${verb} ${Math.round(coords.x * 100)}%, ${Math.round(coords.y * 100)}%`);
     }
     const key = String(action.key || "").trim();
@@ -6692,8 +6787,13 @@
         const val = String(el.pilotCohostModeSelect.value || "");
         if (!VALID_PILOT_COHOST_MODES.has(val)) return;
         state.pilotCohostMode = val;
+        const patch = { pilot_cohost_mode: val };
+        if (val === "auto" && state.pilotCohosts.length > 0) {
+          state.pilotCohosts = [];
+          patch.pilot_cohosts = [];
+        }
         renderPilotCohosts({ force: true });
-        savePartialConfig({ pilot_cohost_mode: val }, null);
+        savePartialConfig(patch, null);
       });
     }
     if (el.pilotReadModeSelect) {
@@ -7950,11 +8050,67 @@
     return true;
   }
 
+  function syncChatSearchFocus(opts = {}) {
+    const q = String(state.chatSearchQuery || "").trim().toLowerCase();
+    const matches = Array.isArray(state.chatSearchMatches) ? state.chatSearchMatches : [];
+    const rows = Array.from((el.chatList && el.chatList.children) || []);
+    for (const r of rows) {
+      if (r && r.classList) r.classList.remove("is-search-focus");
+    }
+    if (!q || matches.length === 0) {
+      state.chatSearchIdx = -1;
+    } else {
+      if (state.chatSearchIdx < 0 || state.chatSearchIdx >= matches.length) {
+        state.chatSearchIdx = matches.length - 1;
+      }
+      const focused = matches[state.chatSearchIdx];
+      if (focused && focused.classList) {
+        focused.classList.add("is-search-focus");
+        if (opts.scroll && typeof focused.scrollIntoView === "function") {
+          focused.scrollIntoView({ block: "center", behavior: "smooth" });
+        }
+      }
+    }
+    if (el.chatSearchCount) {
+      el.chatSearchCount.hidden = !q;
+      if (q) {
+        el.chatSearchCount.textContent = matches.length > 0
+          ? `${state.chatSearchIdx + 1}/${matches.length}건`
+          : "0건";
+      }
+    }
+    const showNav = Boolean(q && matches.length > 0);
+    if (el.btnChatSearchPrev) el.btnChatSearchPrev.hidden = !showNav;
+    if (el.btnChatSearchNext) el.btnChatSearchNext.hidden = !showNav;
+    if (el.btnChatSearchClear) {
+      el.btnChatSearchClear.hidden = !q;
+    }
+  }
+
+  function stepChatSearchMatch(delta) {
+    const matches = Array.isArray(state.chatSearchMatches) ? state.chatSearchMatches : [];
+    if (matches.length === 0) return;
+    const len = matches.length;
+    if (state.chatSearchIdx < 0 || state.chatSearchIdx >= len) {
+      state.chatSearchIdx = delta < 0 ? len - 1 : 0;
+    } else {
+      state.chatSearchIdx = (state.chatSearchIdx + delta + len) % len;
+    }
+    syncChatSearchFocus({ scroll: true });
+  }
+
   function applySpeakerFilter() {
     const target = state.activeSpeaker;
     const q = String(state.chatSearchQuery || "").trim().toLowerCase();
+    const prevFocused = (
+      Array.isArray(state.chatSearchMatches) &&
+      state.chatSearchIdx >= 0 &&
+      state.chatSearchIdx < state.chatSearchMatches.length
+    )
+      ? state.chatSearchMatches[state.chatSearchIdx]
+      : null;
     const rows = Array.from(el.chatList.children || []);
-    let matched = 0;
+    const matches = [];
     for (const row of rows) {
       const isAi = row.classList && row.classList.contains("msg-ai");
       const isDraft = row.classList && row.classList.contains("msg-draft");
@@ -7965,15 +8121,16 @@
       }
       const searchHide = Boolean(q) && !String(row.textContent || "").toLowerCase().includes(q);
       row.hidden = speakerHide || searchHide;
-      if (!row.hidden && q) matched += 1;
+      if (!row.hidden && q) matches.push(row);
     }
-    if (el.chatSearchCount) {
-      el.chatSearchCount.hidden = !q;
-      if (q) el.chatSearchCount.textContent = `${matched}건`;
+    state.chatSearchMatches = matches;
+    if (q && matches.length > 0) {
+      const keptIdx = prevFocused ? matches.indexOf(prevFocused) : -1;
+      state.chatSearchIdx = keptIdx >= 0 ? keptIdx : matches.length - 1;
+    } else {
+      state.chatSearchIdx = -1;
     }
-    if (el.btnChatSearchClear) {
-      el.btnChatSearchClear.hidden = !q;
-    }
+    syncChatSearchFocus({ scroll: false });
   }
 
   function syncChatSearchUi() {
@@ -8047,11 +8204,12 @@
   function syncRegenerateButtons() {
     if (!el.chatList) return;
     const rows = Array.from(el.chatList.children || []);
-    let lastAi = null;
+    let targetRow = null;
     for (let i = rows.length - 1; i >= 0; i -= 1) {
       const r = rows[i];
-      if (r && r.classList && r.classList.contains("msg-ai") && !r.classList.contains("msg-draft")) {
-        lastAi = r;
+      if (!r || !r.classList || r.classList.contains("msg-draft")) continue;
+      if (r.classList.contains("msg-ai") || r.classList.contains("msg-user")) {
+        targetRow = r;
         break;
       }
     }
@@ -8059,9 +8217,31 @@
     for (const r of rows) {
       const btn = r && typeof r.querySelector === "function" ? r.querySelector(".btn-msg-regen") : null;
       if (!btn) continue;
-      const isLast = r === lastAi;
-      btn.hidden = !isLast;
-      btn.disabled = !isLast || disabled;
+      const isTarget = r === targetRow;
+      btn.hidden = !isTarget;
+      btn.disabled = !isTarget || disabled;
+    }
+  }
+
+  function ungroupMessageRowIfNeeded(nextRow, prevRow) {
+    if (!nextRow || !nextRow.classList || !nextRow.classList.contains("msg-grouped")) return;
+    const nextSpeaker = String((nextRow.dataset && nextRow.dataset.speaker) || "");
+    const prevIsSameAi = Boolean(
+      prevRow &&
+      prevRow.classList &&
+      prevRow.classList.contains("msg-ai") &&
+      !prevRow.classList.contains("msg-draft") &&
+      String((prevRow.dataset && prevRow.dataset.speaker) || "") === nextSpeaker
+    );
+    if (prevIsSameAi) return;
+    nextRow.classList.remove("msg-grouped");
+    const avatar = typeof nextRow.querySelector === "function" ? nextRow.querySelector(".msg-avatar") : null;
+    if (avatar) {
+      const cleanLabel = String((avatar.dataset && avatar.dataset.avatarLabel) || normalizeSpeakerName(nextSpeaker) || nextSpeaker || "동행");
+      avatar.tabIndex = 0;
+      if (typeof avatar.removeAttribute === "function") avatar.removeAttribute("aria-hidden");
+      avatar.title = "클릭해서 프로필 사진 설정";
+      avatar.setAttribute("aria-label", `${cleanLabel} 프로필 사진 설정`);
     }
   }
 
@@ -8070,7 +8250,7 @@
     if (!id) return false;
     state.seenMsgIds.delete(id);
     if (state.ttsPlaying && state.ttsCurrentKey === id) {
-      stopTts();
+      skipCurrentTts();
     } else if (Array.isArray(state.ttsQueue) && state.ttsQueue.length > 0) {
       const kept = [];
       let droppedAny = false;
@@ -8090,8 +8270,11 @@
     }
     const row = findMessageRowByKey(id);
     if (!row) return false;
+    const prevRow = row.previousElementSibling || null;
+    const nextRow = row.nextElementSibling || null;
     if (state.activeEditRow === row) state.activeEditRow = null;
     if (row.parentNode === el.chatList) el.chatList.removeChild(row);
+    ungroupMessageRowIfNeeded(nextRow, prevRow);
     state.lastRenderedMsg = null;
     const nextSpeakers = [];
     for (const child of Array.from(el.chatList.children || [])) {
@@ -8113,19 +8296,46 @@
     if (!id || typeof nextTts !== "string") return false;
     const row = findMessageRowByKey(id);
     const trimmed = nextTts.trim();
+    const fallbackRaw = row && row.dataset ? String(row.dataset.rawText || "") : "";
+    const effectiveRaw = trimmed.length > 0 ? nextTts : fallbackRaw;
     if (row && row.dataset) {
-      row.dataset.ttsText = trimmed.length > 0 ? nextTts : String(row.dataset.rawText || "");
+      row.dataset.ttsText = effectiveRaw;
       row.dataset.hasMsgTts = trimmed.length > 0 ? "1" : "0";
     }
-    if (Array.isArray(state.ttsQueue) && trimmed.length > 0) {
-      const clean = stripForTts(nextTts);
-      if (clean) {
-        for (const item of state.ttsQueue) {
-          if (item && String(item.key || "") === id) {
-            item.text = clean;
+    if (Array.isArray(state.ttsQueue) && state.ttsQueue.length > 0) {
+      const clean = stripForTts(effectiveRaw);
+      let touchedHead = false;
+      const kept = [];
+      for (let i = 0; i < state.ttsQueue.length; i += 1) {
+        const item = state.ttsQueue[i];
+        if (item && String(item.key || "") === id) {
+          const prov = item.provider || state.ttsProvider;
+          if (!item.previewUrl && prov !== "browser") {
+            const oldKey = buildTtsCacheKey(prov, item.text, item.voiceId || "", item.lang || "");
+            cancelTtsPrefetch(oldKey);
           }
+          if (clean) {
+            item.text = clean;
+            item._prefetchFailed = false;
+            kept.push(item);
+          } else {
+            cleanupDroppedTtsItem(item);
+          }
+          if (i === 0) touchedHead = true;
+        } else {
+          kept.push(item);
         }
       }
+      state.ttsQueue = kept;
+      if (touchedHead && state.ttsPlaying) {
+        if (state.ttsQueue.length > 0) {
+          prefetchNextTtsItem(state.ttsRunId);
+        } else {
+          cancelTtsPrefetch();
+        }
+      }
+      syncTtsPlayButtons();
+      reportPilotTtsState();
     }
     return Boolean(row);
   }
@@ -8168,11 +8378,7 @@
     }
     row.dataset.speaker = rawSpeaker;
     if (cleanSpeaker) applySpeakerColorVars(row, cleanSpeaker);
-    if (state.activeSpeaker && cleanSpeaker && cleanSpeaker !== state.activeSpeaker) {
-      row.hidden = true;
-    } else if (!state.activeSpeaker) {
-      row.hidden = false;
-    }
+    row.hidden = Boolean(state.activeSpeaker && cleanSpeaker && cleanSpeaker !== state.activeSpeaker);
     const whoEl = row.querySelector(".msg-speaker");
     if (whoEl) whoEl.textContent = displaySpeaker;
     const bubbleEl = row.querySelector(".msg-bubble");
@@ -8399,6 +8605,29 @@
     }
   }
 
+  async function cancelGeneration() {
+    if (!state.busy || state.cancellingGen) return false;
+    state.cancellingGen = true;
+    if (el.btnCancelGen) {
+      el.btnCancelGen.disabled = true;
+      el.btnCancelGen.textContent = "취소 중...";
+    }
+    try {
+      const res = await apiFetch("/api/chat/cancel", { method: "POST", body: {} });
+      clearMessageDrafts();
+      if (res && res.state && res.state.busy === false) applyState(res.state);
+      return Boolean(res && res.ok !== false);
+    } catch (err) {
+      state.cancellingGen = false;
+      if (el.btnCancelGen) {
+        el.btnCancelGen.disabled = !state.busy;
+        el.btnCancelGen.textContent = "취소";
+      }
+      showToast(`응답 취소 실패: ${formatError(err)}`, "err");
+      return false;
+    }
+  }
+
   function createDeleteMessageButton(rawId, msgKey) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -8601,7 +8830,16 @@
     row.dataset.ttsText = ttsRaw;
     row.dataset.hasMsgTts = hasMsgTts ? "1" : "0";
     if (role === "user") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "msg-copy btn-msg-regen";
+      retryBtn.dataset.msgKey = msgKey;
+      retryBtn.textContent = "다시 요청";
+      retryBtn.setAttribute("aria-label", "마지막 메시지 다시 요청");
+      retryBtn.hidden = true;
+      retryBtn.addEventListener("click", () => regenerateLastTurn());
       if (hasServerId) head.appendChild(createDeleteMessageButton(msg.id, msgKey));
+      head.appendChild(retryBtn);
       if (hasServerId) head.appendChild(createEditMessageButton(row, msg.id, msgKey));
       head.appendChild(copyBtn);
       if (msg.edited === true) {
@@ -8761,6 +8999,8 @@
     state.lastRenderedMsg = null;
     state.speakers = [];
     state.activeSpeaker = "";
+    state.chatSearchMatches = [];
+    state.chatSearchIdx = -1;
     renderSpeakerBar();
     renderAvatarPanel();
     updateEmptyBanner();
@@ -8768,7 +9008,15 @@
   }
 
   function renderMessagesBulk(list, opts = {}) {
+    if (!opts || !opts._fromLoadMessages) {
+      state.messagesLoadSeq += 1;
+    }
     const preserveView = Boolean(opts && opts.preserveView);
+    if (!preserveView && (state.chatSearchQuery || state.chatSearchOpen)) {
+      state.chatSearchQuery = "";
+      state.chatSearchOpen = false;
+      if (el.chatSearchInput) el.chatSearchInput.value = "";
+    }
     const prevSpeaker = preserveView ? state.activeSpeaker : "";
     const wasFollowing = !preserveView || state.autoFollow || isNearBottom();
     const prevScrollTop = el.chatScroll ? el.chatScroll.scrollTop : 0;
@@ -8810,11 +9058,14 @@
   }
 
   async function loadMessages(opts = {}) {
+    const seq = (state.messagesLoadSeq += 1);
     try {
       const data = await apiFetch("/api/chat/messages");
+      if (seq !== state.messagesLoadSeq) return;
       const list = (data && Array.isArray(data.messages)) ? data.messages : [];
-      renderMessagesBulk(list, opts);
+      renderMessagesBulk(list, { ...(opts || {}), _fromLoadMessages: true });
     } catch (err) {
+      if (seq !== state.messagesLoadSeq) return;
       showToast(`대화 불러오기 실패: ${formatError(err)}`, "err");
     }
   }
@@ -9172,7 +9423,9 @@
         savePartialConfig({ tts_enabled: state.ttsEnabled }, state.ttsEnabled ? "음성을 켰어요." : "음성을 껐어요.");
       });
     }
+    if (el.btnTtsSkip) el.btnTtsSkip.addEventListener("click", skipCurrentTts);
     if (el.btnTtsStop) el.btnTtsStop.addEventListener("click", stopTts);
+    if (el.btnCancelGen) el.btnCancelGen.addEventListener("click", cancelGeneration);
     if (el.btnQuickShield) {
       el.btnQuickShield.addEventListener("click", () => {
         const cur = state.previewShield || "none";
@@ -9213,7 +9466,10 @@
         applySpeakerFilter();
       });
       el.chatSearchInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Escape") {
+        if (ev.key === "Enter" && !ev.isComposing) {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          stepChatSearchMatch(ev.shiftKey ? -1 : 1);
+        } else if (ev.key === "Escape") {
           state.chatSearchQuery = "";
           state.chatSearchOpen = false;
           el.chatSearchInput.value = "";
@@ -9222,6 +9478,8 @@
         }
       });
     }
+    if (el.btnChatSearchPrev) el.btnChatSearchPrev.addEventListener("click", () => stepChatSearchMatch(-1));
+    if (el.btnChatSearchNext) el.btnChatSearchNext.addEventListener("click", () => stepChatSearchMatch(1));
     if (el.btnChatSearchClear) {
       el.btnChatSearchClear.addEventListener("click", () => {
         state.chatSearchQuery = "";
@@ -10040,15 +10298,33 @@
         else openShortcutsModal();
         return;
       }
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && String(ev.key || "").toLowerCase() === "f") {
+        const modalOpen = Boolean(
+          (el.shortcutsModal && !el.shortcutsModal.hidden) ||
+          (el.pilotLogModal && !el.pilotLogModal.hidden)
+        );
+        const hasChat = Boolean(el.chatList && el.chatList.children.length > 0);
+        if (!modalOpen && (hasChat || state.chatSearchOpen || state.chatSearchQuery)) {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          state.chatSearchOpen = true;
+          renderSpeakerBar();
+          if (el.chatSearchInput) {
+            if (typeof el.chatSearchInput.focus === "function") el.chatSearchInput.focus();
+            if (typeof el.chatSearchInput.select === "function") el.chatSearchInput.select();
+          }
+          return;
+        }
+      }
       if (ev.key === "F8" && !state.hotkeys.f8) {
         ev.preventDefault();
         captureNow();
       } else if (ev.key === "F9" && !state.hotkeys.f9) {
         ev.preventDefault();
-        if (state.pilot && state.pilot.auto_running) {
+        if (state.running) {
+          togglePause();
+        } else if (state.pilot && (state.pilot.auto_running || state.pilot.pending_action || state.pilot.has_deferred_action)) {
           stopPilot();
         }
-        togglePause();
       }
     });
 

@@ -1065,6 +1065,7 @@ class WindowDocker:
             prev_aspect = self._aspect
             # 처음 활성화 시 1회 원래 위치·최대화 상태 저장 (최소화 -32000 좌표 방지)
             g_was_iconic = self._api.is_iconic(g_hwnd)
+            switched_game = False
             if not self._active:
                 gr = self._capture_orig_rect_locked(g_hwnd)
                 ar = self._capture_orig_rect_locked(a_hwnd)
@@ -1072,6 +1073,7 @@ class WindowDocker:
                 self._orig_app = {"hwnd": a_hwnd, "rect": ar, "zoomed": self._api.is_zoomed(a_hwnd)}
             elif self._game_hwnd and self._game_hwnd != g_hwnd:
                 # 다른 게임 창으로 교체 시 이전 게임 창은 최상위 해제 후 복원
+                switched_game = True
                 self._set_topmost_locked(self._game_hwnd, False, force=True)
                 self._restore_saved_locked(self._orig_game)
                 gr = self._capture_orig_rect_locked(g_hwnd)
@@ -1099,6 +1101,12 @@ class WindowDocker:
 
             calc = self._compute_placement(a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override)
             if calc is None:
+                if switched_game:
+                    self._active = False
+                    self._game_hwnd = 0
+                    self._orig_game = None
+                    self._last_rect = None
+                    self._clear_state_file_locked()
                 self._last_error = "앱 창 좌표를 계산하지 못했어요."
                 self._last_reason = "enable_failed"
                 return {"ok": False, "error": self._last_error}
@@ -1183,8 +1191,18 @@ class WindowDocker:
             place, target, pads = calc
             x, y, w, h = place
             prev = self._last_rect
+            cur_g_rect = self._api.get_window_rect(g_hwnd)
+            still_at_prev = True
+            if cur_g_rect is not None and prev is not None:
+                still_at_prev = (
+                    abs(cur_g_rect[0] - prev["x"]) <= 2
+                    and abs(cur_g_rect[1] - prev["y"]) <= 2
+                    and abs((cur_g_rect[2] - cur_g_rect[0]) - prev["w"]) <= 2
+                    and abs((cur_g_rect[3] - cur_g_rect[1]) - prev["h"]) <= 2
+                )
             if (
                 prev is not None
+                and still_at_prev
                 and self._aspect == norm_aspect
                 and abs(prev["x"] - x) <= 1
                 and abs(prev["y"] - y) <= 1
