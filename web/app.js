@@ -44,7 +44,7 @@
   const STICKER_BATCH_SIZE = 4;
   const STICKER_FILTER_MIN_COUNT = 6;
   const STICKER_DELETE_CONFIRM_MS = 2000;
-  // 화면 말투는 하나(블루 레몬에이드)이고, 테마는 어두운 판(default)·밝은 판(light)만 있어요.
+  // 테마는 어두운 판(default)·밝은 판(light)만 있어요.
   // 옛 테마 이름은 가까운 판으로 옮겨요.
   const VALID_THEMES = new Set(["default", "light"]);
   const LEGACY_THEME_MAP = { folklore: "default", halo_dark: "default", office: "default", halo_light: "light" };
@@ -1791,6 +1791,9 @@
       });
       if (res && res.ok === false) {
         state.dockActive = false;
+      } else if (res && res.active === false) {
+        state.dockActive = false;
+        setStageGuide(STAGE_GUIDE_NO_WINDOW);
       }
     } catch {
       // 일시 오류는 다음 리사이즈 또는 다시 맞추기에서 재시도
@@ -2079,7 +2082,9 @@
   function applyState(data) {
     if (!data || typeof data !== "object") return;
     state.sseDisconnected = false;
+    const wasRunning = state.running;
     if (typeof data.running === "boolean") state.running = data.running;
+    if (wasRunning && !state.running) scheduleDockUpdate(500); // 게임이 꺼져 멈춘 것이면 극장 안내도 맞춰요
     if (typeof data.paused === "boolean") state.paused = data.paused;
     if (typeof data.busy === "boolean") state.busy = data.busy;
     if (data.status !== undefined) state.status = String(data.status || "idle");
@@ -2120,7 +2125,9 @@
     updatePauseButton();
     updateDiffMeter(state.lastDiff);
 
-    if (state.targetHwnd !== null && state.targetHwnd !== undefined && document.activeElement !== el.windowSelect) {
+    // 감시를 멈춘 동안에는 사용자가 새로 고른 창을 지난 대상으로 되돌리지 않아요.
+    const keepPicked = !state.running && Boolean(el.windowSelect.value);
+    if (state.targetHwnd !== null && state.targetHwnd !== undefined && !keepPicked && document.activeElement !== el.windowSelect) {
       const want = String(state.targetHwnd);
       if (el.windowSelect.value !== want) {
         for (const opt of el.windowSelect.options) {
@@ -2389,9 +2396,8 @@
         el.windowSelect.appendChild(opt);
       }
 
-      const want = state.targetHwnd !== null && state.targetHwnd !== undefined
-        ? String(state.targetHwnd)
-        : prev;
+      const known = state.targetHwnd !== null && state.targetHwnd !== undefined ? String(state.targetHwnd) : "";
+      const want = state.running ? (known || prev) : (prev || known);
       if (want) {
         for (const opt of el.windowSelect.options) {
           if (opt.value === want) {

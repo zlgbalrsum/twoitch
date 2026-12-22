@@ -43,6 +43,8 @@ _BROWSER_CLASSES = ("Chrome_WidgetWin", "MozillaWindowClass")
 _VALID_ASPECTS = ("native", "16:9", "fill")
 _ZORDER_INTERVAL_SEC = 0.1
 _FIXED_SIZE_TOLERANCE_PX = 16
+_MOVE_SETTLE_STEPS = 10
+_MOVE_SETTLE_STEP_SEC = 0.015
 _NON_WIN_ERR = {"ok": False, "error": "Windows에서만 지원해요."}
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -531,6 +533,8 @@ class WindowDocker:
         self._app_hwnd = 0
         self._aspect = "native"
         self._last_rect: dict[str, int] | None = None
+        self._last_frame: tuple[tuple[float, float, float, float], float] | None = None
+        self._app_origin: tuple[int, int] | None = None
         self._orig_game: dict[str, Any] | None = None
         self._orig_app: dict[str, Any] | None = None
         self._stop_event: threading.Event | None = None
@@ -980,6 +984,13 @@ class WindowDocker:
         res = {"x": x, "y": y, "w": w, "h": h}
 
         actual = self._api.get_window_rect(game_hwnd)
+        if not keep_size and allow_fixed_recenter and pre_rect != (x, y, x + w, y + h):
+            # 창 이동은 비동기라 바로 읽으면 옛 자리예요. 게임이 실제로 움직일 때까지 잠깐 기다려야 고정 크기를 알 수 있어요.
+            for _ in range(_MOVE_SETTLE_STEPS):
+                if actual is None or actual != pre_rect:
+                    break
+                time.sleep(_MOVE_SETTLE_STEP_SEC)
+                actual = self._api.get_window_rect(game_hwnd)
         moved_or_unknown = actual is not None and (pre_rect is None or actual != pre_rect)
         if not keep_size and allow_fixed_recenter and moved_or_unknown and actual is not None:
             # 크기 고정 게임 보정: 실제 크기가 목표와 16px 초과 차이 나면 target 정중앙에 재배치
@@ -1099,6 +1110,8 @@ class WindowDocker:
                 self._last_reason = "enable_failed"
                 return {"ok": False, "error": self._last_error}
             place, target, pads = calc
+            self._last_frame = (parsed_rect, dpr)
+            self._app_origin = self._api.client_to_screen(a_hwnd)
             final_rect = self._apply_placement(
                 g_hwnd,
                 place,
@@ -1177,6 +1190,8 @@ class WindowDocker:
                 self._last_reason = "enable_failed"
                 return {"ok": False, "error": self._last_error}
             place, target, pads = calc
+            self._last_frame = (parsed_rect, dpr)
+            self._app_origin = self._api.client_to_screen(a_hwnd)
             x, y, w, h = place
             prev = self._last_rect
             cur_g_rect = self._api.get_window_rect(g_hwnd)
@@ -1274,6 +1289,8 @@ class WindowDocker:
             self._game_hwnd = 0
             self._app_hwnd = 0
             self._last_rect = None
+            self._last_frame = None
+            self._app_origin = None
             self._is_topmost = False
 
         if z_thread is not None and z_thread.is_alive() and z_thread is not threading.current_thread():
@@ -1356,8 +1373,21 @@ class WindowDocker:
                     if stop_ev.is_set() or not self._active or self._game_hwnd != g_hwnd or self._app_hwnd != a_hwnd:
                         break
                     self._set_topmost_locked(g_hwnd, want_top)
+                    self._follow_app_move_locked(a_hwnd)
             except Exception:
                 pass
+
+    def _follow_app_move_locked(self, app_hwnd: int) -> None:
+        """앱 창을 크기 그대로 옮기면 페이지에 resize 가 오지 않아서, 여기서 게임 창을 따라 옮깁니다."""
+        frame = self._last_frame
+        if frame is None or self._api.is_iconic(app_hwnd):
+            return
+        origin = self._api.client_to_screen(app_hwnd)
+        if origin is None or origin == self._app_origin:
+            return
+        left, top, width, height = frame[0]
+        rect_css = {"left": left, "top": top, "width": width, "height": height}
+        self.update(rect_css, dpr=frame[1], aspect=self._aspect)
 
     def _destroy_cached_icons(self) -> None:
         with self._lock:

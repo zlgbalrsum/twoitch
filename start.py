@@ -481,6 +481,8 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False, theme: s
             *geom_args,
             "--no-first-run",
             "--no-default-browser-check",
+            # 새 프로필이면 Edge가 PC의 Microsoft 계정으로 저절로 로그인하고 동기화 안내를 앱 위에 띄워요.
+            "--disable-features=msImplicitSignin",
         ]
         popen_kwargs: dict[str, object] = {
             "stdout": subprocess.DEVNULL,

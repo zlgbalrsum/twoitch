@@ -1,4 +1,4 @@
-# 자동 생성 · 손으로 고치지 않아요 · 원본은 작업 허브의 공용 정보(hub/shared) · 다시 만들기 node hub/tools/shared-sync/sync.mjs
+# 자동 생성 · 손으로 고치지 않아요
 import datetime as _dt
 import json as _json
 

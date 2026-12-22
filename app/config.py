@@ -64,7 +64,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "preview_enabled": True,
     "preview_shield": "none",  # "none" | "dim" | "blur" | "hide"
     "watch_mode": "auto",  # "auto" | "game" | "video" | "general"
-    "theme": "folklore",  # "folklore" | "halo_light" | "halo_dark" | "default" | "light"
+    "theme": "folklore",  # VALID_THEMES 중 하나
     "chat_style": "bubble",  # "bubble" | "vn" | "stream"
     "font_family": "system",  # "system" | "malgun" | "serif" | "gungsuh" | "rounded" | "mono" | "custom"
     "custom_font": "",
@@ -121,6 +121,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 VALID_PROVIDERS = {"openai_compat", "gemini_native", "vertex_sa"}
 MAX_API_PROFILES = 30
+# 화면에는 default(어두운 판) · light(밝은 판)만 보여요. 나머지는 이미 저장된 설정을 읽으려고 남긴 옛 값이에요.
 VALID_THEMES = {"folklore", "halo_light", "halo_dark", "default", "light"}
 VALID_CHAT_STYLES = {"bubble", "vn", "stream"}
 VALID_FONT_FAMILIES = {"system", "malgun", "serif", "gungsuh", "rounded", "mono", "custom"}
@@ -593,15 +594,20 @@ def get_logs_dir() -> Path:
 
 
 def get_paths_json_path() -> Path:
-    """허브 paths.json 경로를 동적으로 계산합니다."""
+    """경로 목록 JSON의 자리를 찾습니다(환경 변수 > 개발용 지정 파일 tools/paths-file.txt > 없음)."""
     override = os.environ.get("GAME_BUDDY_PATHS_JSON", "").strip()
     if override:
         return Path(override)
-    return Path(__file__).resolve().parents[2] / "hub" / "paths" / "paths.json"
+    root = Path(__file__).resolve().parent.parent
+    try:
+        rel = (root / "tools" / "paths-file.txt").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        rel = ""
+    return root / (rel or "paths.json")
 
 
 def find_st_characters_dir() -> Path | None:
-    """허브 paths.json에서 SillyTavern 캐릭터 폴더를 읽기 전용으로 찾습니다."""
+    """경로 목록 JSON에서 SillyTavern 캐릭터 폴더를 읽기 전용으로 찾습니다."""
     try:
         p = get_paths_json_path()
         if not p.is_file():
@@ -621,7 +627,7 @@ def find_st_characters_dir() -> Path | None:
 
 
 def resolve_cards_dir(cfg: dict[str, Any] | None = None) -> tuple[Path | None, str]:
-    """카드 목록 폴더를 우선순위(사용자 지정 > paths.json > 없음)로 찾습니다."""
+    """카드 목록 폴더를 우선순위(사용자 지정 > 경로 목록 JSON > 없음)로 찾습니다."""
     try:
         custom = str((cfg or {}).get("cards_dir") or "").strip()
         if custom:

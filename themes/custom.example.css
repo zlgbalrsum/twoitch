@@ -7,7 +7,7 @@
  *    - 보조 적용: themes/custom.css (이 프로젝트 폴더 안)
  * 2. 저장 후 브라우저를 새로고침하면 바로 반영돼요.
  *
- * 참고: 5종 기본 테마(folklore, halo_light, halo_dark, default, light) 중 어느 것을 선택해도
+ * 참고: 기본 테마 2종(어두운 판 default, 밝은 판 light) 중 어느 것을 선택해도
  * 덮어써지도록 :root, [data-theme] 선택자를 함께 쓰는 것을 권장해요.
  */
 
