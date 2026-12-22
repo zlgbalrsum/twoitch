@@ -339,6 +339,7 @@ _POST_ROUTES: dict[str, str] = {
     "/api/chat/edit": "_post_chat_edit",
     "/api/chat/regenerate": "_post_chat_regenerate",
     "/api/chat/cancel": "_post_chat_cancel",
+    "/api/speed/now": "_post_speed_now",
     "/api/test-connection": "_post_test_connection",
     "/api/models": "_post_models",
     "/api/profiles/save": "_post_profiles_save",
@@ -1180,7 +1181,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         text = str(body.get("text") or "")
         attach = _bool_field(body.get("attach_screen"), True)
-        res = self.server.engine.send_user_message(text, attach_screen=attach)
+        way = str(body.get("way") or "")
+        res = self.server.engine.send_user_message(text, attach_screen=attach, way=way)
         self._send_json(res)
 
     def _post_chat_clear(self) -> None:
@@ -1235,6 +1237,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._read_body(MAX_JSON_BYTES)
         res = self.server.engine.cancel_current_generation()
         self._send_json(res)
+
+    def _post_speed_now(self) -> None:
+        body = self._read_json()
+        res = self.server.engine.answer_now(str(body.get("job") or "chat"), force=_bool_field(body.get("force"), False))
+        self._send_json({"ok": True, **res})
 
     def _post_test_connection(self) -> None:
         body = self._read_json()

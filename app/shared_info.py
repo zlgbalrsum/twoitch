@@ -308,7 +308,7 @@ def model_info(model_id):
     name = _re.sub(r"^models/", "", str(model_id or "").strip())
     name = _re.sub(r"^(?:openai|google|vertex|anthropic|elevenlabs|minimax)/", "", name)
     if name.startswith("claude-"):
-        name = _re.sub(r"([0-9])[.](?=[0-9])", "\\1-", name)
+        name = _re.sub(r"([0-9])[.]([0-9])", "\\1-\\2", name)
     short = _re.sub(r"-(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})$", "", name)
     return next((r for want in (name, short) for r in _ROWS if r["id"] == want), None)
 

@@ -24,6 +24,7 @@ from . import capture as default_capture
 from . import card_loader
 from . import llm_client as default_llm
 from . import pilot as pilot_mod
+from . import speed
 from . import tts as tts_mod
 from .config import ConfigStore
 from .pilot import (
@@ -643,6 +644,7 @@ class WatcherEngine:
         self._summarized_count: int = 0
         self._dropped_ua_total: int = 0
         self._memory_summarizing: bool = False
+        self._speed_waiting: dict[str, speed.Waiting] = {}  # 반값 길로 기다리는 답 (chat · memory)
         self._memory_summarize_epoch: int = 0
         self._gen_cancel_epoch: int = 0
         self._in_job: bool = False
@@ -1230,6 +1232,8 @@ class WatcherEngine:
                 "paused": self._paused,
                 "busy": self._busy,
                 "busy_screen": self._busy and self._job_screen,
+                "speed_options": speed.options(cfg),
+                "speed_waiting": {k: w.public() for k, w in self._speed_waiting.items() if not w.opened},
                 "status": self._status,
                 "status_text": self._status_text,
                 "target_hwnd": self._target_hwnd,
@@ -2305,6 +2309,8 @@ class WatcherEngine:
     def update_memory(self, summary: str) -> str:
         cleaned = str(summary if summary is not None else "").replace("\r\n", "\n").strip()[:MAX_MEMORY_CHARS]
         with self._lock:
+            if cleaned != self._memory_summary:
+                self._memory_summarize_epoch += 1  # 기다리던 요약이 늦게 와도 방금 고친 글을 덮지 않아요.
             self._memory_summary = cleaned
             self._save_active_session_locked()
         self.broadcast_state()
@@ -2423,7 +2429,13 @@ class WatcherEngine:
                 call_kwargs["vertex_proxy_key"] = vertex_proxy_key
 
             self._add_usage_log(call_kwargs, "memory")
-            raw = self._llm.call_llm(**call_kwargs)
+
+            def _memory_gone() -> bool:
+                return self._shutdown_event.is_set() or self._active_session_id != target_sid or self._session_epoch != target_epoch
+
+            raw = self._call_at_speed("memory", str(cfg.get("speed_memory") or ""), call_kwargs, _memory_gone)
+            if _memory_gone():
+                return
             summary = default_llm.redact(str(raw or "").replace("\r\n", "\n").strip(), secrets)[:MAX_MEMORY_CHARS]
             if not summary:
                 if manual:
@@ -2594,7 +2606,7 @@ class WatcherEngine:
         self.broadcast_state()
         return {"ok": True, "accepted": True, "reason": "", "state": self.get_state()}
 
-    def send_user_message(self, text: str, attach_screen: bool = True) -> dict[str, Any]:
+    def send_user_message(self, text: str, attach_screen: bool = True, way: str = "") -> dict[str, Any]:
         cleaned = str(text or "").strip()
         if not cleaned:
             raise ValueError("보낼 메시지를 입력해 주세요.")
@@ -2757,6 +2769,7 @@ class WatcherEngine:
                     self._refresh_status_locked(cur_cfg)
                     job = {
                         "trigger": "user",
+                        "way": way if way in speed.WAYS else "",  # 이번 답만 고른 속도 (비면 설정대로)
                         "watch_epoch": watch_epoch,
                         "user_text": prompt_text,
                         "image_jpeg": jpeg,
@@ -3205,6 +3218,31 @@ class WatcherEngine:
             except OSError:
                 pass
 
+    def _call_at_speed(self, job_kind: str, way: str, call_kwargs: dict[str, Any], gone: Any = None) -> str:
+        """고른 속도로 부릅니다. 이 모델 · 연결에 반값 길이 없으면 보통 값으로 바로 받아요."""
+        cfg = call_kwargs["cfg"]
+        if way != "flex" or speed.why_not(cfg, way) or not _accepts_param(self._llm.call_llm, "way"):
+            return self._llm.call_llm(**call_kwargs)
+        if gone is not None:
+            call_kwargs = {**call_kwargs, "should_cancel": gone}
+        waiting = speed.Waiting(cfg, on_change=self.broadcast_state)
+        with self._lock:
+            self._speed_waiting[job_kind] = waiting
+        try:
+            return waiting.call(self._llm.call_llm, call_kwargs, self.emit_notice)
+        finally:
+            with self._lock:
+                if self._speed_waiting.get(job_kind) is waiting:
+                    del self._speed_waiting[job_kind]
+
+    def answer_now(self, job_kind: str, force: bool = False) -> dict[str, Any]:
+        """반값 길로 기다리던 답을 보통 값으로 바로 받습니다. 여러 번 눌러도 한 번만 나가요."""
+        with self._lock:
+            waiting = self._speed_waiting.get(job_kind)
+        if waiting is None:
+            return {"accepted": False, "reason": "기다리는 답이 없어요."}
+        return waiting.press_now(force=force)
+
     def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> None:
         """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요."""
         if not _accepts_param(self._llm.call_llm, "on_usage"):
@@ -3212,7 +3250,7 @@ class WatcherEngine:
         cfg = call_kwargs["cfg"]
         field = {"gemini_native": "gemini_model", "vertex_sa": "vertex_model"}.get(str(cfg.get("provider") or ""), "openai_model")
 
-        def _on_usage(usage: dict[str, int]) -> None:
+        def _on_usage(usage: dict[str, Any]) -> None:
             self._append_log_line(
                 "usage.jsonl",
                 {
@@ -5362,7 +5400,10 @@ class WatcherEngine:
             self._add_usage_log(call_kwargs, str(job.get("trigger") or ""))
 
             t_llm_start = time.monotonic()
-            raw = self._llm.call_llm(**call_kwargs)
+            # 늦게 와도 되는 것은 사용자가 말을 건 답뿐이에요. 화면 반응 · 대리 플레이는 늘 보통 값으로 바로 받아요.
+            is_chat = not is_pilot and exclude_id is not None and job.get("trigger") in ("user", "regenerate")
+            chat_way = str(job.get("way") or cfg.get("speed_chat") or "") if is_chat else ""
+            raw = self._call_at_speed("chat", chat_way, call_kwargs)
             latency_ms = int(round((time.monotonic() - t_llm_start) * 1000))
             if stream_cancelled or _should_cancel_stream():
                 need_cancel_broadcast = False

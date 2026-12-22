@@ -593,6 +593,10 @@
                 <button type="button" class="btn btn-xs flex-1" id="btnMemorySummarize">지금 요약</button>
                 <button type="button" class="btn btn-danger btn-xs memory-clear-btn" id="btnMemoryClear">비우기</button>
               </div>
+              <div class="speed-wait" id="memoryWait" hidden>
+                <span class="hint" id="memoryWaitText"></span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnMemoryNow">지금 바로 받기</button>
+              </div>
             </div>
           </details>
           </section>
@@ -1133,6 +1137,40 @@
                 <span class="hint">사고(추론) 모델은 내부 생각 토큰도 포함돼요. 빈 응답이 나면 4096~8192로 높여 보세요.</span>
               </div>
 
+              <details class="sub-panel sub-details" id="panelSpeed">
+                <summary class="sub-summary">답 받는 속도와 값</summary>
+                <div class="sub-body">
+                  <div class="field">
+                    <label class="field-label" for="speedChat">말을 걸었을 때의 답</label>
+                    <select id="speedChat" class="control"></select>
+                    <span class="hint" id="speedChatSay"></span>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="speedMemory">장기 기억 요약</label>
+                    <select id="speedMemory" class="control"></select>
+                    <span class="hint" id="speedMemorySay"></span>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="speedWait">플렉스로 기다릴 시간</label>
+                    <select id="speedWait" class="control">
+                      <option value="5">5분</option>
+                      <option value="15">15분</option>
+                      <option value="30">30분</option>
+                      <option value="60">1시간</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="speedOver">그 시간이 넘으면</label>
+                    <select id="speedOver" class="control">
+                      <option value="standard">보통 값으로 받기</option>
+                      <option value="keep">계속 기다리기</option>
+                      <option value="ask">물어보기</option>
+                    </select>
+                  </div>
+                  <span class="hint">같은 모델을 천천히 받는 대신 반값이에요. 기다리는 동안에는 자동 반응과 대리 플레이도 쉬어요. 화면 반응 · 대리 플레이 · 읽어 주기 번역은 늘 빠르게 받아요.</span>
+                </div>
+              </details>
+
               <details class="sub-panel sub-details" id="panelAdvanced">
                 <summary class="sub-summary">고급 생성 설정</summary>
                 <div class="sub-body">
@@ -1423,6 +1461,7 @@
               <div class="typing-bubble">
                 <span class="typing-dots dots" aria-hidden="true"><i></i><i></i><i></i></span>
                 <span class="typing-text" id="typingText">답 쓰는 중</span>
+                <button type="button" class="btn btn-ghost btn-xs typing-cancel-btn" id="btnAnswerNow" title="보통 값으로 바로 받기" hidden>지금 바로 받기</button>
                 <button type="button" class="btn btn-ghost btn-xs typing-cancel-btn" id="btnCancelGen" title="현재 응답 생성 취소">취소</button>
               </div>
             </div>
@@ -1460,6 +1499,10 @@
                     <label class="chip-toggle" title="보낼 때 지금 게임 화면도 같이 보여 줘요">
                       <input type="checkbox" id="chkAttachScreen" checked>
                       <span class="chip-toggle-face" data-icon="image">화면 첨부</span>
+                    </label>
+                    <label class="chip-toggle" id="flexOnceWrap" title="이번 답만 바꿔요">
+                      <input type="checkbox" id="chkFlexOnce">
+                      <span class="chip-toggle-face" data-icon="clock">천천히 반값</span>
                     </label>
                     <button type="button" class="btn btn-ghost btn-xs" id="btnQuickChips" data-icon="bolt" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
                     <button type="button" class="btn btn-ghost btn-xs composer-sticker-btn" id="btnStickerPicker" data-icon="sticker" aria-expanded="false" aria-controls="stickerPopover" title="스티커 보내기">스티커</button>

@@ -21,6 +21,7 @@ import urllib.parse
 import uuid
 
 from . import models
+from . import speed
 from .storage import atomic_write_json
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
@@ -54,6 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_p": None,
     "reasoning_effort": "",  # "" | "minimal" | "low" | "medium" | "high"
     "stream_enabled": True,
+    **speed.DEFAULTS,  # 답 받는 속도 (채팅 · 기억 요약마다 standard | flex) · 기다릴 분 · 넘었을 때
     "notify_sound": "soft",  # "off" | "soft" | "pop"
     "notify_volume": 0.5,
     "memory_enabled": True,
@@ -797,6 +799,11 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     re_val = str(raw.get("reasoning_effort") or "").strip().lower()
     cfg["reasoning_effort"] = re_val if re_val in VALID_REASONING_EFFORTS else ""
     cfg["stream_enabled"] = _to_bool(raw.get("stream_enabled"), cfg["stream_enabled"])
+    for sp_key, sp_valid in (*((k, speed.WAYS) for k in speed.JOBS.values()), ("speed_over", speed.OVER_CHOICES)):
+        if raw.get(sp_key) in sp_valid:
+            cfg[sp_key] = raw[sp_key]
+    sp_wait = _clamp_int(raw.get("speed_wait_min"), 0, 1440, cfg["speed_wait_min"])
+    cfg["speed_wait_min"] = min(speed.WAIT_CHOICES, key=lambda m: abs(m - sp_wait))
     ns_val = str(raw.get("notify_sound", cfg["notify_sound"])).strip().lower()
     if ns_val in VALID_NOTIFY_SOUNDS:
         cfg["notify_sound"] = ns_val

@@ -500,6 +500,18 @@
     typingRow: $("typingRow"),
     typingText: $("typingText"),
     btnCancelGen: $("btnCancelGen"),
+    btnAnswerNow: $("btnAnswerNow"),
+    flexOnceWrap: $("flexOnceWrap"),
+    chkFlexOnce: $("chkFlexOnce"),
+    speedChat: $("speedChat"),
+    speedChatSay: $("speedChatSay"),
+    speedMemory: $("speedMemory"),
+    speedMemorySay: $("speedMemorySay"),
+    speedWait: $("speedWait"),
+    speedOver: $("speedOver"),
+    memoryWait: $("memoryWait"),
+    memoryWaitText: $("memoryWaitText"),
+    btnMemoryNow: $("btnMemoryNow"),
     btnScrollBottom: $("btnScrollBottom"),
     composerForm: $("composerForm"),
     chkAttachScreen: $("chkAttachScreen"),
@@ -2231,6 +2243,9 @@
     if (el.typingText) {
       el.typingText.textContent = data.busy_screen ? "화면 보는 중" : "답 쓰는 중";
     }
+    if (data.speed_options) state.speedOptions = data.speed_options;
+    state.speedWaiting = data.speed_waiting || {};
+    renderSpeed();
     if (!state.busy) {
       state.cancellingGen = false;
     }
@@ -2695,6 +2710,16 @@
       state.streamEnabled = Boolean(cfg.stream_enabled);
       setCheckboxIfIdle(el.chkStreamEnabled, state.streamEnabled, force);
     }
+    if (cfg.speed_chat !== undefined || cfg.speed_memory !== undefined) {
+      if (cfg.speed_chat !== undefined && cfg.speed_chat !== state.speedChat) {
+        state.speedChat = String(cfg.speed_chat);
+        state.flexOnce = null;
+      }
+      if (cfg.speed_memory !== undefined) state.speedMemory = String(cfg.speed_memory);
+      renderSpeed();
+    }
+    if (cfg.speed_wait_min !== undefined) setControlValueIfIdle(el.speedWait, String(cfg.speed_wait_min), force);
+    if (cfg.speed_over !== undefined) setControlValueIfIdle(el.speedOver, String(cfg.speed_over), force);
     if (cfg.max_history !== undefined) setControlValueIfIdle(el.historyTurns, String(cfg.max_history), force);
     if (cfg.max_tokens !== undefined && el.maxTokens) setControlValueIfIdle(el.maxTokens, String(cfg.max_tokens), force);
     if (cfg.temperature !== undefined && el.tempRange && el.tempInput) {
@@ -9051,6 +9076,89 @@
     }
   }
 
+  // --- 답 받는 속도 ---
+  function flexWhyNot() {
+    const opt = (state.speedOptions || []).find((o) => o.id === "flex");
+    return opt ? opt.why : "";
+  }
+
+  function chatWay() {
+    if (flexWhyNot()) return "standard";
+    return state.flexOnce || state.speedChat || "standard";
+  }
+
+  function renderSpeed() {
+    const opts = state.speedOptions || [];
+    if (!opts.length || !el.speedChat) return;
+    for (const [sel, say, saved] of [
+      [el.speedChat, el.speedChatSay, state.speedChat],
+      [el.speedMemory, el.speedMemorySay, state.speedMemory],
+    ]) {
+      const sig = JSON.stringify(opts);
+      if (sel.dataset.sig !== sig) {
+        sel.dataset.sig = sig;
+        sel.replaceChildren(...opts.map((o) => {
+          const node = new Option(o.why ? `${o.name} (지금은 안 돼요)` : o.name, o.id);
+          node.disabled = Boolean(o.why);
+          return node;
+        }));
+      }
+      if (document.activeElement !== sel) sel.value = saved || "standard";
+      const cur = opts.find((o) => o.id === sel.value) || opts[0];
+      const off = opts.find((o) => o.why);
+      say.textContent = cur.why
+        ? `${cur.why} 그래서 보통 값으로 바로 받아요.`
+        : cur.say + (off ? ` ${off.name}: ${off.why}` : "");
+    }
+    const why = flexWhyNot();
+    el.chkFlexOnce.checked = chatWay() === "flex";
+    el.flexOnceWrap.classList.toggle("is-off", Boolean(why));
+    const flex = opts.find((o) => o.id === "flex");
+    el.flexOnceWrap.title = why ? `플렉스를 못 써요. ${why}` : `이번 답만 바꿔요. ${flex ? flex.say : ""}`;
+    renderSpeedWait();
+  }
+
+  function speedWaitText(w) {
+    const sec = Math.max(0, Math.floor((Date.now() - w.since_ms) / 1000));
+    const took = sec < 60 ? `${sec}초` : `${Math.floor(sec / 60)}분 ${sec % 60}초`;
+    if (w.late) return `${took}째예요. 더 기다릴까요?`;
+    return `${w.resting ? "붐벼서 잠깐 쉬는 중" : "반값으로 기다리는 중"} · ${took}`;
+  }
+
+  function renderSpeedWait() {
+    const waits = state.speedWaiting || {};
+    if (el.btnAnswerNow) {
+      el.btnAnswerNow.hidden = !waits.chat;
+      if (waits.chat) el.typingText.textContent = speedWaitText(waits.chat);
+    }
+    if (el.memoryWait) {
+      el.memoryWait.hidden = !waits.memory;
+      if (waits.memory) el.memoryWaitText.textContent = speedWaitText(waits.memory);
+    }
+    const waiting = Boolean(waits.chat || waits.memory);
+    if (waiting && !state.speedTimer) state.speedTimer = setInterval(renderSpeedWait, 1000);
+    if (!waiting && state.speedTimer) {
+      clearInterval(state.speedTimer);
+      state.speedTimer = 0;
+    }
+  }
+
+  async function answerNow(job, btn, force = false) {
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/speed/now", { method: "POST", body: { job, force } });
+      if (res.confirm) {
+        if (window.confirm(res.confirm)) await answerNow(job, btn, true);
+      } else if (!res.accepted && res.reason) {
+        showToast(res.reason, "info");
+      }
+    } catch (err) {
+      showToast(`바로 받기 실패: ${formatError(err)}`, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function cancelGeneration() {
     if (!state.busy || state.cancellingGen) return false;
     state.cancellingGen = true;
@@ -9550,11 +9658,13 @@
     try {
       const res = await apiFetch("/api/chat/send", {
         method: "POST",
-        body: { text, attach_screen: attach },
+        body: { text, attach_screen: attach, way: chatWay() },
       });
       if (res && res.ok === false) {
         throw new Error(res.error || "메시지를 전송하지 못했습니다.");
       }
+      state.flexOnce = null;
+      renderSpeed();
     } catch (err) {
       if (restoreOnError) {
         if (!el.chatInput.value.trim()) {
@@ -9945,6 +10055,30 @@
     if (el.btnTtsSkip) el.btnTtsSkip.addEventListener("click", skipCurrentTts);
     if (el.btnTtsStop) el.btnTtsStop.addEventListener("click", stopTts);
     if (el.btnCancelGen) el.btnCancelGen.addEventListener("click", cancelGeneration);
+    if (el.btnAnswerNow) el.btnAnswerNow.addEventListener("click", () => answerNow("chat", el.btnAnswerNow));
+    if (el.btnMemoryNow) el.btnMemoryNow.addEventListener("click", () => answerNow("memory", el.btnMemoryNow));
+    if (el.chkFlexOnce) {
+      el.chkFlexOnce.addEventListener("change", () => {
+        const why = flexWhyNot();
+        if (why) showToast(`플렉스를 못 써요. ${why}`, "info");
+        else state.flexOnce = el.chkFlexOnce.checked ? "flex" : "standard";
+        renderSpeed();
+      });
+    }
+    for (const [sel, key] of [[el.speedChat, "speed_chat"], [el.speedMemory, "speed_memory"], [el.speedWait, "speed_wait_min"], [el.speedOver, "speed_over"]]) {
+      if (!sel) continue;
+      sel.addEventListener("change", () => {
+        const val = key === "speed_wait_min" ? Number(sel.value) : sel.value;
+        if (key === "speed_chat") {
+          state.speedChat = val;
+          state.flexOnce = null;
+        }
+        if (key === "speed_memory") state.speedMemory = val;
+        sel.blur();
+        renderSpeed();
+        savePartialConfig({ [key]: val }, null);
+      });
+    }
     if (el.btnQuickShield) {
       el.btnQuickShield.addEventListener("click", () => {
         const cur = state.previewShield || "none";

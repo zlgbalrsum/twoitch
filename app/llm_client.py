@@ -17,6 +17,7 @@ import urllib.parse
 import requests
 
 from . import models as models_table
+from . import speed
 from .config import is_local_url
 from .netutil import (
     OUT_OF_CREDIT_MESSAGE,
@@ -370,9 +371,11 @@ _EXCLUDED_FALLBACK_SPEAKERS = frozenset(
 class LLMError(RuntimeError):
     """마스킹된 LLM 호출 오류."""
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(self, message: str, status_code: int | None = None, code: str = "", retry_after: float | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.code = code  # 서버가 준 오류 이름 (예: flex_unavailable)
+        self.retry_after = retry_after
 
 
 def clear_token_cache() -> None:
@@ -1170,6 +1173,21 @@ def _error_body(resp: requests.Response) -> str:
         return ""
 
 
+def _refusal_info(resp: requests.Response) -> dict[str, Any]:
+    """거절 답에서 오류 이름과, 서버가 쉬라고 한 초를 그대로 읽습니다."""
+    out: dict[str, Any] = {}
+    try:
+        err = (response_json(resp) or {}).get("error")
+        out["code"] = str(err.get("code") or "") if isinstance(err, dict) else ""
+    except Exception:
+        pass
+    try:
+        out["retry_after"] = max(0.0, float(_get_header_ci(resp, "retry-after")))
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
 def _parse_retry_after(resp: requests.Response, attempt: int) -> float:
     default_wait = min(8.0, 2.0 * (2**attempt))
     hdrs = getattr(resp, "headers", None)
@@ -1607,8 +1625,13 @@ def call_llm(
     should_cancel: Any = None,
     on_warning: Any = None,
     on_usage: Any = None,
+    way: str = "standard",
+    on_open: Any = None,
 ) -> str:
-    """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다."""
+    """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다.
+
+    way 는 요금 길(standard · flex), on_open 은 답이 오기 시작할 때 한 번 부릅니다. 기다리고 다시 보내는 일은 speed.py 가 맡아요.
+    """
     provider = str(cfg.get("provider") or "openai_compat").strip()
     key = str(api_key or "").strip()
     proxy_key = str(vertex_proxy_key or "").strip()
@@ -1790,6 +1813,16 @@ def call_llm(
         if known_fixes:
             payload = _apply_openai_param_fixes(payload, sorted(known_fixes))
 
+    way_conn = speed.connection(cfg)
+    if not _is_test:
+        way_body, way_headers = speed.request_extras(cfg, way)
+        payload.update(way_body)
+        headers.update(way_headers)
+        if way_headers:
+            headers["X-Server-Timeout"] = str(int(timeout))
+    # 반값 길은 첫 글자까지 몇 분이 걸려요. 연결 자체가 안 되는 것은 빨리 알아차립니다.
+    http_timeout: Any = timeout if way == "standard" else (min(20, timeout), timeout)
+
     payload_variants: list[tuple[str, dict[str, Any]]] = []
     schema_cache_key: tuple[str, str, str, str] | None = None
     think_cache_key: tuple[str, str, str] | None = None
@@ -1907,11 +1940,14 @@ def call_llm(
             except Exception:
                 pass
 
+    served_way = ""
+
     def _note_usage(data_obj: Any) -> None:
         found = read_usage(data_obj)
         if found is not None and callable(on_usage):
+            served = speed.read_served(way_conn, data_obj) or served_way
             try:
-                on_usage(found)
+                on_usage({**found, "served": served} if served else found)
             except Exception:
                 pass
 
@@ -1936,7 +1972,7 @@ def call_llm(
                 post_kwargs: dict[str, Any] = {
                     "headers": headers,
                     "json": req_payload,
-                    "timeout": timeout,
+                    "timeout": http_timeout,
                     "allow_redirects": False,
                     "stream": True,
                 }
@@ -1945,7 +1981,7 @@ def call_llm(
                 post_kwargs = {
                     "headers": headers,
                     "json": active_payload,
-                    "timeout": timeout,
+                    "timeout": http_timeout,
                     "allow_redirects": False,
                 }
             for attempt in range(retries + 1):
@@ -2050,6 +2086,8 @@ def call_llm(
                 _mark_stream_unsupported()
                 use_stream = False
                 continue
+            if resp.status_code < 400 and callable(on_open):
+                on_open()
             if use_stream and resp.status_code < 400:
                 def _try_extract_nonstream_json(r_obj: Any, collected_lines: list[str] | None = None) -> str | None:
                     cands_obj: list[Any] = []
@@ -2110,6 +2148,8 @@ def call_llm(
                     if parsed_direct is not None:
                         _record_schema_mode()
                         return _finish(parsed_direct)
+                    if way != "standard":
+                        raise LLMError("AI 답을 읽지 못했어요. 값이 나갔을 수 있어 자동으로 다시 보내지 않았어요.")
                     continue
                 extractor = (
                     IncrementalMessageExtractor(on_message=on_message, on_text_delta=on_text_delta)
@@ -2171,6 +2211,7 @@ def call_llm(
                             if not isinstance(ev_obj, dict):
                                 continue
                             parsed_any = True
+                            served_way = speed.read_served(way_conn, ev_obj) or served_way
                             if read_usage(ev_obj) is not None:
                                 usage_event = ev_obj  # 조각마다 누계를 보내는 서버가 있어 마지막 것만 써요.
                             err_obj = ev_obj.get("error")
@@ -2262,6 +2303,8 @@ def call_llm(
                     stream_result_text = joined
                     break
                 if iter_not_iterable or not parsed_any:
+                    if way != "standard":
+                        raise LLMError("AI 답이 비어 왔어요. 값이 나갔을 수 있어 자동으로 다시 보내지 않았어요.")
                     _mark_stream_unsupported()
                     use_stream = False
                     continue
@@ -2291,17 +2334,20 @@ def call_llm(
 
     if resp.status_code >= 400:
         detail_msg = redact(_extract_error_detail(resp), secrets)
+        refusal = _refusal_info(resp)
         if resp.status_code == 429:
             raise LLMError(
                 f"AI 서버 요청이 일시적으로 많거나 한도에 도달했어요 (HTTP 429). 잠시 후 다시 시도하거나 프롬프트를 '요약'으로 낮추고 모델을 바꿔 보세요. ({detail_msg})",
                 status_code=429,
+                **refusal,
             )
         if resp.status_code == 503:
             raise LLMError(
                 f"AI 서버가 일시적으로 혼잡해요 (HTTP 503). 잠시 후 다시 시도해 주세요. ({detail_msg})",
                 status_code=503,
+                **refusal,
             )
-        raise LLMError(_http_error_message(resp.status_code, detail_msg), status_code=resp.status_code)
+        raise LLMError(_http_error_message(resp.status_code, detail_msg), status_code=resp.status_code, **refusal)
 
     try:
         data = response_json(resp)
