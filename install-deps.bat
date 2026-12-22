@@ -5,10 +5,10 @@ set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 goto USE_PY
+if %errorlevel% equ 0 goto USE_PY
 
 python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 goto USE_PYTHON
+if %errorlevel% equ 0 goto USE_PYTHON
 
 echo [오류] Python 3.10 이상이 필요합니다.
 echo Python 공식 사이트에서 Python 3.10 이상을 설치한 뒤 다시 실행해 주세요.
@@ -28,7 +28,7 @@ goto DO_INSTALL
 :DO_INSTALL
 echo 필수 패키지를 설치하고 있어요...
 %PY_CMD% -B -m pip install -r "%~dp0requirements.txt"
-if errorlevel 1 goto ON_ERROR
+if %errorlevel% neq 0 goto ON_ERROR
 echo.
 echo 설치가 끝났어요. 이제 run.bat을 실행해 주세요.
 pause

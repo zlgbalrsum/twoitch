@@ -5,10 +5,10 @@ set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 goto USE_PY
+if %errorlevel% equ 0 goto USE_PY
 
 python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 goto USE_PYTHON
+if %errorlevel% equ 0 goto USE_PYTHON
 
 echo [오류] Python 3.10 이상이 필요합니다.
 echo https://www.python.org/downloads/ 에서 설치한 뒤 다시 실행해 주세요.
@@ -26,7 +26,7 @@ goto CHECK_DEPS
 
 :CHECK_DEPS
 %PY_CMD% -B -c "import mss, PIL, requests" >nul 2>&1
-if errorlevel 1 goto MISSING_DEPS
+if %errorlevel% neq 0 goto MISSING_DEPS
 goto DO_RUN
 
 :MISSING_DEPS

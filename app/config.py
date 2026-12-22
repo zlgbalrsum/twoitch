@@ -1,4 +1,4 @@
-"""설정 저장, Windows DPAPI 시크릿 보호, 허브 경로 탐색."""
+"""설정 저장, Windows DPAPI 시크릿 보호, 카드 폴더 찾기."""
 
 from __future__ import annotations
 
@@ -294,7 +294,7 @@ _EXPORT_EXCLUDE_KEYS: frozenset[str] = frozenset(
         *_SECRET_FIELDS,
     }
 )
-_EXPORT_NON_SECRET_KEYS: frozenset[str] = frozenset({"max_tokens"})
+_EXPORT_NON_SECRET_KEYS: frozenset[str] = frozenset({"max_tokens", "openai_tts_reuse_key"})
 _SECRET_OR_PRIVATE_KEY_TOKENS: tuple[str, ...] = (
     "key",
     "secret",
@@ -600,7 +600,7 @@ def get_paths_json_path() -> Path:
         return Path(override)
     root = Path(__file__).resolve().parent.parent
     try:
-        rel = (root / "tools" / "paths-file.txt").read_text(encoding="utf-8").strip()
+        rel = (root / "tools" / "paths-file.txt").read_text(encoding="utf-8-sig").strip()
     except (OSError, UnicodeError):
         rel = ""
     return root / (rel or "paths.json")
@@ -612,7 +612,7 @@ def find_st_characters_dir() -> Path | None:
         p = get_paths_json_path()
         if not p.is_file():
             return None
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             return None
         st_raw = data.get("sillytavern.current")
@@ -717,6 +717,7 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
         return cfg
+    raw = {k: v for k, v in raw.items() if v is not None}  # null 은 적지 않은 것과 같아요(글자 "None" 이 되지 않게).
 
     prov = str(raw.get("provider", cfg["provider"])).strip()
     if prov in ("openai_compat", "gemini_native", "vertex_sa"):
@@ -945,6 +946,8 @@ def filter_importable_config(raw: Any) -> dict[str, Any]:
             continue
         if _is_secret_or_private_config_key(k):
             continue
+        if k in _URL_KEYS and isinstance(v, str) and v.strip() and not _sanitize_url(v, ""):
+            continue  # 깨진 주소를 기본 주소로 바꿔 덮지 않고 지금 주소를 둡니다.
         selected[k] = v
     if not selected:
         return {}
@@ -1543,15 +1546,14 @@ class ConfigStore:
         self._config["provider"] = prov
         self._config["active_profile_id"] = prof["id"]
         if prov == "openai_compat":
-            if prof["base_url"]:
-                self._config["openai_base_url"] = prof["base_url"]
+            # 주소가 비면 공식 기본 주소예요. 앞 프로필의 주소를 두면 이 키가 그 서버로 가요.
+            self._config["openai_base_url"] = prof["base_url"] or DEFAULT_CONFIG["openai_base_url"]
             if prof["model"]:
                 self._config["openai_model"] = prof["model"]
             self._secrets_enc["openai_api_key_enc"] = prof.get("api_key_enc", "")
             self._key_hints["openai"] = self._profile_hints.get(prof["id"], "")
         elif prov == "gemini_native":
-            if prof["base_url"]:
-                self._config["gemini_base_url"] = prof["base_url"]
+            self._config["gemini_base_url"] = prof["base_url"] or DEFAULT_CONFIG["gemini_base_url"]
             if prof["model"]:
                 self._config["gemini_model"] = prof["model"]
             self._secrets_enc["gemini_api_key_enc"] = prof.get("api_key_enc", "")

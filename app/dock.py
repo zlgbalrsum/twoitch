@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import json
@@ -45,6 +46,9 @@ _ZORDER_INTERVAL_SEC = 0.1
 _FIXED_SIZE_TOLERANCE_PX = 16
 _MOVE_SETTLE_STEPS = 10
 _MOVE_SETTLE_STEP_SEC = 0.015
+_FIT_STABLE_SEC = 0.5  # 크기를 바꿔 달라고 한 뒤 이만큼 그대로면 크기가 고정된 게임으로 봐요.
+_FIT_WATCH_SEC = 3.0
+_RELEASE_RETRY_SEC = 0.1
 _NON_WIN_ERR = {"ok": False, "error": "Windows에서만 지원해요."}
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -535,6 +539,12 @@ class WindowDocker:
         self._last_rect: dict[str, int] | None = None
         self._last_frame: tuple[tuple[float, float, float, float], float] | None = None
         self._app_origin: tuple[int, int] | None = None
+        self._frame_dpi = 0
+        self._asked_sizes: deque[tuple[int, int]] = deque(maxlen=8)  # 이 게임에 달라고 했던 크기들
+        self._fixed_fit: dict[str, Any] | None = None  # 크기가 고정된 게임으로 확인되면 그 크기
+        self._fit_watch: dict[str, Any] | None = None  # 늦게 움직이는 게임이 자리를 잡는지 지켜보는 중
+        self._pending_release: dict[int, dict[str, Any] | None] = {}  # 응답이 없어 아직 못 풀어 준 게임 창
+        self._release_thread: threading.Thread | None = None
         self._orig_game: dict[str, Any] | None = None
         self._orig_app: dict[str, Any] | None = None
         self._stop_event: threading.Event | None = None
@@ -591,17 +601,25 @@ class WindowDocker:
         except Exception:
             return ""
 
-    def _write_state_file_locked(self, hwnd: int) -> None:
+    def _sync_state_file_locked(self) -> None:
+        """도킹 중인 창과 아직 못 풀어 준 창을 적어 둡니다. 남은 창이 없으면 파일을 지웁니다."""
+        hwnds = [self._game_hwnd] if self._active and self._game_hwnd else []
+        hwnds += [h for h in self._pending_release if h not in hwnds]
+        if not hwnds:
+            self._clear_state_file_locked()
+            return
         sf = self._state_file
-        if sf is None or not hwnd:
+        if sf is None:
             return
         try:
             if self._is_link_or_junction(sf) or self._is_link_or_junction(sf.parent):
                 return
             sf.parent.mkdir(parents=True, exist_ok=True)
-            exe = self._safe_process_name(hwnd)
-            payload = json.dumps({"hwnd": int(hwnd), "exe": exe}, ensure_ascii=False) + "\n"
-            atomic_write_text(sf, payload)
+            items = [{"hwnd": int(h), "exe": self._safe_process_name(h)} for h in hwnds]
+            data: dict[str, Any] = dict(items[0])
+            if items[1:]:
+                data["more"] = items[1:]
+            atomic_write_text(sf, json.dumps(data, ensure_ascii=False) + "\n")
         except Exception:
             pass
 
@@ -633,30 +651,55 @@ class WindowDocker:
         except Exception:
             self._clear_state_file_locked()
             return
-        try:
-            if isinstance(data, dict):
-                raw_h = data.get("hwnd")
+        more = data.get("more") if isinstance(data, dict) else None
+        for item in (data, *(more if isinstance(more, list) else [])):
+            try:
+                raw_h = item.get("hwnd")
                 if isinstance(raw_h, bool):
-                    return
+                    continue
                 hwnd = int(raw_h or 0)
-                raw_exe = data.get("exe")
+                raw_exe = item.get("exe")
                 saved_exe = raw_exe.strip().lower() if isinstance(raw_exe, str) else ""
                 if hwnd > 0 and self._api.is_window(hwnd):
                     cur_exe = self._safe_process_name(hwnd)
                     if (not saved_exe) or (cur_exe and cur_exe == saved_exe):
-                        self._safe_set_window_pos(
-                            hwnd,
-                            HWND_NOTOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                        )
+                        with self._lock:
+                            self._release_window_locked(hwnd, None)
+            except Exception:
+                pass
+        with self._lock:
+            self._sync_state_file_locked()
+
+    def _release_window_locked(self, hwnd: int, orig: dict[str, Any] | None) -> None:
+        """게임 창의 항상 위를 풀고 원래 자리로 돌려놓습니다. 응답이 없으면 깨어날 때까지 뒤에서 다시 시도합니다."""
+        if not hwnd or not self._is_windows() or not self._api.is_window(hwnd):
+            return
+        if self._is_hung(hwnd):
+            self._pending_release[hwnd] = orig
+            if self._release_thread is None or not self._release_thread.is_alive():
+                self._release_thread = threading.Thread(target=self._release_loop, name="dock-release", daemon=True)
+                self._release_thread.start()
+            return
+        try:
+            self._safe_set_window_pos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)
         except Exception:
             pass
-        finally:
-            self._clear_state_file_locked()
+        self._restore_saved_locked(orig)
+
+    def _release_loop(self) -> None:
+        while True:
+            time.sleep(_RELEASE_RETRY_SEC)
+            with self._lock:
+                for hwnd, orig in list(self._pending_release.items()):
+                    if self._api.is_window(hwnd) and self._is_hung(hwnd):
+                        continue
+                    del self._pending_release[hwnd]
+                    self._release_window_locked(hwnd, orig)
+                if self._pending_release:
+                    continue
+                self._release_thread = None
+                self._sync_state_file_locked()
+                return
 
     def _is_windows(self) -> bool:
         return self._platform == "nt" and self._api is not None
@@ -748,12 +791,10 @@ class WindowDocker:
         flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
         try:
             ok = self._safe_set_window_pos(game_hwnd, insert_after, 0, 0, 0, 0, flags)
-            if ok or not want_bool:
-                self._is_topmost = want_bool
+            if ok:
+                self._is_topmost = want_bool  # 실패하면 그대로 두어 다음 바퀴에 다시 시도해요.
             return ok
         except Exception:
-            if not want_bool:
-                self._is_topmost = False
             return False
 
     def _is_related_foreground(self, fg: int, app_hwnd: int, game_hwnd: int) -> bool:
@@ -818,7 +859,6 @@ class WindowDocker:
         except Exception:
             fg = 0
         browser_match: int | None = None
-        fallback: int | None = None
         for hwnd, title, cls in self._api.enum_visible_windows():
             if hwnd == excl:
                 continue
@@ -829,9 +869,7 @@ class WindowDocker:
                     return hwnd
                 if browser_match is None:
                     browser_match = hwnd
-            elif fallback is None:
-                fallback = hwnd
-        return browser_match if browser_match is not None else fallback
+        return browser_match  # 이름이 같은 탐색기 창 등은 앱 창으로 치지 않아요.
 
     def _get_dwm_padding(self, hwnd: int, win_rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
         try:
@@ -871,8 +909,10 @@ class WindowDocker:
         dpr: float,
         aspect: str,
         size_override: tuple[int, int] | None = None,
+        origin: tuple[int, int] | None = None,
     ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]] | None:
-        origin = self._api.client_to_screen(app_hwnd)
+        if origin is None:
+            origin = self._api.client_to_screen(app_hwnd)
         if origin is None:
             return None
         cx, cy = origin
@@ -948,6 +988,102 @@ class WindowDocker:
 
         return (x, y, w, h), (tx, ty, tw, th), pads
 
+    def _move_flags_locked(self, game_hwnd: int, app_hwnd: int) -> tuple[int, int]:
+        """옮길 때 쓸 (앞뒤 순서, 플래그)입니다."""
+        if self._is_topmost:
+            return HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW
+        try:
+            fg = int(self._api.get_foreground_window() or 0)
+        except Exception:
+            fg = 0
+        if fg and self._is_related_foreground(fg, app_hwnd, game_hwnd):
+            return HWND_TOP, SWP_NOACTIVATE | SWP_SHOWWINDOW
+        return 0, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER
+
+    @staticmethod
+    def _near_size(rect: tuple[int, int, int, int], size: tuple[int, int], tol: int) -> bool:
+        return abs(rect[2] - rect[0] - size[0]) <= tol and abs(rect[3] - rect[1] - size[1]) <= tol
+
+    @staticmethod
+    def _center_place(
+        size: tuple[int, int], target: tuple[int, int, int, int], pads: tuple[int, int, int, int]
+    ) -> tuple[int, int, int, int]:
+        tx, ty, tw, th = target
+        pad_l, pad_t, pad_r, pad_b = pads
+        vis_w = max(1, size[0] - pad_l - pad_r)
+        vis_h = max(1, size[1] - pad_t - pad_b)
+        return tx + (tw - vis_w) // 2 - pad_l, max(ty, ty + (th - vis_h) // 2 - pad_t), size[0], size[1]
+
+    def _known_fixed_place_locked(
+        self,
+        game_hwnd: int,
+        place: tuple[int, int, int, int],
+        target: tuple[int, int, int, int],
+        pads: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int] | None:
+        """이 크기로는 안 바뀌는 게임이면 구석을 거치지 않고 바로 갈 가운데 자리를 돌려줍니다."""
+        fit = self._fixed_fit
+        if fit is None or fit["hwnd"] != game_hwnd:
+            return None
+        if abs(fit["asked"][0] - place[2]) > 1 or abs(fit["asked"][1] - place[3]) > 1:
+            return None
+        rect = self._api.get_window_rect(game_hwnd)
+        if rect is None or not self._near_size(rect, fit["size"], 2):
+            return None
+        return self._center_place(fit["size"], target, pads)
+
+    def _recenter_fixed_locked(
+        self,
+        game_hwnd: int,
+        app_hwnd: int,
+        actual: tuple[int, int, int, int],
+        place: tuple[int, int, int, int],
+        target: tuple[int, int, int, int],
+        pads: tuple[int, int, int, int],
+    ) -> dict[str, int]:
+        """크기가 고정된 게임을 그 크기 그대로 프레임 가운데에 놓습니다."""
+        size = (actual[2] - actual[0], actual[3] - actual[1])
+        x, y, w, h = self._center_place(size, target, pads)
+        insert_after, flags = self._move_flags_locked(game_hwnd, app_hwnd)
+        self._move_with_lock(game_hwnd, insert_after, x, y, w, h, flags | SWP_NOSIZE)
+        self._fixed_fit = {"hwnd": game_hwnd, "asked": (place[2], place[3]), "size": size}
+        return {"x": x, "y": y, "w": w, "h": h}
+
+    def _check_fit_locked(self) -> None:
+        """바로 자리를 잡지 못한 게임을 잠깐 지켜보다가, 크기가 고정됐으면 가운데로 · 늦게 바뀌었으면 제자리로 보냅니다."""
+        watch = self._fit_watch
+        if watch is None:
+            return
+        g_hwnd = watch["hwnd"]
+        now = time.monotonic()
+        if g_hwnd != self._game_hwnd or now > watch["until"]:
+            self._fit_watch = None
+            return
+        rect = self._api.get_window_rect(g_hwnd)
+        if rect is None or self._is_hung(g_hwnd) or self._api.is_iconic(g_hwnd):
+            watch["since"] = now
+            watch["until"] = now + _FIT_WATCH_SEC
+            return
+        x, y, w, h = watch["place"]
+        if self._near_size(rect, (w, h), _FIXED_SIZE_TOLERANCE_PX):
+            self._fit_watch = None
+            if watch["fixed"]:  # 고정된 줄 알았는데 늦게 바뀐 것이었어요.
+                self._fixed_fit = None
+                insert_after, flags = self._move_flags_locked(g_hwnd, self._app_hwnd)
+                self._move_with_lock(g_hwnd, insert_after, x, y, w, h, flags | SWP_NOSIZE)
+                self._last_rect = {"x": x, "y": y, "w": w, "h": h}
+            return
+        if watch["fixed"]:
+            return
+        if rect != watch["seen"]:
+            watch["seen"] = rect
+            watch["since"] = now
+        elif now - watch["since"] >= _FIT_STABLE_SEC:
+            self._last_rect = self._recenter_fixed_locked(
+                g_hwnd, self._app_hwnd, rect, watch["place"], watch["target"], watch["pads"]
+            )
+            watch["fixed"] = True
+
     def _apply_placement(
         self,
         game_hwnd: int,
@@ -960,54 +1096,65 @@ class WindowDocker:
         app_hwnd: int | None = None,
     ) -> dict[str, int]:
         x, y, w, h = place
-        tx, ty, tw, th = target
-        pad_l, pad_t, pad_r, pad_b = pads
+        ty = target[1]
         eff_app = self._app_hwnd if app_hwnd is None else int(app_hwnd or 0)
-        if self._is_topmost:
-            insert_after = HWND_TOPMOST
-            z_flag = 0
-        else:
-            fg = 0
-            try:
-                fg = int(self._api.get_foreground_window() or 0)
-            except Exception:
-                fg = 0
-            if fg and self._is_related_foreground(fg, eff_app, game_hwnd):
-                insert_after = HWND_TOP
-                z_flag = 0
-            else:
-                insert_after = 0
-                z_flag = SWP_NOZORDER
-        flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | z_flag | (SWP_NOSIZE if keep_size else 0)
+        insert_after, base_flags = self._move_flags_locked(game_hwnd, eff_app)
+        flags = base_flags | (SWP_NOSIZE if keep_size else 0)
         pre_rect = self._api.get_window_rect(game_hwnd)
-        self._move_with_lock(game_hwnd, insert_after, x, y, w, h, flags)
+        moved_ok = self._move_with_lock(game_hwnd, insert_after, x, y, w, h, flags)
         res = {"x": x, "y": y, "w": w, "h": h}
+        self._fit_watch = None
 
         actual = self._api.get_window_rect(game_hwnd)
-        if not keep_size and allow_fixed_recenter and pre_rect != (x, y, x + w, y + h):
-            # 창 이동은 비동기라 바로 읽으면 옛 자리예요. 게임이 실제로 움직일 때까지 잠깐 기다려야 고정 크기를 알 수 있어요.
-            for _ in range(_MOVE_SETTLE_STEPS):
-                if actual is None or actual != pre_rect:
-                    break
-                time.sleep(_MOVE_SETTLE_STEP_SEC)
-                actual = self._api.get_window_rect(game_hwnd)
-        moved_or_unknown = actual is not None and (pre_rect is None or actual != pre_rect)
-        if not keep_size and allow_fixed_recenter and moved_or_unknown and actual is not None:
-            # 크기 고정 게임 보정: 실제 크기가 목표와 16px 초과 차이 나면 target 정중앙에 재배치
-            aw = actual[2] - actual[0]
-            ah = actual[3] - actual[1]
-            if abs(aw - w) > _FIXED_SIZE_TOLERANCE_PX or abs(ah - h) > _FIXED_SIZE_TOLERANCE_PX:
-                vis_aw = max(1, aw - pad_l - pad_r)
-                vis_ah = max(1, ah - pad_t - pad_b)
-                cx = tx + (tw - vis_aw) // 2 - pad_l
-                cy = max(ty, ty + (th - vis_ah) // 2 - pad_t)
-                self._move_with_lock(game_hwnd, insert_after, cx, cy, aw, ah, flags)
-                res = {"x": cx, "y": cy, "w": aw, "h": ah}
-                actual = self._api.get_window_rect(game_hwnd)
-                moved_or_unknown = actual is not None
+        late = not moved_ok
+        if not keep_size and allow_fixed_recenter:
+            # 창 이동은 비동기라 바로 읽으면 옛 자리이거나 앞서 시킨 이동이 이제 도착한 것일 수 있어요.
+            # 그래서 「새 자리에 왔는데 크기가, 우리가 달라고 한 적 없는 값 그대로」일 때만 고정 크기로 봐요.
+            if moved_ok and actual is not None and not (
+                pre_rect is not None and self._near_size(pre_rect, (w, h), _FIXED_SIZE_TOLERANCE_PX)
+            ):
+                fixed = False
+                seen: tuple[int, int, int, int] | None = None
+                for step in range(_MOVE_SETTLE_STEPS + 1):
+                    if actual is None or self._near_size(actual, (w, h), _FIXED_SIZE_TOLERANCE_PX):
+                        break
+                    settled = (
+                        abs(actual[0] - x) <= 2
+                        and abs(actual[1] - y) <= 2
+                        and not any(self._near_size(actual, s, 2) for s in self._asked_sizes)
+                    )
+                    if settled and ((actual == seen and actual != pre_rect) or step == _MOVE_SETTLE_STEPS):
+                        fixed = True
+                        break
+                    seen = actual
+                    if step < _MOVE_SETTLE_STEPS:
+                        time.sleep(_MOVE_SETTLE_STEP_SEC)
+                        actual = self._api.get_window_rect(game_hwnd)
+                if actual is not None and not self._near_size(actual, (w, h), _FIXED_SIZE_TOLERANCE_PX):
+                    if fixed:
+                        res = self._recenter_fixed_locked(game_hwnd, eff_app, actual, place, target, pads)
+                        flags |= SWP_NOSIZE
+                        actual = self._api.get_window_rect(game_hwnd)
+                    else:
+                        late = True
+                    now = time.monotonic()
+                    self._fit_watch = {
+                        "hwnd": game_hwnd,
+                        "place": place,
+                        "target": target,
+                        "pads": pads,
+                        "fixed": fixed,
+                        "seen": actual,
+                        "since": now,
+                        "until": now + _FIT_WATCH_SEC,
+                    }
+            self._asked_sizes.append((w, h))
 
         # 극장 상단 바 가림 방지: 실제 외곽 상단이 slot_top(ty) 위로 올라가면 엄격 클램프
-        if moved_or_unknown and actual is not None:
+        last = self._last_rect
+        if actual is not None and last is not None and (actual[0], actual[1]) == (last["x"], last["y"]):
+            late = True  # 앞서 시킨 자리에 있는 것이라 이번 이동의 결과가 아니에요.
+        if not late and actual is not None and (pre_rect is None or actual != pre_rect):
             try:
                 ext_after = self._api.get_extended_frame_bounds(game_hwnd)
             except Exception:
@@ -1019,11 +1166,26 @@ class WindowDocker:
             if outer_top < ty:
                 shift = ty - outer_top
                 ny = res["y"] + shift
-                nh = res["h"] if keep_size else max(64, res["h"] - shift)
+                nh = res["h"] if flags & SWP_NOSIZE else max(64, res["h"] - shift)
                 self._move_with_lock(game_hwnd, insert_after, res["x"], ny, res["w"], nh, flags)
                 res = {"x": res["x"], "y": ny, "w": res["w"], "h": nh}
 
         return res
+
+    def _app_dpi(self, hwnd: int) -> int:
+        fn = getattr(self._api, "get_dpi_for_window", None)
+        try:
+            return int(fn(hwnd) or 0) if callable(fn) else 0
+        except Exception:
+            return 0
+
+    def _remember_frame_locked(
+        self, game_hwnd: int, app_hwnd: int, frame: tuple[tuple[float, float, float, float], float], origin: Any
+    ) -> None:
+        """따라가기의 기준을 적습니다. 응답 없는 게임은 못 옮겼으니 기준 자리를 비워 깨어날 때까지 다시 시도합니다."""
+        self._last_frame = frame
+        self._frame_dpi = self._app_dpi(app_hwnd)
+        self._app_origin = None if self._is_hung(game_hwnd) else origin
 
     def enable(
         self,
@@ -1073,10 +1235,16 @@ class WindowDocker:
             elif self._game_hwnd and self._game_hwnd != g_hwnd:
                 # 다른 게임 창으로 교체 시 이전 게임 창은 최상위 해제 후 복원
                 switched_game = True
-                self._set_topmost_locked(self._game_hwnd, False, force=True)
-                self._restore_saved_locked(self._orig_game)
+                self._release_window_locked(self._game_hwnd, self._orig_game)
+                self._is_topmost = False
                 gr = self._capture_orig_rect_locked(g_hwnd)
                 self._orig_game = {"hwnd": g_hwnd, "rect": gr, "zoomed": self._api.is_zoomed(g_hwnd)}
+            if g_hwnd in self._pending_release:
+                # 아직 못 돌려놓은 창을 다시 도킹해요. 지금 자리가 아니라 그때 적어 둔 원래 자리를 이어받아요.
+                self._orig_game = self._pending_release.pop(g_hwnd) or self._orig_game
+            if not same_active_game:
+                self._asked_sizes.clear()
+            self._fixed_fit = None
 
             if maximize_app and not self._api.is_zoomed(a_hwnd):
                 self._safe_show_window(a_hwnd, SW_MAXIMIZE)
@@ -1098,20 +1266,22 @@ class WindowDocker:
                     size_override = orig_sz
                     keep_size = False
 
-            calc = self._compute_placement(a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override)
+            origin = self._api.client_to_screen(a_hwnd)
+            calc = self._compute_placement(
+                a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override, origin=origin
+            )
             if calc is None:
                 if switched_game:
                     self._active = False
                     self._game_hwnd = 0
                     self._orig_game = None
                     self._last_rect = None
-                    self._clear_state_file_locked()
+                    self._sync_state_file_locked()
                 self._last_error = "앱 창 좌표를 계산하지 못했어요."
                 self._last_reason = "enable_failed"
                 return {"ok": False, "error": self._last_error}
             place, target, pads = calc
-            self._last_frame = (parsed_rect, dpr)
-            self._app_origin = self._api.client_to_screen(a_hwnd)
+            self._remember_frame_locked(g_hwnd, a_hwnd, (parsed_rect, dpr), origin)
             final_rect = self._apply_placement(
                 g_hwnd,
                 place,
@@ -1134,7 +1304,7 @@ class WindowDocker:
                 self._set_topmost_locked(g_hwnd, True)
             elif self._is_topmost:
                 self._set_topmost_locked(g_hwnd, False)
-            self._write_state_file_locked(g_hwnd)
+            self._sync_state_file_locked()
             self._ensure_z_thread_locked(force_restart=True)
             return {"ok": True, **self.status()}
 
@@ -1184,14 +1354,20 @@ class WindowDocker:
                     size_override = orig_sz
                     keep_size = False
 
-            calc = self._compute_placement(a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override)
+            origin = self._api.client_to_screen(a_hwnd)
+            calc = self._compute_placement(
+                a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override, origin=origin
+            )
             if calc is None:
                 self._last_error = "앱 창 좌표를 계산하지 못했어요."
                 self._last_reason = "enable_failed"
                 return {"ok": False, "error": self._last_error}
             place, target, pads = calc
-            self._last_frame = (parsed_rect, dpr)
-            self._app_origin = self._api.client_to_screen(a_hwnd)
+            self._remember_frame_locked(g_hwnd, a_hwnd, (parsed_rect, dpr), origin)
+            if not keep_size:
+                known = self._known_fixed_place_locked(g_hwnd, place, target, pads)
+                if known is not None:
+                    place, keep_size = known, True
             x, y, w, h = place
             prev = self._last_rect
             cur_g_rect = self._api.get_window_rect(g_hwnd)
@@ -1257,6 +1433,8 @@ class WindowDocker:
         reason: str = "disable",
         client_id: str = "",
         expected_game_hwnd: int = 0,
+        expected_app_hwnd: int = 0,
+        watcher: threading.Event | None = None,
     ) -> dict[str, Any]:
         """도킹을 해제하고 저장된 원래 창 위치·상태를 복원합니다."""
         if not self._is_windows():
@@ -1268,6 +1446,9 @@ class WindowDocker:
             exp = int(expected_game_hwnd or 0)
             if exp and self._game_hwnd != exp:
                 return {"ok": True, "ignored": True, "reason": "stale_game"}
+            exp_app = int(expected_app_hwnd or 0)
+            if (exp_app and self._app_hwnd != exp_app) or (watcher is not None and watcher.is_set()):
+                return {"ok": True, "ignored": True, "reason": "stale_app"}  # 그사이 새로 도킹했어요.
             was_active = self._active
             prev_game = self._game_hwnd
             prev_app = self._app_hwnd
@@ -1292,6 +1473,9 @@ class WindowDocker:
             self._last_frame = None
             self._app_origin = None
             self._is_topmost = False
+            self._fixed_fit = None
+            self._fit_watch = None
+            self._asked_sizes.clear()
 
         if z_thread is not None and z_thread.is_alive() and z_thread is not threading.current_thread():
             z_thread.join(timeout=1.5)
@@ -1299,29 +1483,9 @@ class WindowDocker:
         with self._lock:
             same_game_reenabled = bool(self._active and prev_game and self._game_hwnd == prev_game)
             same_app_reenabled = bool(self._active and prev_app and self._app_hwnd == prev_app)
-            if prev_game and not same_game_reenabled:
-                if was_active or had_topmost:
-                    if not self._active:
-                        self._set_topmost_locked(prev_game, False, force=True)
-                    elif self._api.is_window(prev_game):
-                        try:
-                            self._safe_set_window_pos(
-                                prev_game,
-                                HWND_NOTOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                            )
-                        except Exception:
-                            pass
-                if was_active and restore_game:
-                    self._restore_saved_locked(orig_game)
-            elif not self._active and not prev_game:
-                self._is_topmost = False
-            if not self._active:
-                self._clear_state_file_locked()
+            if prev_game and not same_game_reenabled and (was_active or had_topmost):
+                self._release_window_locked(prev_game, orig_game if was_active and restore_game else None)
+            self._sync_state_file_locked()
             if was_active and restore_app and not same_app_reenabled:
                 self._restore_saved_locked(orig_app)
         return {"ok": True, **self.status()}
@@ -1363,10 +1527,17 @@ class WindowDocker:
                 a_hwnd = self._app_hwnd
             try:
                 if not self._api.is_window(g_hwnd):
-                    self.disable(restore_game=False, restore_app=True, reason="game_closed", expected_game_hwnd=g_hwnd)
+                    self.disable(restore_game=False, restore_app=True, reason="game_closed", expected_game_hwnd=g_hwnd, watcher=stop_ev)
                     break
                 if not self._api.is_window(a_hwnd):
-                    self.disable(restore_game=True, restore_app=False, reason="app_closed", expected_game_hwnd=g_hwnd)
+                    self.disable(
+                        restore_game=True,
+                        restore_app=False,
+                        reason="app_closed",
+                        expected_game_hwnd=g_hwnd,
+                        expected_app_hwnd=a_hwnd,
+                        watcher=stop_ev,
+                    )
                     break
                 want_top = self._should_be_topmost(a_hwnd, g_hwnd)
                 with self._lock:
@@ -1374,6 +1545,7 @@ class WindowDocker:
                         break
                     self._set_topmost_locked(g_hwnd, want_top)
                     self._follow_app_move_locked(a_hwnd)
+                    self._check_fit_locked()
             except Exception:
                 pass
 
@@ -1383,11 +1555,15 @@ class WindowDocker:
         if frame is None or self._api.is_iconic(app_hwnd):
             return
         origin = self._api.client_to_screen(app_hwnd)
-        if origin is None or origin == self._app_origin:
+        dpi = self._app_dpi(app_hwnd)
+        if origin is None or (origin == self._app_origin and dpi == self._frame_dpi):
             return
+        scale = frame[1]
+        if dpi and self._frame_dpi:
+            scale = scale * dpi / self._frame_dpi  # 배율이 다른 모니터로 옮긴 것이에요.
         left, top, width, height = frame[0]
         rect_css = {"left": left, "top": top, "width": width, "height": height}
-        self.update(rect_css, dpr=frame[1], aspect=self._aspect)
+        self.update(rect_css, dpr=scale, aspect=self._aspect)
 
     def _destroy_cached_icons(self) -> None:
         with self._lock:

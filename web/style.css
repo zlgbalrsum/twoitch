@@ -176,7 +176,7 @@
   /* select 화살표만은 그림 주소라 변수를 못 써요 — 두 판에서 다 읽히는 흐린 글자색 하나로 둬요. */
   --select-chev: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%2395959F' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 7.5l5 5 5-5'/%3E%3C/svg%3E");
 
-  /* 화자 이름표 색: 새 색을 만들지 않고 파랑 · 레몬 · 글자색을 섞어 여섯 단계로만 나눠요. */
+  /* 화자 이름표 색: 새 색을 만들지 않고 파랑 · 강조색 · 글자색을 섞어 여섯 단계로만 나눠요. */
   --tw-spk-1: var(--ds-accent-ink);
   --tw-spk-2: var(--ds-brand);
   --tw-spk-3: var(--ds-ink);
@@ -224,7 +224,7 @@
   --avatar-size: var(--ds-h-icon);
 }
 
-/* 밝은 판에서 레몬은 글자로 못 읽혀요(대비 1.7) — 글자 · 화자 색 자리는 글자색 쪽으로 눌러요. */
+/* 밝은 판에서 강조색은 글자로 못 읽혀요(대비 1.7) — 글자 · 화자 색 자리는 글자색 쪽으로 눌러요. */
 :root[data-theme="light"] {
   --lemon-ink: color-mix(in srgb, var(--ds-brand) 45%, var(--ds-ink));
   --tw-spk-2: color-mix(in srgb, var(--ds-brand) 45%, var(--ds-ink));
@@ -3892,7 +3892,7 @@ html[data-dock-aspect="fill"] .stage-frame {
 }
 
 /* ---------- 색은 아이콘 하나 · 글자 하나에만 ----------
-   위험색 · 레몬을 면이나 테두리로 칠하지 않아요. */
+   위험색 · 강조색을 면이나 테두리로 칠하지 않아요. */
 .msg-system-pill.is-error {
   border-color: var(--line2);
   background: var(--panel);

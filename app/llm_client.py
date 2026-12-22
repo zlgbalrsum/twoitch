@@ -2066,6 +2066,12 @@ def call_llm(
                                     if provider in ("gemini_native", "vertex_sa")
                                     else _extract_openai_text(d_obj)
                                 )
+                            except LLMError as exc:
+                                if not (d_obj.get("choices") or d_obj.get("candidates") or d_obj.get("promptFeedback") or read_usage(d_obj)):
+                                    continue  # 답이 아니라 스트리밍을 못 한다는 알림일 수 있어요.
+                                # 제대로 온 답이 비었거나 막힌 것이에요. 다시 물으면 돈만 한 번 더 들어요.
+                                _note_usage(d_obj)
+                                raise LLMError(redact(str(exc), secrets), status_code=r_obj.status_code) from exc
                             except Exception:
                                 continue
                             _note_usage(d_obj)
@@ -2145,7 +2151,7 @@ def call_llm(
                             if not isinstance(ev_obj, dict):
                                 continue
                             parsed_any = True
-                            if ev_obj.get("usage") or ev_obj.get("usageMetadata"):
+                            if read_usage(ev_obj) is not None:
                                 usage_event = ev_obj  # 조각마다 누계를 보내는 서버가 있어 마지막 것만 써요.
                             err_obj = ev_obj.get("error")
                             if err_obj:
@@ -2290,6 +2296,14 @@ def call_llm(
             except LLMError as sse_exc:
                 raise LLMError(redact(str(sse_exc), secrets), status_code=resp.status_code) from sse_exc
             if sse_text is not None:
+                for raw_line in reversed(re.split(r"\r\n|\r|\n", raw_body)):
+                    try:
+                        ev_obj = json.loads(raw_line.strip().removeprefix("data:"))
+                    except ValueError:
+                        continue
+                    if read_usage(ev_obj) is not None:
+                        _note_usage(ev_obj)
+                        break
                 return _finish(sse_text)
         ct_note = f" (Content-Type: {ctype.split(';', 1)[0]})" if ctype else ""
         raise LLMError(f"API 응답을 JSON으로 해석하지 못했습니다{ct_note}.") from exc

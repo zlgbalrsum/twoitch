@@ -110,6 +110,7 @@
   const TTS_BLOB_CACHE_MAX = 40;
   const SPEAKER_LEADING_TAGS_RE = /^\s*(?:\[[^\]]*\]\s*)+/;
   const SPEAKER_LEADING_DECOR_RE = /^[\s\p{Extended_Pictographic}\p{So}\p{Sk}\uFE0E\uFE0F\u200D\u00B7\u2022\u2013\u2014\-_:;|/\\~]+/u;
+  const PICKED_HWND_KEY = "twoitch.pickedHwnd";
   const STAGE_GUIDE_DEFAULT = "선택한 게임 창이 여기에 쏙 올라와요 · Alt+Tab으로 다른 창 가면 함께 내려가요";
   const STAGE_GUIDE_NO_WINDOW = "게임을 켜고 왼쪽에서 대상 창을 고르면 자동으로 가운데에 들어가요";
   const STAGE_GUIDE_FAILED = "자동 배치에 실패했어요. 오른쪽 위 '다시 맞추기'를 눌러 주세요";
@@ -706,6 +707,7 @@
     previewBoxObserver: null,
     cardsDir: "",
     targetHwnd: null,
+    pickedHwnd: readPickedHwnd(), // 멈춘 동안 사용자가 고른 창("" 은 비워 둔 것 · null 은 아직 안 고른 것)
     targetTitle: "",
     cooldownRemainingSec: 0,
     configWarning: "",
@@ -1619,12 +1621,58 @@
 
   /* ---------- Theater / Dock Mode ---------- */
 
+  function readPickedHwnd() {
+    try {
+      return window.sessionStorage.getItem(PICKED_HWND_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  function setPickedHwnd(value) {
+    state.pickedHwnd = value;
+    try {
+      if (value === null) window.sessionStorage.removeItem(PICKED_HWND_KEY);
+      else window.sessionStorage.setItem(PICKED_HWND_KEY, value);
+    } catch {
+      // 저장이 막혀 있으면 이 화면이 열려 있는 동안만 기억해요.
+    }
+  }
+
+  // 감시나 대리 플레이가 도는 동안에는 서버가 보는 창이 곧 대상이에요. 여기서 바꾸면 보이는 창과 보내는 창이 달라져요.
+  function isTargetLocked() {
+    const p = state.pilot || {};
+    return state.running || Boolean(p.auto_running || p.pending_action || p.has_deferred_action || p.resume_auto_after_pending);
+  }
+
+  function syncWindowSelection() {
+    const sel = el.windowSelect;
+    if (!sel) return;
+    const locked = isTargetLocked();
+    sel.disabled = locked;
+    sel.title = locked ? "감시나 대리 플레이를 멈추면 다른 창을 고를 수 있어요" : "";
+    const known = state.targetHwnd ? String(state.targetHwnd) : "";
+    if (locked && state.pickedHwnd !== null) setPickedHwnd(null);
+    // 고른 창이 목록에서 사라졌으면 지난 게임으로 돌아가지 않고 빈칸으로 둬요.
+    const want = locked || state.pickedHwnd === null ? known : state.pickedHwnd;
+    const listed = Array.from(sel.options).some((opt) => opt.value === want);
+    if (sel.value !== (listed ? want : "")) {
+      sel.value = listed ? want : "";
+      renderOnboarding();
+    }
+    if (locked && known && !listed && state.missingTargetAsked !== known) {
+      state.missingTargetAsked = known; // 다른 탭에서 새로 연 창을 감시하면 이 탭 목록에는 없어요.
+      loadWindows(true);
+    }
+  }
+
   function getValidTargetHwnd() {
     const fromState = Number(state.targetHwnd);
     const fromSelect = el.windowSelect ? Number(el.windowSelect.value) : 0;
     const okState = Number.isInteger(fromState) && fromState > 0 ? fromState : 0;
     const okSelect = Number.isInteger(fromSelect) && fromSelect > 0 ? fromSelect : 0;
-    return state.running ? (okState || okSelect) : (okSelect || okState);
+    if (isTargetLocked()) return okState || okSelect;
+    return state.pickedHwnd === null ? (okSelect || okState) : okSelect;
   }
 
   function setStageGuide(text) {
@@ -1691,6 +1739,28 @@
     return Math.max(0.5, Math.min(4.0, d));
   }
 
+  // 배율이 다른 모니터로 옮기면 CSS 크기가 그대로라 resize 가 오지 않을 수 있어 값을 직접 견줘요.
+  function checkDprChange() {
+    const dpr = getCurrentDpr();
+    if (dpr === state.lastDpr) return;
+    state.lastDpr = dpr;
+    scheduleDockUpdate(DOCK_UPDATE_DEBOUNCE_MS);
+  }
+
+  // 감시하지 않는 게임이 꺼지면 상태 알림이 오지 않아서, 도킹해 둔 동안만 가볍게 물어봐요.
+  async function checkDockAlive() {
+    if (state.layoutMode !== "theater" || !state.dockActive || state.running || document.hidden) return;
+    try {
+      const res = await apiFetch("/api/dock/status");
+      if (res && res.active === false && state.dockActive && state.layoutMode === "theater") {
+        state.dockActive = false;
+        setStageGuide(STAGE_GUIDE_NO_WINDOW);
+      }
+    } catch {
+      // 다음 차례에 다시 물어봐요.
+    }
+  }
+
   function cancelScheduledDockUpdate() {
     if (state.dockUpdateTimer) {
       window.clearTimeout(state.dockUpdateTimer);
@@ -1727,6 +1797,10 @@
       });
       if (res && res.ok === false) {
         throw new Error(res.error || "게임 창을 프레임에 올리지 못했어요.");
+      }
+      if (state.layoutMode !== "theater") {
+        await disableDock({ silent: true }); // 켜지는 사이에 극장을 나갔어요.
+        return false;
       }
       state.dockActive = true;
       setStageGuide(STAGE_GUIDE_DEFAULT);
@@ -1789,9 +1863,7 @@
           aspect: state.dockAspect || "native",
         },
       });
-      if (res && res.ok === false) {
-        state.dockActive = false;
-      } else if (res && res.active === false) {
+      if (res && (res.ok === false || res.active === false)) {
         state.dockActive = false;
         setStageGuide(STAGE_GUIDE_NO_WINDOW);
       }
@@ -1805,12 +1877,14 @@
     cancelScheduledDockUpdate();
     state.dockActive = false;
     try {
-      await apiFetch("/api/dock/disable", {
+      const res = await apiFetch("/api/dock/disable", {
         method: "POST",
         body: { client_id: PAGE_CLIENT_ID },
       });
+      return !(res && res.ignored);
     } catch (err) {
       if (!opts.silent) showToast(`창 원복 실패: ${formatError(err)}`, "err");
+      return true;
     }
   }
 
@@ -1838,8 +1912,9 @@
   }
 
   async function exitTheaterMode() {
-    await disableDock({ silent: true });
+    const released = await disableDock({ silent: true });
     await updateDisplayPref({ layout_mode: "split" });
+    if (!released) showToast("게임 창은 극장 모드를 켠 다른 탭에 올라가 있어요. 그 탭에서 꺼 주세요.", "info");
   }
 
   function toggleTheaterMode() {
@@ -2066,7 +2141,7 @@
   }
 
   function syncWindowTitleOption() {
-    if (!el.windowSelect || !state.targetTitle) return;
+    if (!el.windowSelect || !state.targetTitle || !isTargetLocked()) return; // 멈춘 동안은 목록에서 새로 읽은 제목이 맞아요.
     if (state.targetHwnd === null || state.targetHwnd === undefined) return;
     const want = String(state.targetHwnd);
     for (const opt of el.windowSelect.options) {
@@ -2089,7 +2164,11 @@
     if (typeof data.busy === "boolean") state.busy = data.busy;
     if (data.status !== undefined) state.status = String(data.status || "idle");
     if (data.status_text !== undefined) state.statusText = String(data.status_text || "");
-    if (data.target_hwnd !== undefined) state.targetHwnd = data.target_hwnd;
+    if (data.target_hwnd !== undefined) {
+      // 서버의 대상이 바뀌었으면(다른 탭 · 대리 플레이 시작) 앞서 고른 것보다 그쪽이 최신이에요.
+      if (state.targetHwnd !== null && state.targetHwnd !== data.target_hwnd) setPickedHwnd(null);
+      state.targetHwnd = data.target_hwnd;
+    }
     if (typeof data.target_title === "string") state.targetTitle = data.target_title.trim();
     const rawCd = data.cooldown_remaining_sec !== undefined ? data.cooldown_remaining_sec : data.cooldown_left;
     if (rawCd !== undefined) state.cooldownRemainingSec = Math.max(0, Number(rawCd) || 0);
@@ -2125,19 +2204,7 @@
     updatePauseButton();
     updateDiffMeter(state.lastDiff);
 
-    // 감시를 멈춘 동안에는 사용자가 새로 고른 창을 지난 대상으로 되돌리지 않아요.
-    const keepPicked = !state.running && Boolean(el.windowSelect.value);
-    if (state.targetHwnd !== null && state.targetHwnd !== undefined && !keepPicked && document.activeElement !== el.windowSelect) {
-      const want = String(state.targetHwnd);
-      if (el.windowSelect.value !== want) {
-        for (const opt of el.windowSelect.options) {
-          if (opt.value === want) {
-            el.windowSelect.value = want;
-            break;
-          }
-        }
-      }
-    }
+    syncWindowSelection();
     syncWindowTitleOption();
 
     const wasBusyHidden = el.typingRow.hidden;
@@ -2368,7 +2435,6 @@
     try {
       const data = await apiFetch("/api/windows");
       const list = (data && Array.isArray(data.windows)) ? data.windows : [];
-      const prev = el.windowSelect.value;
       clearChildren(el.windowSelect);
 
       if (list.length === 0) {
@@ -2396,16 +2462,7 @@
         el.windowSelect.appendChild(opt);
       }
 
-      const known = state.targetHwnd !== null && state.targetHwnd !== undefined ? String(state.targetHwnd) : "";
-      const want = state.running ? (known || prev) : (prev || known);
-      if (want) {
-        for (const opt of el.windowSelect.options) {
-          if (opt.value === want) {
-            el.windowSelect.value = want;
-            break;
-          }
-        }
-      }
+      syncWindowSelection();
       syncWindowTitleOption();
     } catch (err) {
       if (!silent) showToast(`창 목록 불러오기 실패: ${formatError(err)}`, "err");
@@ -6755,12 +6812,13 @@
       pipeline_active: Boolean(pilot.pipeline_active),
     };
     renderPilotUi();
+    syncWindowSelection();
     syncPreviewPolling();
   }
 
   function buildPilotHwndBody(extra = {}) {
-    const hwnd = getValidTargetHwnd();
-    return hwnd > 0 ? { hwnd, ...extra } : { ...extra };
+    // 고른 창이 없으면 0 을 보내 서버가 지난 창을 대신 쓰지 않고 다시 고르라고 답하게 해요.
+    return { hwnd: getValidTargetHwnd(), ...extra };
   }
 
   async function postPilotAction(path, body, okMsg, opts = {}) {
@@ -10141,6 +10199,9 @@
       syncComposerStackHeight();
       renderPilotTargetDot();
     });
+    state.lastDpr = getCurrentDpr();
+    window.setInterval(checkDprChange, 500);
+    window.setInterval(checkDockAlive, 3000);
     window.addEventListener("pagehide", sendDockDisableKeepalive);
     window.addEventListener("beforeunload", sendDockDisableKeepalive);
     window.addEventListener("pagehide", sendPilotStopKeepalive);
@@ -10244,12 +10305,18 @@
 
     if (el.windowSelect) {
       el.windowSelect.addEventListener("change", () => {
+        if (isTargetLocked()) {
+          syncWindowSelection();
+          return;
+        }
+        setPickedHwnd(el.windowSelect.value);
         syncPreviewPolling();
         if (state.layoutMode !== "theater") return;
         const hwnd = Number(el.windowSelect.value);
         if (Number.isInteger(hwnd) && hwnd > 0) {
           enableDockWithRetry(hwnd, { maximizeApp: false });
         } else {
+          disableDock({ silent: true });
           setStageGuide(STAGE_GUIDE_NO_WINDOW);
         }
       });

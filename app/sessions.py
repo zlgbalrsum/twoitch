@@ -15,7 +15,7 @@ import time
 from typing import Any
 import uuid
 
-from .storage import atomic_write_json, replace_with_retry
+from .storage import atomic_write_json, replace_with_retry, unlink_with_retry
 
 SESSION_ID_RE = re.compile(r"^s_[a-f0-9]{10}$")
 MAX_SESSIONS = 100
@@ -25,7 +25,6 @@ MAX_SOURCE_PROCESS_LEN = 120
 VALID_SOURCE_MODES = {"", "game", "video", "general"}
 MAX_AUTHOR_NOTE_CHARS = 3000
 MAX_MEMORY_CHARS = 6000
-MAX_SESSION_MESSAGES = 400
 MAX_TRASH_FILES = 50
 _CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 
@@ -63,9 +62,8 @@ def _sanitize_author_note(raw: Any) -> str:
 def _sanitize_messages(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
+    # 개수로 자르지 않아요. 보관 파일로 옮기지 못한 오래된 대화도 옮길 때까지 방 파일에 있어야 해요.
     out = [m for m in raw if isinstance(m, dict)]
-    if len(out) > MAX_SESSION_MESSAGES:
-        out = out[-MAX_SESSION_MESSAGES:]
     # 메시지는 대부분 단순 값뿐이라 얕은 복사로 충분하고, 중첩 값이 있을 때만 깊은 복사합니다.
     return [
         copy.deepcopy(m) if any(isinstance(v, (dict, list)) for v in m.values()) else dict(m)
@@ -233,7 +231,7 @@ class SessionStore:
                     "source_mode": _sanitize_source_mode(raw.get("source_mode")),
                     "source_process": _sanitize_source_process(raw.get("source_process")),
                     "author_note": _sanitize_author_note(raw.get("author_note")),
-                    "message_count": min(MAX_SESSION_MESSAGES, msg_count),
+                    "message_count": msg_count,
                     "updated_at": str(raw.get("updated_at") or ""),
                 }
             )
@@ -303,7 +301,8 @@ class SessionStore:
     def list_sessions(self) -> list[dict[str, Any]]:
         """저장된 대화방 요약 목록을 최신순으로 반환합니다."""
         with self._lock:
-            return copy.deepcopy(self._read_index_locked())
+            # 방 파일을 지운 뒤 목록을 못 고쳤으면 목록에만 남은 방이 있어요. 보여 주지 않습니다.
+            return [dict(e) for e in self._read_index_locked() if os.path.lexists(self._dir / f"{e['id']}.json")]
 
     def create_session(
         self,
@@ -542,7 +541,7 @@ class SessionStore:
                         if has_archive:
                             replace_with_retry(archive_trash, archive)
                         raise
-                    self._prune_trash()
+                    self._prune_trash(trash)
                     removed_file = True
             entries = self._read_index_locked()
             kept = [e for e in entries if e["id"] != norm]
@@ -599,23 +598,22 @@ class SessionStore:
         path = self._archive_path(sid)
         if move_to is not None and path.exists():
             replace_with_retry(path, move_to)
-        path.unlink(missing_ok=True)
+        unlink_with_retry(path)
 
     def _trash_path(self, sid: str, why: str) -> Path:
         folder = self._dir / "trash"
         folder.mkdir(parents=True, exist_ok=True)
         return folder / f"{self._session_path(sid).stem}.{why}.{time.time_ns():020d}.json"
 
-    def _prune_trash(self) -> None:
-        """휴지 폴더에는 최근 것만 남깁니다."""
-        def stamp(p: Path) -> str:
-            return p.name.split(".")[-2]
-
+    def _prune_trash(self, just_made: Path) -> None:
+        """휴지 폴더에는 최근 것만 남깁니다. 방금 만든 것은 시계가 뒤로 갔어도 지우지 않습니다."""
         try:
-            files = sorted((self._dir / "trash").glob("s_*.json"), key=stamp, reverse=True)
-            for old in files[MAX_TRASH_FILES:]:
-                old.unlink(missing_ok=True)
-                old.with_suffix(".jsonl").unlink(missing_ok=True)
+            # 짝을 잃은 보관 원본(.jsonl)도 한 묶음으로 세요.
+            groups = {p.with_suffix("") for p in (self._dir / "trash").glob("s_*.json*") if p.suffix in (".json", ".jsonl")}
+            groups.discard(just_made.with_suffix(""))
+            for old in sorted(groups, key=lambda p: p.name.split(".")[-1], reverse=True)[MAX_TRASH_FILES - 1 :]:
+                for suffix in (".json", ".jsonl"):
+                    old.with_name(old.name + suffix).unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -624,10 +622,17 @@ class SessionStore:
         with self._lock:
             archived, broken = self._read_archive(sid)
             path = self._trash_path(sid, "cleared")
-            _atomic_write_json(path, {"messages": [*archived, *messages], "summarized_count": summarized_count})
-            # 못 읽은 줄이 있으면 보관 원본도 버리지 않고 휴지 폴더에 같이 둡니다.
-            self._drop_archive(sid, path.with_suffix(".jsonl") if broken else None)
-            self._prune_trash()
+            _atomic_write_json(
+                path,
+                {"messages": [*archived, *messages], "archived_count": len(archived), "summarized_count": summarized_count},
+            )
+            try:
+                # 못 읽은 줄이 있으면 보관 원본도 버리지 않고 휴지 폴더에 같이 둡니다.
+                self._drop_archive(sid, path.with_suffix(".jsonl") if broken else None)
+            except OSError:
+                path.unlink(missing_ok=True)  # 비우지 못했으니 방금 만든 사본도 남기지 않아요.
+                raise
+            self._prune_trash(path)
             return path.name
 
     def latest_cleared(self, sid: str) -> str:

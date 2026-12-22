@@ -27,6 +27,18 @@ def replace_with_retry(src: Path, dst: Path) -> None:
             time.sleep(delay)
 
 
+def unlink_with_retry(path: Path) -> None:
+    """파일을 지우되 일시적인 파일 잠금 오류면 짧게 기다렸다 다시 시도합니다."""
+    for delay in (*_REPLACE_DELAYS, None):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in _TRANSIENT_WINERRORS:
+                raise
+            time.sleep(delay)
+
+
 def atomic_write_bytes(path: Path, data: bytes, *, durable: bool = True) -> None:
     """같은 폴더의 임시 파일에 다 쓴 뒤 교체합니다. 실패하면 임시 파일을 남기지 않습니다.
 
