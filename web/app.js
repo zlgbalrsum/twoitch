@@ -68,7 +68,7 @@
   const PILOT_CLICK_TYPES = new Set(["click", "double_click", "right_click"]);
   const VALID_PILOT_READ_MODES = new Set(["summary", "detailed", "off"]);
   const VALID_PILOT_COHOST_MODES = new Set(["auto", "selected", "solo"]);
-  const VALID_PILOT_REASONING_EFFORTS = new Set(["", "minimal", "low", "medium"]);
+  const VALID_PILOT_REASONING_EFFORTS = new Set(["", "none", "minimal", "low", "medium"]);
   const PILOT_COHOSTS_MAX = 20;
   const AUTHOR_NOTE_PRESETS = {
     horror: "오늘은 내기에서 져서 밤늦게 공포 게임을 대신 방송하는 중. 평소엔 당당한 척하지만 놀라면 본성이 나오고, 옆 멤버들이 함께 놀리며 응원하는 분위기.",
@@ -103,7 +103,7 @@
   const QUICK_CHIPS_MEDIA = ["ㅋㅋㅋ", "오 예쁘다", "방금 뭐야?", "분위기 좋다", "내용 요약해줘"];
   const QUICK_CHIPS_GAME = ["화이팅!", "무서워...", "스크롤 내려봐", "뒤로 가봐", "잠깐 멈춰", "자세히 읽어줘"];
   const VALID_NOTIFY_SOUNDS = new Set(["off", "soft", "pop"]);
-  const VALID_REASONING_EFFORTS = new Set(["", "minimal", "low", "medium", "high"]);
+  const VALID_REASONING_EFFORTS = new Set(["", "none", "minimal", "low", "medium", "high"]);
   const VALID_TTS_PROVIDERS = new Set(["browser", "elevenlabs", "openai_tts", "voicevox"]);
   const VALID_TTS_LANGS = new Set(["same", "ja", "ko", "en"]);
   const VALID_TTS_SPEAKER_LANGS = new Set(["", "ja", "ko", "en"]);

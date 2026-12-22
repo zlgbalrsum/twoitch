@@ -44,6 +44,14 @@ def _is_official_chat(provider: str, cfg: dict[str, Any]) -> bool:
     return not base or host == "googleapis.com" or host.endswith(".googleapis.com")
 
 
+def openai_effort(model: str, effort: str) -> str:
+    """그 모델이 받는 생각 단계로 맞춥니다. 못 받는 단계를 고르면 생각을 켠 채 가장 낮은 단계로 보내요(최소를 끄기로 내리지는 않아요)."""
+    levels = ((model_info(model) or {}).get("think") or {}).get("levels")
+    if not levels or effort in levels:
+        return effort
+    return next((lv for lv in levels if lv != "none"), effort)
+
+
 def gemini_thinking_config(model: str, effort: str, budgets: dict[str, int]) -> dict[str, Any]:
     """3세대부터는 생각 단계(thinkingLevel), 그 전은 토큰 수(thinkingBudget)로 보냅니다."""
     levels = ((model_info(model) or {}).get("think") or {}).get("levels")

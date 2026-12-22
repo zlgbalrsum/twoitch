@@ -53,7 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_tokens": 4096,
     "temperature": 0.85,
     "top_p": None,
-    "reasoning_effort": "",  # "" | "minimal" | "low" | "medium" | "high"
+    "reasoning_effort": "",  # "" | "none"(끄기) | "minimal" | "low" | "medium" | "high"
     "stream_enabled": True,
     **speed.DEFAULTS,  # 답 받는 속도 (채팅 · 기억 요약마다 standard | flex) · 기다릴 분 · 넘었을 때
     "notify_sound": "soft",  # "off" | "soft" | "pop"
@@ -90,7 +90,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "pilot_speaker": "",
     "pilot_cohost_mode": "auto",  # "auto" | "selected" | "solo"
     "pilot_cohosts": [],
-    "pilot_reasoning_effort": "",  # "" | "minimal" | "low" | "medium"
+    "pilot_reasoning_effort": "",  # "" | "none"(끄기) | "minimal" | "low" | "medium"
     "pilot_interval_sec": 5,
     "pilot_max_actions": 30,
     "pilot_confirm_choices": False,
@@ -142,9 +142,9 @@ VALID_DOCK_ASPECTS = {"native", "16:9", "fill"}
 VALID_PREVIEW_SHIELDS = {"none", "dim", "blur", "hide"}
 VALID_PILOT_READ_MODES = {"summary", "detailed", "off"}
 VALID_PILOT_COHOST_MODES = {"auto", "selected", "solo"}
-VALID_PILOT_REASONING_EFFORTS = {"", "minimal", "low", "medium"}
+VALID_PILOT_REASONING_EFFORTS = {"", "none", "minimal", "low", "medium"}
 VALID_WATCH_MODES = {"auto", "game", "video", "general"}
-VALID_REASONING_EFFORTS = {"", "minimal", "low", "medium", "high"}
+VALID_REASONING_EFFORTS = {"", "none", "minimal", "low", "medium", "high"}
 VALID_NOTIFY_SOUNDS = {"off", "soft", "pop"}
 VALID_TTS_PROVIDERS = {"browser", "elevenlabs", "openai_tts", "voicevox"}
 VALID_TTS_LANGS = {"same", "ja", "ko", "en"}

@@ -5226,7 +5226,7 @@ class WatcherEngine:
                 sig_llm_params = None
             if is_pilot:
                 pilot_re = str(cfg.get("pilot_reasoning_effort") or "").strip().lower()
-                if pilot_re in ("minimal", "low", "medium", "high"):
+                if pilot_re in ("none", "minimal", "low", "medium", "high"):
                     pilot_call_cfg = dict(cfg)
                     pilot_call_cfg["reasoning_effort"] = pilot_re
                     call_kwargs["cfg"] = pilot_call_cfg

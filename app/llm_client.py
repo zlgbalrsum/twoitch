@@ -180,13 +180,14 @@ def _build_gemini_companion_schema(tts_required: bool, pilot_enabled: bool) -> d
                 "type": {"type": "STRING", "enum": list(_PILOT_ACTION_ENUM)},
                 "x": {"type": "NUMBER"},
                 "y": {"type": "NUMBER"},
-                "key": {"type": "STRING", "enum": list(_PILOT_KEY_ENUM)},
-                "direction": {"type": "STRING", "enum": list(_PILOT_DIRECTION_ENUM)},
+                # Gemini 는 고를 값에 빈 글자가 있으면 400 으로 거절해요. 대신 두 칸을 안 채워도 되게 합니다.
+                "key": {"type": "STRING", "enum": [k for k in _PILOT_KEY_ENUM if k]},
+                "direction": {"type": "STRING", "enum": [d for d in _PILOT_DIRECTION_ENUM if d]},
                 "amount": {"type": "INTEGER"},
                 "reason": {"type": "STRING"},
                 "needs_confirm": {"type": "BOOLEAN"},
             },
-            "required": ["type", "x", "y", "key", "direction", "amount", "reason", "needs_confirm"],
+            "required": ["type", "x", "y", "amount", "reason", "needs_confirm"],
         }
         root_req.append("action")
     return {
@@ -305,7 +306,9 @@ _schema_cache_lock = threading.Lock()
 _schema_fallback_cache: dict[tuple[str, str, str, str], str] = {}
 _thinking_cache_lock = threading.Lock()
 _thinking_unsupported_cache: set[tuple[str, str, str]] = set()
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high")  # 설정에서 고를 수 있는 생각 정도. 빈 값은 보내지 않음
 _GEMINI_THINKING_BUDGETS: dict[str, int] = {
+    "none": 0,
     "minimal": 1024,
     "low": 1024,
     "medium": 4096,
@@ -412,6 +415,9 @@ def _openai_param_fix(detail: str, payload: dict[str, Any]) -> str:
     if "max_completion_tokens" in payload and "max_completion_tokens" in low:
         return "use_max_tokens"
     if "reasoning_effort" in payload and ("reasoning_effort" in low or "reasoning.effort" in low or "reasoning effort" in low):
+        # 칸이 아니라 값만 거절한 것이면 빼지 않고 「낮음」으로 올려요. 빼면 모델 기본값(대개 보통)으로 더 오래 생각해요.
+        if payload["reasoning_effort"] in ("none", "minimal") and re.search(r"\bvalues?\b", low):
+            return f"raise_effort_{payload['reasoning_effort']}"
         return "drop_reasoning_effort"
     if "top_p" in payload and "top_p" in low:
         return "drop_top_p"
@@ -427,6 +433,9 @@ def _apply_openai_param_fixes(payload: dict[str, Any], fixes: Iterable[str]) -> 
             out["max_completion_tokens"] = out.pop("max_tokens")
         elif fix == "use_max_tokens" and "max_completion_tokens" in out:
             out["max_tokens"] = out.pop("max_completion_tokens")
+        elif fix.startswith("raise_effort_"):
+            if out.get("reasoning_effort") == fix[len("raise_effort_") :]:
+                out["reasoning_effort"] = "low"
         elif fix.startswith("drop_"):
             out.pop(fix[len("drop_") :], None)
     return out
@@ -510,7 +519,16 @@ def _get_header_ci(resp: Any, name: str) -> str:
 
 def _loads(raw: str) -> Any:
     """모델이 문자열 안에 줄바꿈·탭을 그대로 넣어도 읽을 수 있는 관대한 JSON 해석입니다."""
-    return json.loads(raw, strict=False)
+    return json.loads(_restore_text_key(raw), strict=False)
+
+
+_JSON_STR = r'"(?:[^"\\]|\\.)*"'
+_MISSING_TEXT_KEY_RE = re.compile(rf'("speaker"\s*:\s*{_JSON_STR}\s*,\s*)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
+
+
+def _restore_text_key(raw: str) -> str:
+    """{"speaker":"이름","대사"} 처럼 "text" 이름표만 빠진 답을 되살립니다. 올바른 JSON 에는 없는 꼴이라 멀쩡한 답은 그대로예요."""
+    return _MISSING_TEXT_KEY_RE.sub(r'\1"text":', raw)
 
 
 _THINK_OPEN_RE = re.compile(r"^\s*<(think|thinking|thought|reasoning)>", re.IGNORECASE)
@@ -1018,7 +1036,7 @@ def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]
 
 def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[dict[str, str]]:
     """모델 응답에서 [{speaker, text}] 목록을 추출합니다."""
-    text = strip_think_block(str(raw_text or "")).strip()
+    text = _restore_text_key(strip_think_block(str(raw_text or "")).strip())
     if not text:
         return []
 
@@ -1105,7 +1123,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
 
 def parse_llm_pilot_action(raw: str) -> dict[str, Any] | None:
     """모델 응답의 최상위 JSON 객체에서 action 딕셔너리를 추출합니다."""
-    text = strip_think_block(str(raw or "")).strip()
+    text = _restore_text_key(strip_think_block(str(raw or "")).strip())
     if not text:
         return None
     candidates: list[str] = [text]
@@ -1263,7 +1281,10 @@ def read_usage(data: Any) -> dict[str, int] | None:
     return None
 
 
-def _raise_empty_openai(finish_reason: Any, has_reasoning: bool) -> None:
+def _raise_empty_openai(finish_reason: Any, has_reasoning: bool, refusal: str = "") -> None:
+    if refusal.strip():
+        # 답 틀을 함께 보내면 거절하는 말이 본문이 아니라 refusal 칸으로 와요.
+        raise LLMError(f"AI가 이 요청에는 답하지 않겠다고 했어요: {refusal.strip()[:300]}")
     fr = str(finish_reason or "").strip()
     if fr == "content_filter":
         raise LLMError("안전 필터로 응답이 차단되었습니다 (content_filter).")
@@ -1291,7 +1312,7 @@ def _extract_openai_text(data: dict[str, Any]) -> str:
     text, has_list_reasoning = _extract_openai_parts(msg.get("content"))
     has_reasoning = has_list_reasoning or bool(msg.get("reasoning_content") or msg.get("reasoning"))
     if not text.strip():
-        _raise_empty_openai(finish_reason, has_reasoning)
+        _raise_empty_openai(finish_reason, has_reasoning, str(msg.get("refusal") or ""))
     return text
 
 
@@ -1334,6 +1355,7 @@ def _parse_sse_openai_text(raw_text: str) -> str | None:
     parsed_any = False
     finish_reason: Any = None
     has_reasoning = False
+    refusal = ""
     for raw_line in re.split(r"\r\n|\r|\n", raw_text):  # splitlines 는 답 속의 U+2028 에서도 줄을 끊어요.
         line = raw_line.strip()
         if not line.startswith("data:"):
@@ -1360,6 +1382,7 @@ def _parse_sse_openai_text(raw_text: str) -> str | None:
             if isinstance(delta, dict):
                 if delta.get("reasoning_content") or delta.get("reasoning"):
                     has_reasoning = True
+                refusal += str(delta.get("refusal") or "")
                 part_txt, list_rsn = _extract_openai_parts(delta.get("content"))
                 if list_rsn:
                     has_reasoning = True
@@ -1381,7 +1404,7 @@ def _parse_sse_openai_text(raw_text: str) -> str | None:
         return None
     joined = "".join(chunks)
     if not joined.strip():
-        _raise_empty_openai(finish_reason, has_reasoning)
+        _raise_empty_openai(finish_reason, has_reasoning, refusal)
     return joined
 
 
@@ -1663,9 +1686,9 @@ def call_llm(
     reasoning_effort = str(cfg.get("reasoning_effort") or "").strip().lower()
     if pilot_enabled:
         pilot_re = str(cfg.get("pilot_reasoning_effort") or "").strip().lower()
-        if pilot_re in ("minimal", "low", "medium", "high"):
+        if pilot_re in REASONING_EFFORTS:
             reasoning_effort = pilot_re
-    if reasoning_effort not in ("minimal", "low", "medium", "high"):
+    if reasoning_effort not in REASONING_EFFORTS:
         reasoning_effort = ""
     mtok = int(max_tokens if max_tokens is not None else cfg.get("max_tokens", 4096))
     if pilot_read_mode is None:
@@ -1810,7 +1833,7 @@ def call_llm(
             if top_p is not None:
                 payload["top_p"] = top_p
         if reasoning_effort and not _is_test:
-            payload["reasoning_effort"] = reasoning_effort
+            payload["reasoning_effort"] = models_table.openai_effort(model, reasoning_effort)
         param_cache_key = (_schema_cache_base(base), model.lower())
         with _openai_param_lock:
             known_fixes = _openai_param_fixes.get(param_cache_key, frozenset())
@@ -1866,9 +1889,11 @@ def call_llm(
         else:
             payload_variants = [("plain", payload)]
     else:
+        # 공식 OpenAI 에는 답 틀을 늘 보내요(없으면 "text" 이름표를 빠뜨린 답이 와요).
+        # 중계 · 사설 서버는 틀을 받는지 알 수 없어, 꼭 필요한 음성 · 대리 플레이에서만 보냅니다.
         oa_fmt = openai_response_format if openai_response_format is not None else (
             _build_openai_companion_schema(tts_required, pilot_enabled)
-            if (json_mode and (tts_required or pilot_enabled))
+            if (json_mode and (tts_required or pilot_enabled or models_table.is_official_openai(base)))
             else None
         )
         if json_mode and oa_fmt is not None:
@@ -2186,6 +2211,7 @@ def call_llm(
                 block_reason: str = ""
                 usage_event: dict[str, Any] | None = None
                 stream_error_msg: str = ""
+                refusal_text = ""
                 cancelled = False
                 try:
                     try:
@@ -2262,6 +2288,7 @@ def call_llm(
                                     if isinstance(delta, dict):
                                         if delta.get("reasoning_content") or delta.get("reasoning"):
                                             has_reasoning = True
+                                        refusal_text += str(delta.get("refusal") or "")
                                         ptxt, list_rsn = _extract_openai_parts(delta.get("content"))
                                         if list_rsn:
                                             has_reasoning = True
@@ -2333,7 +2360,7 @@ def call_llm(
                     if has_reasoning or str(finish_reason or "") == "MAX_TOKENS":
                         raise LLMError(_THINKING_LIMIT_MSG)
                     raise LLMError(f"AI 응답 본문이 비어 있습니다 ({finish_reason or 'unknown'}).")
-                _raise_empty_openai(finish_reason, has_reasoning)
+                _raise_empty_openai(finish_reason, has_reasoning, refusal_text)
             break
         if stream_result_text is not None:
             _record_schema_mode()

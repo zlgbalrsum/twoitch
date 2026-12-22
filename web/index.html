@@ -1192,12 +1192,13 @@
                     <label class="field-label" for="reasoningEffort">추론 강도 (reasoning_effort)</label>
                     <select id="reasoningEffort" class="control">
                       <option value="">기본 (미전송)</option>
-                      <option value="minimal">최소 (가장 빠름)</option>
+                      <option value="none">끄기 (생각 안 함)</option>
+                      <option value="minimal">최소</option>
                       <option value="low">낮음 (추천)</option>
                       <option value="medium">보통</option>
                       <option value="high">높음</option>
                     </select>
-                    <span class="hint">GPT-6 등 OpenAI 호환 모델에서 '낮음'으로 두면 답장이 빨라지고 토큰이 줄어요.</span>
+                    <span class="hint">GPT-6 등 OpenAI 호환 모델에서 '낮음'으로 두면 답장이 빨라지고 토큰이 줄어요. '끄기'를 못 받는 모델에는 가장 낮은 단계로 보내요.</span>
                   </div>
                 </div>
               </details>
@@ -1293,6 +1294,7 @@
                 <label class="field-label" for="pilotReasoningSelect">응답 속도 (추론 강도)</label>
                 <select id="pilotReasoningSelect" class="control control-compact">
                   <option value="" selected>기본 (전역 설정)</option>
+                  <option value="none">생각 끄기 (none)</option>
                   <option value="minimal">아주 빠르게 (minimal)</option>
                   <option value="low">빠르게 (low)</option>
                   <option value="medium">균형 (medium)</option>
