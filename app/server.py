@@ -48,6 +48,7 @@ from .config import (
     PROJECT_ROOT,
     get_cards_dir,
     get_logs_dir,
+    is_local_url,
     parse_vertex_sa_json,
     resolve_cards_dir,
     same_url_origin,
@@ -709,7 +710,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             )
             allow_saved = same_url_origin(base_url, saved_base)
         raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
-        if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
+        keyless = prov == "openai_tts" and is_local_url(base_url)  # 로컬 서버는 키 없이도 써요.
+        if not allow_saved and not raw_key and not keyless and prov in ("openai_tts", "elevenlabs"):
             raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
         return cfg, prov, base_url, raw_key
 
@@ -1307,9 +1309,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 req_base = str(cfg.get("openai_base_url") or saved_base).strip()
             same_origin = same_url_origin(req_base, saved_base)
             if not raw_key:
-                if not same_origin:
+                if same_origin:
+                    raw_key = self.server.config_store.get_api_key(cfg["provider"])
+                elif not (cfg["provider"] == "openai_compat" and is_local_url(req_base)):  # 로컬 서버는 키 없이 시험해요.
                     raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 API 키를 직접 입력해 주세요.")
-                raw_key = self.server.config_store.get_api_key(cfg["provider"])
             res = llm_client.test_connection(cfg, raw_key)
         # 저장하지 않은 값으로 시험했는지 알려 줘요. 시험은 설정을 바꾸지 않아요.
         saved = not any(body.get(f) for f in _REQ_SECRET_FIELDS) and all(
@@ -1340,9 +1343,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 saved_base = str(cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
             allow_saved = same_url_origin(base_url, saved_base)
         if not raw_key and prov in ("openai_compat", "gemini_native"):
-            if not allow_saved:
+            if allow_saved:
+                raw_key = self.server.config_store.get_api_key(prov)
+            elif not (prov == "openai_compat" and is_local_url(base_url)):  # 로컬 서버는 키 없이 조회해요.
                 raise ValueError("저장된 주소와 다른 base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
-            raw_key = self.server.config_store.get_api_key(prov)
         vpk = str(body.get("vertex_proxy_key") or "").strip() or (raw_key if prov == "vertex_sa" else "")
         if not vpk and prov == "vertex_sa":
             if not allow_saved:
@@ -1355,7 +1359,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             provider=prov,
             vertex_proxy_key=vpk,
         )
-        self._send_json(res)
+        self._send_json({**res, "key_sent": bool(raw_key or vpk)})
 
     def _post_profiles_save(self) -> None:
         body = self._read_json()

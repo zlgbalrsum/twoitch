@@ -3340,7 +3340,7 @@
       ms.items = items;
       ms.source = typeof res.source === "string" ? res.source : "";
       ms.warning = typeof res.warning === "string" ? res.warning.trim() : "";
-      ms.keyMode = keyMode;
+      ms.keyMode = keyMode === "saved" && res.key_sent === false ? "none" : keyMode;
       ui.filterInput.value = "";
       ui.picker.hidden = false;
       renderModelPicker(provider);
