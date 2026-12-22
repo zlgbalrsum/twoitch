@@ -19,10 +19,12 @@ import requests
 from . import models as models_table
 from .config import is_local_url
 from .netutil import (
+    OUT_OF_CREDIT_MESSAGE,
     CancelledCall,
     call_cancellable,
     describe_http_error,
     describe_network_error,
+    is_out_of_credit,
     is_stale_connection_error,
     iter_cancellable,
     mount_cancellable,
@@ -1161,6 +1163,13 @@ def _extract_error_detail(resp: requests.Response) -> str:
     return body[:200] if body else (resp.reason or "요청 오류")
 
 
+def _error_body(resp: requests.Response) -> str:
+    try:
+        return response_text(resp)
+    except Exception:
+        return ""
+
+
 def _parse_retry_after(resp: requests.Response, attempt: int) -> float:
     default_wait = min(8.0, 2.0 * (2**attempt))
     hdrs = getattr(resp, "headers", None)
@@ -1957,7 +1966,8 @@ def call_llm(
                     raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
                 except requests.RequestException as exc:
                     raise LLMError(redact(_network_error_message("API 네트워크 오류", exc), secrets)) from exc
-                if resp.status_code in _RETRYABLE_STATUS and attempt < retries:
+                out_of_credit = resp.status_code in (400, 402, 403, 429) and is_out_of_credit(resp.status_code, _error_body(resp))
+                if resp.status_code in _RETRYABLE_STATUS and attempt < retries and not out_of_credit:
                     _close_resp(resp)
                     wait_sec = _parse_retry_after(resp, attempt)
                     if cancel_fn is not None and wait_sec > 0.0:
@@ -1974,6 +1984,11 @@ def call_llm(
                     continue
                 break
             assert resp is not None
+            if out_of_credit:
+                detail_msg = redact(_extract_error_detail(resp), secrets)
+                _close_resp(resp)
+                # 402 로 알려 감시 · 대리 플레이가 키 오류처럼 바로 멈추게 해요.
+                raise LLMError(f"{OUT_OF_CREDIT_MESSAGE} (HTTP {resp.status_code}: {detail_msg})", status_code=402)
             if 300 <= resp.status_code < 400:
                 if use_stream:
                     _close_resp(resp)
@@ -2067,7 +2082,10 @@ def call_llm(
                                     else _extract_openai_text(d_obj)
                                 )
                             except LLMError as exc:
-                                if not (d_obj.get("choices") or d_obj.get("candidates") or d_obj.get("promptFeedback") or read_usage(d_obj)):
+                                answered = d_obj.get("choices") or d_obj.get("candidates") or d_obj.get("promptFeedback") or read_usage(d_obj)
+                                if d_obj.get("error") and is_out_of_credit(429, json.dumps(d_obj["error"], ensure_ascii=False)):
+                                    raise LLMError(f"{OUT_OF_CREDIT_MESSAGE} ({redact(str(exc), secrets)})", status_code=402) from exc
+                                if not answered and (d_obj.get("error") or not ("choices" in d_obj or "candidates" in d_obj)):
                                     continue  # 답이 아니라 스트리밍을 못 한다는 알림일 수 있어요.
                                 # 제대로 온 답이 비었거나 막힌 것이에요. 다시 물으면 돈만 한 번 더 들어요.
                                 _note_usage(d_obj)
@@ -2085,8 +2103,10 @@ def call_llm(
                     _mark_stream_unsupported()
                     use_stream = False
                     # 이미 유효한 200 JSON 본문이 왔으면 중복 과금 없이 비-스트리밍 파싱으로 폴백
-                    parsed_direct = _try_extract_nonstream_json(resp)
-                    _close_resp(resp)
+                    try:
+                        parsed_direct = _try_extract_nonstream_json(resp)
+                    finally:
+                        _close_resp(resp)
                     if parsed_direct is not None:
                         _record_schema_mode()
                         return _finish(parsed_direct)

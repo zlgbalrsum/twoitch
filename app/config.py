@@ -25,7 +25,10 @@ from .storage import atomic_write_json
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_USER_NOTE = "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마."
+# 비워 둬요. 재치 있게 반응하기 · 스포일러 금지는 기본 지시문에 이미 있고, 이 글은 매 호출에 실려요.
+DEFAULT_USER_NOTE = ""
+# 3.7.4 까지의 기본값. 저장해 둔 사용자가 있어 영상 · 일반 화면에서 빼는 데만 써요.
+LEGACY_DEFAULT_USER_NOTE = "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마."
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "provider": "openai_compat",  # "openai_compat" | "gemini_native"
@@ -695,7 +698,31 @@ def is_local_url(url: Any) -> bool:
     return ip.is_loopback or ip.is_private
 
 
-def _with_url_scheme(raw: str) -> str:
+def url_origin(raw: Any) -> tuple[str, str, int] | None:
+    """주소의 출처(방식 · 서버 · 포트)입니다. 읽을 수 없으면 None 입니다."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(s)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    return scheme, host, int(port if port is not None else (443 if scheme == "https" else 80))
+
+
+def same_url_origin(a: Any, b: Any) -> bool:
+    oa = url_origin(a)
+    return oa is not None and oa == url_origin(b)
+
+
+def with_url_scheme(raw: str) -> str:
     """http(s):// 없이 붙여 넣은 주소를 보정합니다 (로컬은 http, 그 외는 https)."""
     if not _BARE_HOST_RE.fullmatch(raw):
         return raw
@@ -705,7 +732,7 @@ def _with_url_scheme(raw: str) -> str:
 def _sanitize_url(val: Any, default: str) -> str:
     if not isinstance(val, str):
         return default
-    s = _with_url_scheme(val.strip())
+    s = with_url_scheme(val.strip())
     if not s:
         return default
     if not (s.startswith("http://") or s.startswith("https://")):
@@ -936,6 +963,14 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
+def _is_importable_url(key: str, val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    if not val.strip():
+        return key == "vertex_base_url" and not val  # 빈 글이 「공식 주소」라는 뜻인 칸은 이것뿐이에요.
+    return url_origin(_sanitize_url(val, "")) is not None
+
+
 def filter_importable_config(raw: Any) -> dict[str, Any]:
     """가져오기 JSON에서 비민감·비경로 DEFAULT_CONFIG 키만 화이트리스트로 추출·정규화합니다."""
     if not isinstance(raw, dict):
@@ -946,8 +981,8 @@ def filter_importable_config(raw: Any) -> dict[str, Any]:
             continue
         if _is_secret_or_private_config_key(k):
             continue
-        if k in _URL_KEYS and isinstance(v, str) and v.strip() and not _sanitize_url(v, ""):
-            continue  # 깨진 주소를 기본 주소로 바꿔 덮지 않고 지금 주소를 둡니다.
+        if k in _URL_KEYS and not _is_importable_url(k, v):
+            continue  # 깨졌거나 빈 주소를 기본 주소로 바꿔 덮지 않고 지금 주소를 둡니다.
         selected[k] = v
     if not selected:
         return {}
@@ -978,6 +1013,7 @@ def _transactional(fn: Any) -> Any:
             snap_config = dict(self._config)
             snap_secrets = dict(self._secrets_enc)
             snap_hints = dict(self._key_hints)
+            snap_origins = dict(self._key_origins)
             snap_profiles = list(self._profiles)
             snap_profile_hints = dict(self._profile_hints)
             try:
@@ -986,6 +1022,7 @@ def _transactional(fn: Any) -> Any:
                 self._config = snap_config
                 self._secrets_enc = snap_secrets
                 self._key_hints = snap_hints
+                self._key_origins = snap_origins
                 self._profiles = snap_profiles
                 self._profile_hints = snap_profile_hints
                 self._invalidate_secrets_cache_locked()
@@ -995,6 +1032,51 @@ def _transactional(fn: Any) -> Any:
 
 
 _URL_KEYS = ("openai_base_url", "gemini_base_url", "vertex_base_url", "openai_tts_base_url", "voicevox_base_url")
+# 키 칸마다 그 키를 보내는 주소 칸. 키는 넣을 때의 서버에만 보내요.
+_KEY_URL_FIELDS = {
+    "openai": "openai_base_url",
+    "gemini": "gemini_base_url",
+    "vertex": "vertex_base_url",
+    "openai_tts": "openai_tts_base_url",
+}
+_URL_KEY_INPUTS = {
+    "openai_base_url": ("openai_api_key",),
+    "gemini_base_url": ("gemini_api_key",),
+    "vertex_base_url": ("vertex_sa_json", "vertex_proxy_key"),
+    "openai_tts_base_url": ("openai_tts_api_key",),
+}
+_KEY_SLOTS = {
+    "openai_api_key_enc": "openai",
+    "gemini_api_key_enc": "gemini",
+    "vertex_sa_enc": "vertex",
+    "vertex_proxy_key_enc": "vertex",
+    "openai_tts_api_key_enc": "openai_tts",
+}
+_HELD_NAMES = {**_KEY_SLOTS, "vertex_sa_enc": "vertex_sa", "vertex_proxy_key_enc": "vertex_proxy"}  # 화면에 알리는 이름
+_OFFICIAL_VERTEX = "official"  # 공식 Vertex 는 지역마다 서버 이름이 달라 한 이름으로 묶어요.
+
+
+_OFFICIAL_VERTEX_RE = re.compile(r"https://(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com:443")
+
+
+def _origin_label(url: Any) -> str:
+    # 주소 속 계정(user:pass@)은 떼고 서버만 봐요.
+    origin = url_origin(re.sub(r"^(https?://)[^/?#]*@", r"\1", str(url or "").strip(), flags=re.IGNORECASE))
+    return f"{origin[0]}://{origin[1]}:{origin[2]}" if origin else ""
+
+
+def key_origin(cfg: dict[str, Any], slot: str) -> str:
+    """그 키를 지금 설정으로 보내면 닿는 서버입니다."""
+    url = str(cfg.get(_KEY_URL_FIELDS[slot]) or "").strip()
+    if slot == "vertex":
+        if not url:
+            return _OFFICIAL_VERTEX
+        url = url.replace("{region}", str(cfg.get("vertex_region") or "global"))
+        if _OFFICIAL_VERTEX_RE.fullmatch(_origin_label(url)):
+            return _OFFICIAL_VERTEX
+    return _origin_label(url)
+
+
 _ADJUST_SKIP_KEYS = frozenset(
     {"api_profiles", "active_profile_id", "active_session_id", "speaker_avatars", "speaker_colors", "stickers", "tts_voice_map"}
 )
@@ -1011,6 +1093,8 @@ def describe_adjustments(patch: Any, applied: dict[str, Any]) -> list[dict[str, 
         got = applied[key]
         if isinstance(sent, (dict, list)) or isinstance(got, (dict, list)) or sent is None:
             continue
+        if sent == "":
+            continue  # 비워 둔 칸은 기본값을 쓰겠다는 뜻이에요.
         if isinstance(got, bool):
             same = _to_bool(sent, not got) == got
         elif isinstance(got, (int, float)) and not isinstance(sent, bool):
@@ -1035,6 +1119,8 @@ class ConfigStore:
         self._lock = threading.RLock()
         self._config: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         self._secrets_enc: dict[str, str] = {k: "" for k in _SECRET_FIELDS}
+        # 키를 넣을 때의 서버. 주소가 다른 서버로 바뀌면 그 키는 보관만 하고 쓰지 않아요.
+        self._key_origins: dict[str, str] = {}
         self._profiles: list[dict[str, str]] = []
         self._profile_hints: dict[str, str] = {}
         self._key_hints: dict[str, str] = {
@@ -1158,6 +1244,21 @@ class ConfigStore:
             for field in _SECRET_FIELDS:
                 val = raw.get(field, "")
                 self._secrets_enc[field] = val if isinstance(val, str) else ""
+            raw_origins = raw.get("key_origins")
+            legacy = not isinstance(raw_origins, dict)  # 3.7.4 까지의 파일에는 없어요. 지금 주소의 키로 봐요.
+            self._key_origins = {}
+            for slot in _KEY_URL_FIELDS:
+                kept = None if legacy else raw_origins.get(slot)
+                self._key_origins[slot] = kept if isinstance(kept, str) else (key_origin(self._config, slot) if legacy else "")
+            if (
+                legacy
+                and self._config["openai_tts_reuse_key"]
+                and self._config["tts_provider"] == "openai_tts"
+                and not self._secrets_enc["openai_tts_api_key_enc"]
+            ):  # 정말로 본 키를 음성에 쓰고 있던 사람만 이어 줘요.
+                self._key_origins["tts_reuse"] = key_origin(self._config, "openai_tts")
+            elif not legacy and isinstance(raw_origins.get("tts_reuse"), str):
+                self._key_origins["tts_reuse"] = raw_origins["tts_reuse"]
             # 힌트 계산 (DPAPI 복호화 실패 시 암호문 보존 + 경고)
             oa_plain = unprotect_secret(self._secrets_enc["openai_api_key_enc"])
             gm_plain = unprotect_secret(self._secrets_enc["gemini_api_key_enc"])
@@ -1272,6 +1373,7 @@ class ConfigStore:
         *,
         config: dict[str, Any] | None = None,
         secrets_enc: dict[str, str] | None = None,
+        key_origins: dict[str, str] | None = None,
     ) -> None:
         if self._unread:
             raise OSError("설정 파일을 아직 읽지 못해서 저장하지 않았어요. 저장된 설정을 다시 불러온 뒤에 바꿔 주세요.")
@@ -1301,6 +1403,7 @@ class ConfigStore:
         for field in _SECRET_FIELDS:
             if enc_src.get(field):
                 payload[field] = enc_src[field]
+        payload["key_origins"] = dict(self._key_origins if key_origins is None else key_origins)
         # 절대 평문 키 키명이 포함되지 않도록 보장
         for forbidden in (
             "openai_api_key",
@@ -1322,24 +1425,42 @@ class ConfigStore:
         with self._lock:
             return _copy_plain(self._config)
 
+    def _key_usable_locked(self, field: str) -> bool:
+        """저장된 키가 있고, 그 키를 넣을 때의 서버로 보내는지 봅니다."""
+        if not self._secrets_enc.get(field):
+            return False
+        slot = _KEY_SLOTS.get(field)
+        dest = "" if slot is None else key_origin(self._config, slot)
+        return slot is None or (bool(dest) and self._key_origins.get(slot, "") == dest)
+
+    def _usable_key_locked(self, field: str) -> str:
+        return self._unprotect_cached_locked(self._secrets_enc[field]) if self._key_usable_locked(field) else ""
+
+    def _tts_reuse_ok_locked(self) -> bool:
+        """본 연결 키를 음성 주소로 보내도 되는지. 같은 서버이거나 예전부터 그렇게 쓰던 서버만 됩니다."""
+        dest = key_origin(self._config, "openai_tts")
+        return bool(dest) and dest in (self._key_origins.get("openai"), self._key_origins.get("tts_reuse"))
+
     def to_public_dict(self) -> dict[str, Any]:
         """UI/API 응답용 공개 설정 딕셔너리(평문·암호문 키 미포함)."""
         with self._lock:
             out = _copy_plain(self._config)
             out["ended_models"] = models.ended_choices(self._config)
             out["openai_tts_models"] = [m["id"] for m in models.openai_tts_models()]
-            out["has_openai_key"] = bool(self._secrets_enc["openai_api_key_enc"])
+            out["has_openai_key"] = self._key_usable_locked("openai_api_key_enc")
             out["openai_key_hint"] = self._key_hints["openai"]
-            out["has_gemini_key"] = bool(self._secrets_enc["gemini_api_key_enc"])
+            out["has_gemini_key"] = self._key_usable_locked("gemini_api_key_enc")
             out["gemini_key_hint"] = self._key_hints["gemini"]
-            out["has_vertex_sa"] = bool(self._secrets_enc["vertex_sa_enc"])
+            out["has_vertex_sa"] = self._key_usable_locked("vertex_sa_enc")
             out["vertex_sa_email_hint"] = self._key_hints["vertex_sa_email"]
-            out["has_vertex_proxy_key"] = bool(self._secrets_enc["vertex_proxy_key_enc"])
+            out["has_vertex_proxy_key"] = self._key_usable_locked("vertex_proxy_key_enc")
             out["vertex_proxy_key_hint"] = self._key_hints["vertex_proxy"]
             out["has_elevenlabs_key"] = bool(self._secrets_enc["elevenlabs_api_key_enc"])
             out["elevenlabs_key_hint"] = self._key_hints["elevenlabs"]
-            out["has_openai_tts_key"] = bool(self._secrets_enc["openai_tts_api_key_enc"])
+            out["has_openai_tts_key"] = self._key_usable_locked("openai_tts_api_key_enc")
             out["openai_tts_key_hint"] = self._key_hints["openai_tts"]
+            # 주소가 다른 서버로 바뀌어 쓰지 않고 보관만 하는 키
+            out["held_keys"] = [name for f, name in _HELD_NAMES.items() if self._secrets_enc.get(f) and not self._key_usable_locked(f)]
             out["api_profiles"] = [self._public_profile(p) for p in self._profiles]
             out["active_profile_id"] = self._config.get("active_profile_id", "")
             return out
@@ -1354,29 +1475,29 @@ class ConfigStore:
         with self._lock:
             prov = provider or self._config["provider"]
             if prov == "gemini_native":
-                return self._unprotect_cached_locked(self._secrets_enc["gemini_api_key_enc"])
+                return self._usable_key_locked("gemini_api_key_enc")
             if prov == "vertex_sa":
                 return ""
-            return self._unprotect_cached_locked(self._secrets_enc["openai_api_key_enc"])
+            return self._usable_key_locked("openai_api_key_enc")
 
     def get_vertex_sa(self) -> dict[str, str] | None:
         """복호화된 Vertex AI 서비스 계정 객체를 메모리로만 반환합니다."""
         with self._lock:
-            enc = self._secrets_enc.get("vertex_sa_enc", "")
-            if not enc:
-                return None
-            plain = self._unprotect_cached_locked(enc)
-            if not plain:
-                return None
-            try:
-                return parse_vertex_sa_json(plain)
-            except Exception:
-                return None
+            return self._parse_sa_locked(self._usable_key_locked("vertex_sa_enc"))
+
+    @staticmethod
+    def _parse_sa_locked(plain: str) -> dict[str, str] | None:
+        if not plain:
+            return None
+        try:
+            return parse_vertex_sa_json(plain)
+        except Exception:
+            return None
 
     def get_vertex_proxy_key(self) -> str:
         """복호화된 Vertex 중계서버용 선택 키를 메모리로만 반환합니다."""
         with self._lock:
-            return self._unprotect_cached_locked(self._secrets_enc.get("vertex_proxy_key_enc", ""))
+            return self._usable_key_locked("vertex_proxy_key_enc")
 
     def get_tts_api_key(self, provider: str | None = None) -> str:
         """지정한 TTS 공급자의 복호화된 API 키를 메모리로만 반환합니다."""
@@ -1385,21 +1506,27 @@ class ConfigStore:
             if prov == "elevenlabs":
                 return self._unprotect_cached_locked(self._secrets_enc.get("elevenlabs_api_key_enc", ""))
             if prov == "openai_tts":
-                key = self._unprotect_cached_locked(self._secrets_enc.get("openai_tts_api_key_enc", ""))
+                key = self._usable_key_locked("openai_tts_api_key_enc")
                 if not key and self._config.get("openai_tts_reuse_key", True):
-                    key = self._unprotect_cached_locked(self._secrets_enc.get("openai_api_key_enc", ""))
+                    key = self.get_tts_reuse_key()
                 return key
             return ""
+
+    def get_tts_reuse_key(self) -> str:
+        """음성에 같이 쓸 본 연결 키. 음성 주소가 그 키의 서버가 아니면 빈 글입니다."""
+        with self._lock:
+            enc = self._secrets_enc.get("openai_api_key_enc", "")
+            return self._unprotect_cached_locked(enc) if enc and self._tts_reuse_ok_locked() else ""
 
     def has_credentials(self, provider: str | None = None) -> bool:
         """해당 공급자를 호출할 수 있는 자격 증명이 저장되어 있는지 확인합니다."""
         with self._lock:
             prov = provider or self._config["provider"]
             if prov == "vertex_sa":
-                return bool(self._secrets_enc.get("vertex_sa_enc"))
+                return self._key_usable_locked("vertex_sa_enc")
             if prov == "gemini_native":
-                return bool(self._secrets_enc.get("gemini_api_key_enc"))
-            return bool(self._secrets_enc.get("openai_api_key_enc")) or is_local_url(self._config.get("openai_base_url"))
+                return self._key_usable_locked("gemini_api_key_enc")
+            return self._key_usable_locked("openai_api_key_enc") or is_local_url(self._config.get("openai_base_url"))
 
     def get_all_secrets(self) -> list[str]:
         """로그 마스킹용으로 현재 등록된 시크릿 목록을 반환합니다."""
@@ -1421,7 +1548,7 @@ class ConfigStore:
                     plain = self._unprotect_cached_locked(enc)
                     if plain:
                         out.append(plain)
-            sa = self.get_vertex_sa()
+            sa = self._parse_sa_locked(self._unprotect_cached_locked(self._secrets_enc.get("vertex_sa_enc", "")))
             if sa:
                 if sa.get("private_key"):
                     out.append(sa["private_key"])
@@ -1460,7 +1587,12 @@ class ConfigStore:
                 if k in ("api_profiles", "active_profile_id", "speaker_avatars", "speaker_colors", "stickers", "active_session_id", "tts_voice_map"):
                     continue
                 if k in patch:
-                    if k in _URL_KEYS and isinstance(patch[k], str) and patch[k].strip() and not _sanitize_url(patch[k], ""):
+                    if k in _URL_KEYS and (
+                        not isinstance(patch[k], str) or (patch[k].strip() and not _origin_label(_sanitize_url(patch[k], "")))
+                    ):
+                        if any(patch.get(name) for name in _URL_KEY_INPUTS.get(k, ())):
+                            # 새 키가 전 주소의 서버로 가지 않게, 둘 다 저장하지 않아요.
+                            raise ValueError("주소 모양이 맞지 않아 키도 저장하지 않았어요. 주소를 고친 뒤 다시 저장해 주세요.")
                         # 잘못 적은 주소를 기본 주소로 바꿔 버리면 키가 엉뚱한 서버로 가므로 이전 주소를 지킵니다.
                         continue
                     merged[k] = patch[k]
@@ -1534,12 +1666,58 @@ class ConfigStore:
                     new_enc["openai_tts_api_key_enc"] = protect_secret(raw_ot)
                     new_hints["openai_tts"] = mask_key_hint(raw_ot)
 
-            self._save_locked(config=new_cfg, secrets_enc=new_enc)
+            # 새로 넣은 키만 지금 주소에 묶어요. 주소만 바뀌었으면 묶인 서버가 그대로라 키가 새 주소로 나가지 않아요.
+            new_origins = dict(self._key_origins)
+            for field, slot in _KEY_SLOTS.items():
+                if new_enc.get(field) == self._secrets_enc.get(field):
+                    continue
+                dest = key_origin(new_cfg, slot)
+                if slot == "vertex" and new_enc.get(field) and new_origins.get(slot) != dest:
+                    # 서비스 계정과 중계 키는 한 주소로 같이 나가요. 새로 넣지 않은 짝은 옛 서버의 것이라 비워요.
+                    other = "vertex_proxy_key_enc" if field == "vertex_sa_enc" else "vertex_sa_enc"
+                    if new_enc.get(other) and new_enc[other] == self._secrets_enc.get(other):
+                        raise ValueError("Vertex 주소가 다른 서버로 바뀌었어요. 서비스 계정 JSON과 중계 추가 키를 함께 다시 넣거나, 안 쓰는 쪽을 먼저 지워 주세요.")
+                new_origins[slot] = dest if new_enc.get(field) else new_origins.get(slot, "")
+                if slot == "openai":
+                    new_origins.pop("tts_reuse", None)
+
+            self._save_locked(config=new_cfg, secrets_enc=new_enc, key_origins=new_origins)
             self._config = new_cfg
             self._secrets_enc = new_enc
+            self._key_origins = new_origins
             self._key_hints = new_hints
             self._invalidate_secrets_cache_locked()
             return self.to_public_dict()
+
+    def import_config(self, raw: Any, *, with_addresses: bool = False, preview: bool = False) -> dict[str, Any]:
+        """설정 파일에서 바뀌는 칸만 적용합니다. 덮기 전 설정은 키 없는 사본으로 남깁니다.
+
+        주소 칸은 with_addresses 일 때만 바꿉니다. 돌려주는 값: known(아는 칸 수) · changed · addresses · backup · adjusted.
+        """
+        with self._lock:
+            current = self._config
+            filtered = filter_importable_config(raw)
+            changed = {k: v for k, v in filtered.items() if v != current.get(k)}
+            addresses = [{"field": k, "from": current.get(k, ""), "to": changed[k]} for k in _URL_KEYS if k in changed]
+            if not with_addresses:
+                changed = {k: v for k, v in changed.items() if k not in _URL_KEYS}
+            result: dict[str, Any] = {
+                "known": len(filtered),
+                "changed": sorted(changed),
+                "addresses": addresses,
+                "backup": "",
+                "adjusted": describe_adjustments({k: raw[k] for k in changed}, filtered),
+            }
+            if preview or not changed:
+                return result
+            if self._unread or self._load_backup_failed:
+                raise OSError("설정 파일을 아직 읽지 못해서 저장하지 않았어요. 저장된 설정을 다시 불러온 뒤에 바꿔 주세요.")
+            # 사본도 「설정 불러오기」로 그대로 되돌릴 수 있는 모양이에요. 사본을 못 남기면 덮지 않아요.
+            backup = self._path.with_name(f"config.before-import.{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json")
+            atomic_write_json(backup, export_safe_config(current))
+            self.update(changed)
+            result["backup"] = backup.name
+            return result
 
     def _apply_profile_to_active_locked(self, prof: dict[str, str]) -> None:
         prov = prof["provider"]
@@ -1552,18 +1730,20 @@ class ConfigStore:
                 self._config["openai_model"] = prof["model"]
             self._secrets_enc["openai_api_key_enc"] = prof.get("api_key_enc", "")
             self._key_hints["openai"] = self._profile_hints.get(prof["id"], "")
+            self._key_origins["openai"] = key_origin(self._config, "openai")
+            self._key_origins.pop("tts_reuse", None)
         elif prov == "gemini_native":
             self._config["gemini_base_url"] = prof["base_url"] or DEFAULT_CONFIG["gemini_base_url"]
             if prof["model"]:
                 self._config["gemini_model"] = prof["model"]
             self._secrets_enc["gemini_api_key_enc"] = prof.get("api_key_enc", "")
             self._key_hints["gemini"] = self._profile_hints.get(prof["id"], "")
+            self._key_origins["gemini"] = key_origin(self._config, "gemini")
         elif prov == "vertex_sa":
             self._config["vertex_base_url"] = prof.get("base_url", "")
             if prof["model"]:
                 self._config["vertex_model"] = prof["model"]
-            if prof["region"]:
-                self._config["vertex_region"] = prof["region"]
+            self._config["vertex_region"] = prof["region"] or DEFAULT_CONFIG["vertex_region"]
             self._config["vertex_project_id"] = prof.get("project_id", "")
             px_enc = prof.get("proxy_key_enc", "")
             sa_enc = prof.get("sa_json_enc", "")
@@ -1579,6 +1759,7 @@ class ConfigStore:
                     except Exception:
                         sa_hint = ""
             self._key_hints["vertex_sa_email"] = sa_hint
+            self._key_origins["vertex"] = key_origin(self._config, "vertex")
 
     @_transactional
     def save_profile(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1608,7 +1789,7 @@ class ConfigStore:
                     if prov_raw == "gemini_native"
                     else (self._config["vertex_base_url"] if prov_raw == "vertex_sa" else self._config["openai_base_url"])
                 )
-            bu_raw = _with_url_scheme(bu_raw)
+            bu_raw = with_url_scheme(bu_raw)
             if bu_raw and not (bu_raw.startswith("http://") or bu_raw.startswith("https://")):
                 raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
             base_url = bu_raw.rstrip("/") if bu_raw else ""
@@ -1636,6 +1817,30 @@ class ConfigStore:
             raw_sa = data.get("sa_json") if "sa_json" in data else data.get("vertex_sa_json")
             has_new_sa = raw_sa is not None and not (isinstance(raw_sa, str) and not raw_sa.strip())
 
+            # 저장된 키는 그 키를 넣은 서버의 것이에요. 다른 서버 주소의 프로필에는 담지 않아요.
+            slot = {"openai_compat": "openai", "gemini_native": "gemini", "vertex_sa": "vertex"}[prov_raw]
+            url_field = _KEY_URL_FIELDS[slot]
+
+            def _dest(url: str, region_val: str) -> str:
+                return key_origin({url_field: url or DEFAULT_CONFIG[url_field], "vertex_region": region_val}, slot)
+
+            dest = _dest(base_url, region)
+            if not dest:
+                raise ValueError("주소 모양이 맞지 않아요. 서버 이름까지 들어간 주소를 넣어 주세요.")
+            copy_active = existing is None and self._key_origins.get(slot, "") == dest
+            if existing is not None and (prov_raw != existing["provider"] or dest != _dest(existing["base_url"], existing["region"])):
+                stays = [
+                    field
+                    for field, fresh, clear in (
+                        ("api_key_enc", bool(raw_api), "clear_api_key"),
+                        ("proxy_key_enc", bool(raw_proxy), "clear_proxy_key"),
+                        ("sa_json_enc", has_new_sa, "clear_sa_json"),
+                    )
+                    if existing.get(field) and not fresh and not _to_bool(data.get(clear), False)
+                ]
+                if stays:
+                    raise ValueError("주소가 다른 서버로 바뀌었어요. 이 프로필의 키를 새 주소로 보내지 않게 멈췄어요. 새 주소의 키를 함께 넣거나 「새 이름으로」 따로 만들어 주세요.")
+
             # api_key_enc
             if _to_bool(data.get("clear_api_key"), False):
                 api_enc, api_hint = "", ""
@@ -1644,10 +1849,10 @@ class ConfigStore:
             elif existing is not None:
                 api_enc = existing.get("api_key_enc", "")
                 api_hint = self._profile_hints.get(pid, "")
-            elif prov_raw == "openai_compat":
+            elif prov_raw == "openai_compat" and copy_active:
                 api_enc = self._secrets_enc.get("openai_api_key_enc", "")
                 api_hint = self._key_hints.get("openai", "")
-            elif prov_raw == "gemini_native":
+            elif prov_raw == "gemini_native" and copy_active:
                 api_enc = self._secrets_enc.get("gemini_api_key_enc", "")
                 api_hint = self._key_hints.get("gemini", "")
             else:
@@ -1660,7 +1865,7 @@ class ConfigStore:
                 proxy_enc = protect_secret(raw_proxy)
             elif existing is not None:
                 proxy_enc = existing.get("proxy_key_enc", "")
-            elif prov_raw == "vertex_sa":
+            elif prov_raw == "vertex_sa" and copy_active:
                 proxy_enc = self._secrets_enc.get("vertex_proxy_key_enc", "")
             else:
                 proxy_enc = ""
@@ -1675,7 +1880,7 @@ class ConfigStore:
                     project_id = sa_obj["project_id"][:160]
             elif existing is not None:
                 sa_enc = existing.get("sa_json_enc", "")
-            elif prov_raw == "vertex_sa":
+            elif prov_raw == "vertex_sa" and copy_active:
                 sa_enc = self._secrets_enc.get("vertex_sa_enc", "")
             else:
                 sa_enc = ""

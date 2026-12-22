@@ -50,6 +50,8 @@ from .config import (
     get_logs_dir,
     parse_vertex_sa_json,
     resolve_cards_dir,
+    same_url_origin,
+    with_url_scheme,
 )
 from .diagnostics import run_diagnostics
 from .dock import WindowDocker
@@ -123,32 +125,6 @@ _DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _DEFAULT_ELEVENLABS_BASE = "https://api.elevenlabs.io"
 _BLOCKED_CARD_FILENAMES = frozenset({"secrets.json", "config.json"})
-
-
-def _url_origin(raw: Any) -> tuple[str, str, int] | None:
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    parsed = urllib.parse.urlsplit(s)
-    if parsed.username is not None or parsed.password is not None:
-        return None
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if scheme not in ("http", "https") or not host:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is None:
-        port = 443 if scheme == "https" else 80
-    return scheme, host, int(port)
-
-
-def _same_url_origin(a: Any, b: Any) -> bool:
-    oa = _url_origin(a)
-    ob = _url_origin(b)
-    return oa is not None and ob is not None and oa == ob
 
 
 def _official_vertex_base(region: str) -> str:
@@ -459,7 +435,7 @@ def _dpr_field(raw: Any) -> float:
 
 
 def _http_url_field(raw: Any, label: str = "base_url") -> str:
-    val = str(raw or "").strip()
+    val = with_url_scheme(str(raw or "").strip())
     if val and not val.lower().startswith(("http://", "https://")):
         raise ValueError(f"{label}은 http:// 또는 https:// 주소여야 합니다.")
     return val
@@ -711,7 +687,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             reuse_override = body.get("reuse_key")
             if isinstance(reuse_override, bool):
                 if reuse_override:
-                    raw_key = self.server.config_store.get_tts_api_key("openai_tts") or self.server.config_store.get_api_key("openai_compat")
+                    raw_key = self.server.config_store.get_tts_api_key("openai_tts") or self.server.config_store.get_tts_reuse_key()
                 elif self.server.config_store.to_public_dict().get("has_openai_tts_key"):
                     raw_key = self.server.config_store.get_tts_api_key("openai_tts")
                 return raw_key
@@ -731,7 +707,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 if prov == "openai_tts"
                 else _DEFAULT_ELEVENLABS_BASE
             )
-            allow_saved = _same_url_origin(base_url, saved_base)
+            allow_saved = same_url_origin(base_url, saved_base)
         raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
         if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
             raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
@@ -1100,19 +1076,26 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             raise ValueError("설정 파일이 올바른 JSON이 아닙니다.") from exc
         if not isinstance(obj, dict):
             raise ValueError("JSON 객체 형식이 필요합니다.")
-        filt_fn = getattr(config_mod, "filter_importable_config", None)
-        if not callable(filt_fn):
-            raise RuntimeError("설정 불러오기 기능을 사용할 수 없습니다.")
-        filtered = filt_fn(obj)
-        if not isinstance(filtered, dict):
-            filtered = {}
-        applied_keys = sorted(str(k) for k in filtered.keys())
-        adjusted: list[dict[str, Any]] = []
-        if filtered:
-            pub = self.server.config_store.update(filtered)
-            adjusted = config_mod.describe_adjustments(filtered, pub)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        preview = query.get("preview") == ["1"]
+        with_addresses = query.get("addresses") == ["1"]  # 묻지 않았으면 주소는 바꾸지 않아요.
+        res = self.server.config_store.import_config(obj, with_addresses=with_addresses, preview=preview)
+        if not res["known"]:
+            raise ValueError("이 파일에는 투위치 설정이 없어요. 「설정 내보내기」로 만든 파일인지 확인해 주세요.")
+        if res["backup"]:
             self.server.engine.on_config_updated()
-        self._send_json({"ok": True, "applied_keys": applied_keys, "adjusted": adjusted})
+        self._send_json(
+            {
+                "ok": True,
+                "preview": preview,
+                "applied_keys": res["changed"],
+                "addresses": res["addresses"],
+                "addresses_applied": with_addresses and not preview,
+                "backup": res["backup"],
+                "adjusted": res["adjusted"],
+                "held_keys": self.server.config_store.to_public_dict()["held_keys"],
+            }
+        )
 
     def _post_card_load(self) -> None:
         body = self._read_json()
@@ -1258,7 +1241,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         prov = str(body.get("provider") or cfg["provider"]).strip()
         if prov in ("openai_compat", "gemini_native", "vertex_sa"):
             cfg["provider"] = prov
-        for k in (
+        conn_fields = (
             "openai_base_url",
             "openai_model",
             "gemini_base_url",
@@ -1267,15 +1250,18 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             "vertex_region",
             "vertex_model",
             "vertex_base_url",
-        ):
+        )
+        for k in conn_fields:
             if isinstance(body.get(k), str):
                 val = body[k].strip()
+                if k.endswith("_url"):
+                    val = with_url_scheme(val)
                 if k.endswith("_url") and val and not (val.startswith("http://") or val.startswith("https://")):
                     raise ValueError(f"{k}는 http:// 또는 https:// 주소여야 합니다.")
                 if val or k in ("vertex_base_url", "vertex_project_id"):
                     cfg[k] = val
         if isinstance(body.get("base_url"), str) and body["base_url"].strip():
-            bu = body["base_url"].strip()
+            bu = with_url_scheme(body["base_url"].strip())
             if not (bu.startswith("http://") or bu.startswith("https://")):
                 raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
             if cfg["provider"] == "gemini_native":
@@ -1294,13 +1280,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 cfg["openai_model"] = md
 
         if cfg["provider"] == "vertex_sa":
-            saved_vbase = str(saved_cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
-                str(saved_cfg.get("vertex_region") or "global")
-            )
-            req_vbase = str(cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
-                str(cfg.get("vertex_region") or "global")
-            )
-            same_v_origin = _same_url_origin(req_vbase, saved_vbase)
+            req_origin = config_mod.key_origin(cfg, "vertex")  # {region} 을 채운 뒤의 서버. 공식 주소는 지역이 달라도 같은 곳이에요.
+            same_v_origin = bool(req_origin) and req_origin == config_mod.key_origin(saved_cfg, "vertex")
             raw_sa = body.get("vertex_sa_json")
             has_explicit_sa = raw_sa is not None and not (isinstance(raw_sa, str) and not raw_sa.strip())
             if has_explicit_sa:
@@ -1324,13 +1305,17 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             else:
                 saved_base = str(saved_cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
                 req_base = str(cfg.get("openai_base_url") or saved_base).strip()
-            same_origin = _same_url_origin(req_base, saved_base)
+            same_origin = same_url_origin(req_base, saved_base)
             if not raw_key:
                 if not same_origin:
                     raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 API 키를 직접 입력해 주세요.")
                 raw_key = self.server.config_store.get_api_key(cfg["provider"])
             res = llm_client.test_connection(cfg, raw_key)
-        self._send_json(res)
+        # 저장하지 않은 값으로 시험했는지 알려 줘요. 시험은 설정을 바꾸지 않아요.
+        saved = not any(body.get(f) for f in _REQ_SECRET_FIELDS) and all(
+            str(cfg.get(k) or "").rstrip("/") == str(saved_cfg.get(k) or "").rstrip("/") for k in ("provider", *conn_fields)
+        )
+        self._send_json({**res, "saved": saved})
 
     def _post_models(self) -> None:
         body = self._read_json()
@@ -1353,7 +1338,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 )
             else:
                 saved_base = str(cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
-            allow_saved = _same_url_origin(base_url, saved_base)
+            allow_saved = same_url_origin(base_url, saved_base)
         if not raw_key and prov in ("openai_compat", "gemini_native"):
             if not allow_saved:
                 raise ValueError("저장된 주소와 다른 base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")

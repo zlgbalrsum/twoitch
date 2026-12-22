@@ -646,6 +646,7 @@ class WatcherEngine:
         self._memory_summarize_epoch: int = 0
         self._gen_cancel_epoch: int = 0
         self._in_job: bool = False
+        self._job_screen: bool = False  # 지금 기다리는 답에 화면을 붙였는지
         self._job_idle_event = threading.Event()
         self._job_idle_event.set()
         self._session_epoch: int = 0
@@ -792,9 +793,16 @@ class WatcherEngine:
         self._reset_pilot_session_state_locked()
         if len(self._messages) > _MAX_STORED_MESSAGES:
             # 지난번에 보관하지 못해 방 파일에 남겨 둔 것을 이제 옮겨요. 이번에도 안 되면 그대로 들고 있어요.
-            self._trim_messages_locked()
+            self._trim_messages_locked(reopened=True)
             if len(self._messages) <= _MAX_STORED_MESSAGES:
-                self._save_active_session_locked()
+                self._save_tidied_session_locked()
+
+    def _save_tidied_session_locked(self) -> None:
+        """넘친 대화를 보관으로 옮긴 뒤의 정리 저장. 방 파일에는 이미 모두 있어 실패해도 다음 저장이 이어서 합니다."""
+        try:
+            self._save_active_session_locked()
+        except OSError as exc:
+            self._emit_repeating_notice(f"대화방 정리를 저장하지 못했어요. 다음 대화 때 다시 저장해요: {exc}", "warn")
 
     def _save_active_session_locked(
         self,
@@ -989,7 +997,7 @@ class WatcherEngine:
             self._status_text = self._pause_label or "일시정지"
         elif self._sent_count >= int(cfg.get("max_calls", 60)):
             self._status = "limit"
-            self._status_text = "호출 한도 도달"
+            self._status_text = "전송 상한에 닿았어요 — 횟수 초기화"
         elif self._pending:
             self._status = "settling"
             self._status_text = "화면 안정 대기 중"
@@ -1221,6 +1229,7 @@ class WatcherEngine:
                 "running": self._running,
                 "paused": self._paused,
                 "busy": self._busy,
+                "busy_screen": self._busy and self._job_screen,
                 "status": self._status,
                 "status_text": self._status_text,
                 "target_hwnd": self._target_hwnd,
@@ -1464,6 +1473,11 @@ class WatcherEngine:
             self._sync_watch_mode_locked(cfg, proc=proc_name)
             self._refresh_status_locked(cfg)
             self._save_active_session_locked()
+            at_limit = self._limit_reached_locked(cfg)
+            if at_limit:
+                self._warned_limit = True
+        if at_limit:
+            self.emit_notice(_LIMIT_MESSAGE, "warn")
         self.broadcast_state()
         return self.get_state()
 
@@ -1650,14 +1664,14 @@ class WatcherEngine:
         self._trim_messages_locked()
         return msg
 
-    def _trim_messages_locked(self) -> None:
+    def _trim_messages_locked(self, *, reopened: bool = False) -> None:
         """방에 담는 개수를 넘으면 오래된 대화를 보관 파일로 옮깁니다."""
         overflow = len(self._messages) - _MAX_STORED_MESSAGES
         if overflow <= 0:
             return
         dropped = self._messages[:overflow]
         try:
-            first = self._sessions.archive_messages(self._active_session_id, dropped)
+            first = self._sessions.archive_messages(self._active_session_id, dropped, skip_saved=reopened)
         except (OSError, ValueError) as exc:
             # 보관하지 못했으면 버리지 않고 들고 있다가 다음에 다시 옮겨요.
             self._emit_repeating_notice(f"오래된 대화를 보관 파일로 옮기지 못했어요: {exc}", "warn")
@@ -1730,10 +1744,15 @@ class WatcherEngine:
             except Exception:
                 self._messages, self._summarized_count = before
                 raise
-            self._trim_messages_locked()
-            self._save_active_session_locked()
+            # 여기서부터는 되돌린 것이에요. 뒤 정리가 실패해도 다시 눌러 두 번 합치지 않게 표시부터 지워요.
             self._clear_undo = ""
-            self._sessions.forget_cleared(name)
+            self._trim_messages_locked()
+            if len(self._messages) != len(merged):
+                self._save_tidied_session_locked()
+            try:
+                self._sessions.forget_cleared(name)
+            except OSError:
+                pass  # 휴지 사본이 하나 남을 뿐이에요.
         self._broadcast("messages_reload", {})
         self.broadcast_state()
         return len(old)
@@ -2488,6 +2507,9 @@ class WatcherEngine:
             with self._lock:
                 job["cancel_epoch"] = self._gen_cancel_epoch
                 job.setdefault("watch_epoch", self._watch_epoch)
+        with self._lock:
+            if not self._in_job and self._job_queue.empty():
+                self._job_screen = bool(job.get("image_jpeg"))
         try:
             self._job_queue.put_nowait(job)
             return True
@@ -4688,7 +4710,10 @@ class WatcherEngine:
 
         if not self._capture.is_window_valid(hwnd):
             with self._lock:
+                if not self._running or self._watch_epoch != watch_epoch:
+                    return  # 그사이 멈췄거나 다른 창으로 바꿨어요.
                 self._running = False
+                self._paused = False  # stop() 과 같아요. 남으면 다른 창의 대리 플레이가 막혀요.
                 self._watch_epoch += 1
                 self._forget_screens_locked()
                 self._pending = False
@@ -5008,6 +5033,7 @@ class WatcherEngine:
                 start_session_epoch = self._session_epoch
                 start_cancel_epoch = job_cancel_epoch if job_cancel_epoch is not None else self._gen_cancel_epoch
                 job_img = job.get("image_jpeg")
+                self._job_screen = bool(job_img)
                 if isinstance(job_img, (bytes, bytearray)) and job_img:
                     self._latest_send_jpeg = bytes(job_img)
                 job_session_author_note = self._session_author_note

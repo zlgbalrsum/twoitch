@@ -285,6 +285,8 @@ class SessionStore:
                     "updated_at": str(item.get("updated_at") or ""),
                 }
             )
+        # 방 파일을 지운 뒤 목록을 못 고쳤으면 목록에만 남은 방이 있어요. 보이지도 세지도 않고, 다음 저장 때 목록에서 빠져요.
+        out = [e for e in out if os.path.lexists(self._dir / f"{e['id']}.json")]
         out.sort(key=lambda x: x["updated_at"], reverse=True)
         return out[:MAX_SESSIONS]
 
@@ -301,8 +303,7 @@ class SessionStore:
     def list_sessions(self) -> list[dict[str, Any]]:
         """저장된 대화방 요약 목록을 최신순으로 반환합니다."""
         with self._lock:
-            # 방 파일을 지운 뒤 목록을 못 고쳤으면 목록에만 남은 방이 있어요. 보여 주지 않습니다.
-            return [dict(e) for e in self._read_index_locked() if os.path.lexists(self._dir / f"{e['id']}.json")]
+            return [dict(e) for e in self._read_index_locked()]
 
     def create_session(
         self,
@@ -554,11 +555,21 @@ class SessionStore:
     def _archive_path(self, sid: str) -> Path:
         return self._dir / "archive" / f"{self._session_path(sid).stem}.jsonl"
 
-    def archive_messages(self, sid: str, msgs: list[dict[str, Any]]) -> bool:
-        """방에 다 못 담는 오래된 대화를 보관 파일 끝에 덧붙입니다. 그 방의 첫 보관이면 True 입니다."""
+    def archive_messages(self, sid: str, msgs: list[dict[str, Any]], *, skip_saved: bool = False) -> bool:
+        """방에 다 못 담는 오래된 대화를 보관 파일 끝에 덧붙입니다. 그 방의 첫 보관이면 True 입니다.
+
+        skip_saved: 보관은 됐는데 방 파일을 못 줄인 채 다시 열었을 때, 보관 끝과 겹치는 앞부분은 또 적지 않습니다.
+        """
         with self._lock:
             path = self._archive_path(sid)
             first = not path.exists()
+            if skip_saved and not first:
+                mark = [(m.get("id"), m.get("role"), m.get("text")) for m in msgs]
+                tail = [(m.get("id"), m.get("role"), m.get("text")) for m in self.load_archived(sid)[-len(mark) :]]
+                same = next((n for n in range(min(len(mark), len(tail)), 0, -1) if tail[-n:] == mark[:n]), 0)
+                msgs = msgs[same:]
+                if not msgs:
+                    return False
             path.parent.mkdir(parents=True, exist_ok=True)
             data = "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in msgs).encode("utf-8")
             with path.open("a+b") as fp:

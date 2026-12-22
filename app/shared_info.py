@@ -298,17 +298,19 @@ SHARED = _json.loads(r'''{
   }
  }
 }''')
+import re as _re
+
 _ROWS = [*SHARED.get("models", []), *SHARED.get("voices", []), *SHARED.get("images", [])]
 
 
 def model_info(model_id):
-    """모델 한 줄(없으면 None)"""
-    name = str(model_id or "").strip()
-    for head in ("models/", "openai/", "google/", "anthropic/"):
-        if name.startswith(head):
-            name = name[len(head):]
-            break
-    return next((r for r in _ROWS if r["id"] == name), None)
+    """모델 한 줄(없으면 None) — 앞의 「만든 곳/」 와 뒤의 날짜, 클로드의 점 표기도 알아봐요"""
+    name = _re.sub(r"^models/", "", str(model_id or "").strip())
+    name = _re.sub(r"^(?:openai|google|vertex|anthropic|elevenlabs|minimax)/", "", name)
+    if name.startswith("claude-"):
+        name = _re.sub(r"([0-9])[.](?=[0-9])", "\\1-", name)
+    short = _re.sub(r"-(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})$", "", name)
+    return next((r for want in (name, short) for r in _ROWS if r["id"] == want), None)
 
 
 def is_ended(model_id, day=None):

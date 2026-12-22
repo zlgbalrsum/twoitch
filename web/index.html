@@ -513,7 +513,7 @@
 
               <div class="field">
                 <label class="field-label" for="extraInstruction">추가 지시</label>
-                <textarea id="extraInstruction" class="control textarea" rows="2" placeholder="예: 짧고 자연스럽게 한두 문장으로 반응해 주세요."></textarea>
+                <textarea id="extraInstruction" class="control textarea" rows="2" placeholder="예: 공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘."></textarea>
               </div>
             </div>
           </details>
@@ -1104,7 +1104,7 @@
               <div class="field">
                 <label class="field-label" for="maxCalls">1회 최대 전송 수</label>
                 <div class="input-row">
-                  <input type="number" id="maxCalls" class="control mono" min="1" max="1000" step="1" value="60">
+                  <input type="number" id="maxCalls" class="control mono" min="1" max="2000" step="1" value="60">
                   <button type="button" class="btn btn-sm" id="btnResetCount">횟수 초기화</button>
                 </div>
               </div>
@@ -1170,6 +1170,7 @@
               <div class="divider"></div>
 
               <div class="btn-row">
+                <button type="button" class="btn btn-sm flex-1" id="btnUndoClear" hidden>비운 대화 되돌리기</button>
                 <button type="button" class="btn btn-sm flex-1" id="btnClearChat">대화 비우기</button>
                 <button type="button" class="btn btn-sm flex-1" id="btnSaveLog">로그 저장 (.md)</button>
               </div>
@@ -1421,7 +1422,7 @@
             <div class="typing-row" id="typingRow" hidden>
               <div class="typing-bubble">
                 <span class="typing-dots dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span class="typing-text">화면 보는 중</span>
+                <span class="typing-text" id="typingText">답 쓰는 중</span>
                 <button type="button" class="btn btn-ghost btn-xs typing-cancel-btn" id="btnCancelGen" title="현재 응답 생성 취소">취소</button>
               </div>
             </div>

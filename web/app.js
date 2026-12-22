@@ -95,6 +95,8 @@
   const CHAT_INPUT_PLACEHOLDER_PENDING = "확인 대기 중인 동작이 있어요 · 대답하거나 위 버튼으로 진행하세요...";
   const SSE_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000];
   const MSG_DELETE_CONFIRM_MS = 3000;
+  const SERVER_GONE_MS = 6000;
+  const SERVER_GONE_TEXT = "투위치가 꺼졌어요. run.bat 을 다시 실행해 주세요.";
   const MSG_EDIT_MAX = 12000;
   const TTS_CACHE_CLEAR_CONFIRM_MS = 3000;
   const CONFIG_IMPORT_MAX_BYTES = 256 * 1024;
@@ -426,6 +428,7 @@
     reasoningEffort: $("reasoningEffort"),
     btnSaveAuto: $("btnSaveAuto"),
     btnClearChat: $("btnClearChat"),
+    btnUndoClear: $("btnUndoClear"),
     btnSaveLog: $("btnSaveLog"),
     btnExportConfig: $("btnExportConfig"),
     btnImportConfig: $("btnImportConfig"),
@@ -495,6 +498,7 @@
     chatScroll: $("chatScroll"),
     chatList: $("chatList"),
     typingRow: $("typingRow"),
+    typingText: $("typingText"),
     btnCancelGen: $("btnCancelGen"),
     btnScrollBottom: $("btnScrollBottom"),
     composerForm: $("composerForm"),
@@ -737,6 +741,9 @@
     autoFollow: true,
     sse: null,
     sseDisconnected: false,
+    serverGone: false,
+    serverGoneTimer: null,
+    heldKeys: null,
     sseRetryMs: 1000,
     sseRetryAttempt: 0,
     sseRetryTimer: null,
@@ -811,6 +818,10 @@
   function formatError(err) {
     if (!err) return "알 수 없는 오류가 발생했습니다.";
     if (typeof err === "string") return err;
+    // 서버에 닿지 못했을 때 브라우저가 내는 영어 오류예요.
+    if (err instanceof TypeError && /failed to fetch|networkerror|load failed|network error/i.test(String(err.message || ""))) {
+      return SERVER_GONE_TEXT;
+    }
     return err.message || "요청 처리에 실패했습니다.";
   }
 
@@ -842,21 +853,23 @@
   }
 
   // 되돌리기 어려운 단추는 두 번 눌러야 실행돼요. 처음 누르면 글자만 바뀌고, 잠시 뒤 원래대로 돌아가요.
+  function cancelConfirm(btn) {
+    if (!btn || !btn._confirmTimer) return;
+    window.clearTimeout(btn._confirmTimer);
+    btn._confirmTimer = null;
+    btn.textContent = btn._confirmLabel;
+    btn.classList.remove("is-confirming");
+  }
+
   function confirmTwice(btn, question) {
-    const reset = () => {
-      window.clearTimeout(btn._confirmTimer);
-      btn._confirmTimer = null;
-      btn.textContent = btn._confirmLabel;
-      btn.classList.remove("is-confirming");
-    };
     if (btn._confirmTimer) {
-      reset();
+      cancelConfirm(btn);
       return true;
     }
     btn._confirmLabel = btn.textContent;
     btn.textContent = question;
     btn.classList.add("is-confirming");
-    btn._confirmTimer = window.setTimeout(reset, MSG_DELETE_CONFIRM_MS);
+    btn._confirmTimer = window.setTimeout(() => cancelConfirm(btn), MSG_DELETE_CONFIRM_MS);
     return false;
   }
 
@@ -2101,6 +2114,7 @@
 
   function syncTopStatusPill() {
     if (!el.statusPill || !el.statusText) return;
+    el.statusPill.title = "";
     if (state.quitting) {
       el.statusPill.dataset.status = "idle";
       el.statusText.textContent = "종료했어요";
@@ -2108,7 +2122,8 @@
     }
     if (state.sseDisconnected) {
       el.statusPill.dataset.status = "disconnected";
-      el.statusText.textContent = "서버 재연결 중...";
+      el.statusText.textContent = state.serverGone ? "꺼졌어요 — run.bat 을 다시 실행해 주세요" : "서버 재연결 중...";
+      if (state.serverGone) el.statusPill.title = SERVER_GONE_TEXT;
       return;
     }
     const p = state.pilot || {};
@@ -2131,6 +2146,10 @@
     } else if (isTts) {
       el.statusPill.dataset.status = "watching";
       el.statusText.textContent = "음성 재생 중";
+    } else if (state.status === "limit") {
+      el.statusPill.dataset.status = "paused";
+      el.statusText.textContent = state.statusText || "전송 상한에 닿았어요 — 횟수 초기화";
+      el.statusPill.title = el.statusText.textContent;
     } else if (state.running && state.cooldownRemainingSec > 0) {
       el.statusPill.dataset.status = "cooldown";
       el.statusText.textContent = `쿨다운 대기 (${Math.ceil(state.cooldownRemainingSec)}s)`;
@@ -2156,7 +2175,7 @@
 
   function applyState(data) {
     if (!data || typeof data !== "object") return;
-    state.sseDisconnected = false;
+    noteServerBack();
     const wasRunning = state.running;
     if (typeof data.running === "boolean") state.running = data.running;
     if (wasRunning && !state.running) scheduleDockUpdate(500); // 게임이 꺼져 멈춘 것이면 극장 안내도 맞춰요
@@ -2209,6 +2228,9 @@
 
     const wasBusyHidden = el.typingRow.hidden;
     el.typingRow.hidden = !state.busy;
+    if (el.typingText) {
+      el.typingText.textContent = data.busy_screen ? "화면 보는 중" : "답 쓰는 중";
+    }
     if (!state.busy) {
       state.cancellingGen = false;
     }
@@ -2473,22 +2495,33 @@
 
   function syncProviderView() {
     const provider = getRadioValue("provider", "openai_compat");
+    if (el.btnClearKey.dataset.provider !== provider) cancelConfirm(el.btnClearKey); // 같은 단추가 다른 키를 지우게 돼요.
+    el.btnClearKey.dataset.provider = provider;
     el.providerOpenai.hidden = provider !== "openai_compat";
     el.providerGemini.hidden = provider !== "gemini_native";
     el.providerVertex.hidden = provider !== "vertex_sa";
     el.clearKeyRow.hidden = provider === "vertex_sa";
   }
 
+  // 서버가 바뀐 주소의 키는 보관만 하고 보내지 않아요. 처음 그렇게 됐을 때 한 번 알려요.
+  function noteHeldKeys(list) {
+    if (!Array.isArray(list)) return;
+    const fresh = state.heldKeys !== null && list.some((slot) => !state.heldKeys.includes(slot));
+    state.heldKeys = list.map(String);
+    if (fresh) {
+      showToast("주소가 다른 서버로 바뀌어 저장된 키는 보내지 않아요. 키가 필요한 서버면 새 키를 넣어 주세요. 원래 주소로 돌리면 전 키를 다시 써요.", "warn");
+    }
+  }
+
+  function secretPlaceholder(slot, has, hint, empty) {
+    if (has) return `저장됨 (${hint || "등록됨"}) — 바꿀 때만 입력`;
+    return (state.heldKeys || []).includes(slot) ? "주소가 바뀌었어요 — 새 주소의 키를 입력하세요" : empty;
+  }
+
   function updateSecretHints() {
-    el.openaiApiKey.placeholder = state.hasOpenaiKey
-      ? `저장됨 (${state.openaiKeyHint || "등록됨"}) — 바꿀 때만 입력`
-      : "키를 입력하세요";
-    el.geminiApiKey.placeholder = state.hasGeminiKey
-      ? `저장됨 (${state.geminiKeyHint || "등록됨"}) — 바꿀 때만 입력`
-      : "키를 입력하세요";
-    el.vertexProxyKey.placeholder = state.hasVertexProxyKey
-      ? `저장됨 (${state.vertexProxyKeyHint || "등록됨"}) — 바꿀 때만 입력`
-      : "필요할 때만 입력";
+    el.openaiApiKey.placeholder = secretPlaceholder("openai", state.hasOpenaiKey, state.openaiKeyHint, "키를 입력하세요");
+    el.geminiApiKey.placeholder = secretPlaceholder("gemini", state.hasGeminiKey, state.geminiKeyHint, "키를 입력하세요");
+    el.vertexProxyKey.placeholder = secretPlaceholder("vertex_proxy", state.hasVertexProxyKey, state.vertexProxyKeyHint, "필요할 때만 입력");
 
     if (state.pendingVertexSaJson) {
       el.vertexSaStatus.className = "hint mono is-warn";
@@ -2500,7 +2533,9 @@
         : "저장됨 (서비스 계정 JSON 등록됨)";
     } else {
       el.vertexSaStatus.className = "hint mono";
-      el.vertexSaStatus.textContent = "등록된 JSON 없음";
+      el.vertexSaStatus.textContent = (state.heldKeys || []).includes("vertex_sa")
+        ? "주소가 바뀌어 저장된 JSON을 쓰지 않아요 — 다시 넣어 주세요"
+        : "등록된 JSON 없음";
     }
   }
 
@@ -2568,6 +2603,7 @@
     }
     showEndedModels(cfg.ended_models);
 
+    noteHeldKeys(cfg.held_keys);
     if (cfg.has_openai_key !== undefined) state.hasOpenaiKey = Boolean(cfg.has_openai_key);
     if (cfg.openai_key_hint !== undefined) state.openaiKeyHint = String(cfg.openai_key_hint || "");
     if (cfg.has_gemini_key !== undefined) state.hasGeminiKey = Boolean(cfg.has_gemini_key);
@@ -2776,10 +2812,55 @@
     }
   }
 
+  const ADJUST_LABELS = {
+    max_calls: "전송 상한",
+    max_tokens: "최대 출력 토큰",
+    max_history: "기억할 대화 수",
+    max_width: "전송 가로 크기",
+    cooldown_sec: "쿨다운",
+    threshold: "변화 감도",
+    stability_sec: "안정 시간",
+    temperature: "온도",
+    top_p: "Top P",
+    memory_interval: "요약 주기",
+    pilot_interval_sec: "대리 플레이 간격",
+    pilot_max_actions: "대리 플레이 최대 횟수",
+    openai_base_url: "OpenAI 호환 주소",
+    gemini_base_url: "Gemini 주소",
+    vertex_base_url: "Vertex 중계 주소",
+    openai_tts_base_url: "OpenAI TTS 주소",
+    voicevox_base_url: "VOICEVOX 주소",
+  };
+
+  // 서버가 넣은 값과 다르게 저장했으면 말없이 바꾸지 않고 알려요.
+  function showAdjusted(res) {
+    const list = res && Array.isArray(res.adjusted) ? res.adjusted : [];
+    const parts = [];
+    for (const item of list) {
+      const label = ADJUST_LABELS[item && item.field];
+      if (!label) continue;
+      if (String(item.field).endsWith("_url")) parts.push(`${label}는 주소 모양이 아니라 그대로 뒀어요`);
+      else parts.push(`${label}: ${item.requested} → ${item.applied}`);
+    }
+    if (parts.length > 0) showToast(`넣은 값 일부를 쓸 수 있는 범위로 맞췄어요. ${parts.join(" · ")}`, "warn");
+  }
+
+  // 화면에서 먼저 맞춘 값도 서버 알림과 같은 말로 알려요.
+  function noteClamped(field, typed, applied) {
+    const text = String(typed ?? "").trim();
+    if (!text || (applied !== null && Math.abs(Number(text) - Number(applied)) < 0.0051)) return; // 소수 둘째 자리 반올림은 넘겨요.
+    showAdjusted({ adjusted: [{ field, requested: text, applied: applied === null ? "비움" : applied }] });
+  }
+
+  function intOr(raw, fallback) {
+    const n = parseInt(raw, 10);
+    return Number.isNaN(n) ? fallback : n;
+  }
+
   function buildConfigPayload(extra = {}) {
     const provider = getRadioValue("provider", "openai_compat");
-    const maxCallsNum = Math.max(1, Math.min(2000, parseInt(el.maxCalls.value, 10) || 60));
-    const maxTokensNum = Math.max(64, Math.min(32768, parseInt(el.maxTokens.value, 10) || 4096));
+    const maxCallsNum = intOr(el.maxCalls.value, 60); // 범위는 서버가 맞추고 알려 줘요.
+    const maxTokensNum = intOr(el.maxTokens.value, 4096);
     const reasoningVal = el.reasoningEffort ? String(el.reasoningEffort.value || "") : "";
     const payload = {
       provider,
@@ -2876,6 +2957,7 @@
       if (updated && typeof updated === "object") applyConfig(updated);
       else updateSecretHints();
       if (toastMsg) showToast(toastMsg, "ok");
+      showAdjusted(updated);
       return true;
     } catch (err) {
       showToast(`설정 저장 실패: ${formatError(err)}`, "err");
@@ -2885,7 +2967,7 @@
 
   async function clearActiveKey() {
     const provider = getRadioValue("provider", "openai_compat");
-    if (provider === "vertex_sa") return;
+    if (provider === "vertex_sa" || !confirmTwice(el.btnClearKey, "한 번 더 누르면 지워져요")) return;
     const isGemini = provider === "gemini_native";
     const extra = isGemini ? { clear_gemini_key: true } : { clear_openai_key: true };
     const label = isGemini ? "Gemini 공식" : "OpenAI 호환";
@@ -2939,6 +3021,7 @@
   }
 
   async function clearVertexSa() {
+    if (!confirmTwice(el.btnClearVertexSa, "한 번 더 누르면 지워져요")) return;
     state.pendingVertexSaJson = "";
     state.pendingVertexSaName = "";
     el.vertexSaFile.value = "";
@@ -2952,6 +3035,7 @@
   }
 
   async function clearVertexProxyKey() {
+    if (!confirmTwice(el.btnClearVertexProxyKey, "한 번 더 누르면 지워져요")) return;
     el.vertexProxyKey.value = "";
     const ok = await savePartialConfig({ clear_vertex_proxy_key: true }, "중계 추가 키를 삭제했습니다.");
     if (ok) {
@@ -4657,9 +4741,7 @@
         : "키를 입력하세요";
     }
     if (el.openaiTtsApiKey) {
-      el.openaiTtsApiKey.placeholder = state.hasOpenaiTtsKey
-        ? `저장됨 (${state.openaiTtsKeyHint || "등록됨"}) — 바꿀 때만 입력`
-        : "키를 입력하세요";
+      el.openaiTtsApiKey.placeholder = secretPlaceholder("openai_tts", state.hasOpenaiTtsKey, state.openaiTtsKeyHint, "키를 입력하세요");
     }
   }
 
@@ -4745,6 +4827,7 @@
     if (cfg.tts_voice_map && typeof cfg.tts_voice_map === "object" && !Array.isArray(cfg.tts_voice_map)) {
       state.ttsVoiceMap = { ...cfg.tts_voice_map };
     }
+    noteHeldKeys(cfg.held_keys);
     if (cfg.has_elevenlabs_key !== undefined) state.hasElevenKey = Boolean(cfg.has_elevenlabs_key);
     if (cfg.elevenlabs_key_hint !== undefined) state.elevenKeyHint = String(cfg.elevenlabs_key_hint || "");
     if (cfg.has_openai_tts_key !== undefined) state.hasOpenaiTtsKey = Boolean(cfg.has_openai_tts_key);
@@ -4852,6 +4935,7 @@
       if (el.openaiTtsApiKey) el.openaiTtsApiKey.value = "";
       if (updated && typeof updated === "object") applyTtsConfig(updated);
       if (toastMsg) showToast(toastMsg, "ok");
+      showAdjusted(updated);
     } catch (err) {
       showToast(`TTS 설정 저장 실패: ${formatError(err)}`, "err");
       return false;
@@ -7128,6 +7212,7 @@
     if (el.pilotInterval) {
       el.pilotInterval.addEventListener("change", () => {
         state.pilotIntervalSec = clampPilotInt(el.pilotInterval.value, 3, 30, 5);
+        noteClamped("pilot_interval_sec", el.pilotInterval.value, state.pilotIntervalSec);
         el.pilotInterval.value = String(state.pilotIntervalSec);
         savePartialConfig({ pilot_interval_sec: state.pilotIntervalSec }, null);
       });
@@ -7135,6 +7220,7 @@
     if (el.pilotMaxActions) {
       el.pilotMaxActions.addEventListener("change", () => {
         state.pilotMaxActions = clampPilotInt(el.pilotMaxActions.value, 1, 200, 30);
+        noteClamped("pilot_max_actions", el.pilotMaxActions.value, state.pilotMaxActions);
         el.pilotMaxActions.value = String(state.pilotMaxActions);
         if (state.pilot) state.pilot.max_actions = state.pilotMaxActions;
         renderPilotUi();
@@ -7769,8 +7855,10 @@
 
   async function savePartialConfig(patch, okMsg) {
     try {
-      await apiFetch("/api/config", { method: "POST", body: patch });
+      const updated = await apiFetch("/api/config", { method: "POST", body: patch });
       if (okMsg) showToast(okMsg, "ok");
+      showAdjusted(updated);
+      noteHeldKeys(updated && updated.held_keys);
       return true;
     } catch (err) {
       showToast(`설정 저장 실패: ${formatError(err)}`, "err");
@@ -7813,25 +7901,42 @@
     }
   }
 
+  // 칸에 적힌 값 그대로 시험해요. 저장은 「설정 저장」만 해요.
+  function buildTestBody() {
+    const body = {
+      provider: getRadioValue("provider", "openai_compat"),
+      openai_base_url: el.openaiBaseUrl.value.trim() || OPENAI_PRESETS.openai.baseUrl,
+      openai_model: el.openaiModel.value.trim(),
+      gemini_base_url: el.geminiBaseUrl.value.trim() || DEFAULT_GEMINI_BASE,
+      gemini_model: el.geminiModel.value.trim(),
+      vertex_project_id: el.vertexProjectId.value.trim(),
+      vertex_region: el.vertexRegion.value.trim() || DEFAULT_VERTEX_REGION,
+      vertex_model: el.vertexModel.value.trim() || DEFAULT_VERTEX_MODEL,
+      vertex_base_url: el.vertexBaseUrl.value.trim(),
+    };
+    if (body.provider === "gemini_native") body.gemini_api_key = el.geminiApiKey.value.trim();
+    else if (body.provider === "openai_compat") body.openai_api_key = el.openaiApiKey.value.trim();
+    else {
+      body.vertex_proxy_key = el.vertexProxyKey.value.trim();
+      body.vertex_sa_json = state.pendingVertexSaJson || "";
+    }
+    return body;
+  }
+
   async function testConnection() {
     el.btnTestConn.disabled = true;
     el.testResult.hidden = false;
     el.testResult.className = "inline-result";
-    el.testResult.textContent = "설정을 저장하고 연결을 확인하는 중...";
+    el.testResult.textContent = "연결을 확인하는 중...";
     try {
-      const saved = await saveConfig({}, null);
-      if (!saved) {
-        el.testResult.className = "inline-result is-err";
-        el.testResult.textContent = "설정 저장에 실패해 테스트를 중단했습니다.";
-        return;
-      }
-      const res = await apiFetch("/api/test-connection", { method: "POST" });
+      const res = await apiFetch("/api/test-connection", { method: "POST", body: buildTestBody() });
       if (res && res.ok) {
         const ms = res.latency_ms !== undefined ? ` (${Math.round(Number(res.latency_ms))}ms)` : "";
         const reply = res.reply ? ` — ${String(res.reply).slice(0, 80)}` : "";
         el.testResult.className = "inline-result is-ok";
-        el.testResult.textContent = `연결 성공${ms}${reply}`;
-        showToast(`API 연결 성공${ms}`, "ok");
+        const unsaved = res.saved === false ? " 아직 저장 전이에요 — 「설정 저장」을 눌러야 적용돼요." : "";
+        el.testResult.textContent = `연결 성공${ms}${reply}${unsaved}`;
+        showToast(`API 연결 성공${ms}.${unsaved}`, unsaved ? "warn" : "ok");
       } else {
         const msg = (res && res.error) || "응답을 받지 못했습니다.";
         el.testResult.className = "inline-result is-err";
@@ -9487,33 +9592,39 @@
     await dispatchChatText(text, existing);
   }
 
-  // 비운 직후 빈 방에서는 같은 단추가 「되돌리기」가 돼요.
+  // 서버가 되돌릴 수 있다고 하는 동안은 새 말을 해도 「되돌리기」를 계속 보여 줘요.
   function syncClearButton() {
-    if (!el.btnClearChat || el.btnClearChat._confirmTimer) return;
-    const undo = state.canUndoClear && el.chatList.children.length === 0;
-    el.btnClearChat.dataset.undo = undo ? "1" : "";
-    el.btnClearChat.textContent = undo ? "비운 대화 되돌리기" : "대화 비우기";
+    if (!el.btnClearChat || !el.btnUndoClear) return;
+    el.btnUndoClear.hidden = !state.canUndoClear;
+    el.btnClearChat.hidden = state.canUndoClear && el.chatList.children.length === 0;
+  }
+
+  async function undoClearChat() {
+    el.btnUndoClear.disabled = true;
+    try {
+      const res = await apiFetch("/api/chat/undo-clear", { method: "POST" });
+      state.canUndoClear = false;
+      await loadMessages();
+      showToast(`대화 ${res.restored}개를 되돌렸어요.`, "ok");
+    } catch (err) {
+      showToast(`대화 되돌리기 실패: ${formatError(err)}`, "err");
+    } finally {
+      el.btnUndoClear.disabled = false;
+      syncClearButton();
+    }
   }
 
   async function clearChat() {
-    const undo = el.btnClearChat.dataset.undo === "1";
-    if (!undo && !confirmTwice(el.btnClearChat, "이 방 대화를 비울까요?")) return;
+    if (!confirmTwice(el.btnClearChat, "이 방 대화를 비울까요?")) return;
     el.btnClearChat.disabled = true;
     try {
-      if (undo) {
-        const res = await apiFetch("/api/chat/undo-clear", { method: "POST" });
-        state.canUndoClear = false;
-        await loadMessages();
-        showToast(`대화 ${res.restored}개를 되돌렸어요.`, "ok");
-        return;
-      }
       const cleared = await apiFetch("/api/chat/clear", { method: "POST" });
       state.canUndoClear = Boolean(cleared && cleared.can_undo_clear);
       stopTts();
       clearMessageList();
-      showToast("대화를 비웠어요. 같은 단추를 누르면 되돌릴 수 있어요.");
+      showToast("대화를 비웠어요. 「비운 대화 되돌리기」를 누르면 되돌릴 수 있어요.");
     } catch (err) {
-      showToast(`${undo ? "대화 되돌리기" : "대화 비우기"} 실패: ${formatError(err)}`, "err");
+      showToast(`대화 비우기 실패: ${formatError(err)}`, "err");
     } finally {
       el.btnClearChat.disabled = false;
       syncClearButton();
@@ -9631,14 +9742,23 @@
         showToast("설정 JSON 형식이 올바르지 않아요.", "err");
         return;
       }
-      const res = await apiFetch("/api/config/import", { method: "POST", body: parsed });
-      if (res && res.ok === false) {
-        throw new Error(res.error || "설정을 불러오지 못했어요.");
+      // 먼저 무엇이 바뀌는지만 물어보고, 덮는 것은 확인한 뒤에 해요.
+      const plan = await apiFetch("/api/config/import?preview=1", { method: "POST", body: parsed });
+      const count = plan.applied_keys.length;
+      if (count > 0 && !window.confirm(`설정 ${count}개가 이 파일의 값으로 바뀌어요. 지금 설정은 사본으로 남겨 둬요.\n불러올까요?`)) return;
+      const lines = plan.addresses.map((a) => `${ADJUST_LABELS[a.field] || a.field}: ${a.from || "공식 주소"} → ${a.to || "공식 주소"}`);
+      const withAddresses = lines.length > 0 && window.confirm(
+        `이 파일은 AI 서버 주소도 바꿔요. 아는 주소일 때만 바꾸세요. 화면과 대화가 그 서버로 가요(저장된 키는 보내지 않아요).\n\n${lines.join("\n")}\n\n주소도 바꿀까요? 「취소」를 누르면 주소는 그대로 둬요.`
+      );
+      if (count === 0 && !withAddresses) {
+        showToast(lines.length > 0 ? "주소는 바꾸지 않았어요." : "지금 설정과 같아서 바꿀 것이 없어요.", "info");
+        return;
       }
-      const applied = Array.isArray(res && res.applied_keys) ? res.applied_keys.length : 0;
+      const res = await apiFetch(`/api/config/import${withAddresses ? "?addresses=1" : ""}`, { method: "POST", body: parsed });
       await loadConfig({ forceControls: true });
       await syncState();
-      showToast(`설정 ${applied}개 항목을 불러왔어요.`, "ok");
+      showToast(`설정 ${res.applied_keys.length}개를 불러왔어요. 전 설정은 %LOCALAPPDATA%\\game-buddy 폴더의 ${res.backup} 에 있어요. 되돌리려면 그 파일을 「설정 불러오기」 하세요.`, "ok");
+      showAdjusted(res);
     } catch (err) {
       showToast(`설정 불러오기 실패: ${formatError(err)}`, "err");
     }
@@ -9652,6 +9772,29 @@
     } catch {
       return raw;
     }
+  }
+
+  function noteServerLost() {
+    state.sseDisconnected = true;
+    if (!state.serverGone && !state.serverGoneTimer) {
+      state.serverGoneTimer = window.setTimeout(() => {
+        state.serverGoneTimer = null;
+        if (!state.sseDisconnected || state.quitting) return;
+        state.serverGone = true;
+        syncTopStatusPill();
+        showToast(SERVER_GONE_TEXT, "err");
+      }, SERVER_GONE_MS);
+    }
+    syncTopStatusPill();
+  }
+
+  function noteServerBack() {
+    window.clearTimeout(state.serverGoneTimer);
+    state.serverGoneTimer = null;
+    if (!state.sseDisconnected) return;
+    state.sseDisconnected = false;
+    state.serverGone = false;
+    syncTopStatusPill();
   }
 
   function scheduleSseReconnect() {
@@ -9688,7 +9831,7 @@
     es.onopen = () => {
       state.sseRetryAttempt = 0;
       state.sseRetryMs = SSE_BACKOFF_STEPS_MS[0];
-      state.sseDisconnected = false;
+      noteServerBack();
       if (isReconnect) {
         clearMessageDrafts();
         syncState();
@@ -9773,8 +9916,7 @@
       es.close();
       if (state.quitting) return;
       state.sse = null;
-      state.sseDisconnected = true;
-      syncTopStatusPill();
+      noteServerLost();
       scheduleSseReconnect();
     };
   }
@@ -9942,12 +10084,14 @@
     if (el.btnSaveElevenKey) el.btnSaveElevenKey.addEventListener("click", () => saveTtsConfig({}, "ElevenLabs 키를 저장했어요."));
     if (el.btnClearElevenKey) {
       el.btnClearElevenKey.addEventListener("click", () => {
+        if (!confirmTwice(el.btnClearElevenKey, "한 번 더 누르면 지워져요")) return;
         if (el.elevenApiKey) el.elevenApiKey.value = "";
         saveTtsConfig({ clear_elevenlabs_key: true }, "ElevenLabs 키를 삭제했어요.");
       });
     }
     if (el.btnClearOpenaiTtsKey) {
       el.btnClearOpenaiTtsKey.addEventListener("click", () => {
+        if (!confirmTwice(el.btnClearOpenaiTtsKey, "한 번 더 누르면 지워져요")) return;
         if (el.openaiTtsApiKey) el.openaiTtsApiKey.value = "";
         saveTtsConfig({ clear_openai_tts_key: true }, "OpenAI TTS 별도 키를 삭제했어요.");
       });
@@ -10048,6 +10192,7 @@
     if (el.memoryInterval) {
       el.memoryInterval.addEventListener("change", () => {
         const val = clampMemoryInterval(el.memoryInterval.value);
+        noteClamped("memory_interval", el.memoryInterval.value, val);
         el.memoryInterval.value = String(val);
         savePartialConfig({ memory_interval: val }, "요약 주기를 저장했어요.");
       });
@@ -10106,6 +10251,7 @@
       });
       const commitTemp = () => {
         const t = clampTemperature(el.tempInput.value);
+        noteClamped("temperature", el.tempInput.value, t);
         el.tempInput.value = String(t);
         el.tempRange.value = String(t);
         savePartialConfig({ temperature: t }, null);
@@ -10115,6 +10261,7 @@
     if (el.topPInput) {
       el.topPInput.addEventListener("change", () => {
         const tp = parseTopP(el.topPInput.value.trim());
+        noteClamped("top_p", el.topPInput.value, tp);
         el.topPInput.value = tp === null ? "" : String(tp);
         savePartialConfig({ top_p: tp }, null);
       });
@@ -10426,7 +10573,11 @@
       btn.addEventListener("click", () => applyAuthorNotePreset(btn.dataset.notePreset || ""));
     });
     if (el.btnSaveAuthorNote) el.btnSaveAuthorNote.addEventListener("click", () => saveAuthorNote());
-    if (el.btnClearAuthorNote) el.btnClearAuthorNote.addEventListener("click", () => saveAuthorNote(""));
+    if (el.btnClearAuthorNote) {
+      el.btnClearAuthorNote.addEventListener("click", () => {
+        if (confirmTwice(el.btnClearAuthorNote, "한 번 더 누르면 비워져요")) saveAuthorNote("");
+      });
+    }
     if (el.btnMismatchNewSession) {
       el.btnMismatchNewSession.addEventListener("click", async () => {
         const prevId = state.activeSessionId;
@@ -10608,6 +10759,7 @@
     });
 
     el.btnClearChat.addEventListener("click", clearChat);
+    if (el.btnUndoClear) el.btnUndoClear.addEventListener("click", undoClearChat);
     el.btnSaveLog.addEventListener("click", saveChatLog);
     if (el.btnExportConfig) {
       el.btnExportConfig.addEventListener("click", () => {

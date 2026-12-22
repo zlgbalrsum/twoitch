@@ -10,26 +10,12 @@ import struct
 from typing import Any
 import zlib
 
+from .config import LEGACY_DEFAULT_USER_NOTE
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SUPPORTED_CARD_EXTS = {".png", ".json", ".txt", ".md"}
 MAX_CARD_BYTES = 30 * 1024 * 1024
 _EMPTY_CARD_WARNING = "읽어 들인 캐릭터 설명이나 항목이 없습니다. 파일 형식을 확인해 주세요."
-_FALLBACK_DEFAULT_USER_NOTE = "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마."
-
-
-def _get_default_user_note() -> str:
-    try:
-        from . import config as _cfg_mod
-
-        val = getattr(_cfg_mod, "DEFAULT_USER_NOTE", None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-        dc = getattr(_cfg_mod, "DEFAULT_CONFIG", None)
-        if isinstance(dc, dict) and isinstance(dc.get("user_note"), str):
-            return dc["user_note"].strip()
-    except Exception:
-        pass
-    return _FALLBACK_DEFAULT_USER_NOTE
 
 _WORLD_TAG_RE = re.compile(
     r"\[(?:설정|tmi|비하인드|고함|세계관|세계|규칙|시스템|로어|메모|참고|안내|요약|용어|lore|world|system|note|rule|rules|meta|ooc|guide|behind)\]",
@@ -720,7 +706,7 @@ def _build_system_prompt_with_stats(
             )
 
     raw_user_note = str(user_note or "").strip()
-    if effective_watch_mode in ("video", "general") and raw_user_note == _get_default_user_note():
+    if effective_watch_mode in ("video", "general") and raw_user_note == LEGACY_DEFAULT_USER_NOTE:
         raw_user_note = ""
     if raw_user_note:
         note_label = "Player preference note" if effective_watch_mode == "game" else "User preference note"

@@ -268,19 +268,32 @@ def iter_cancellable(source: Any, resp: Any, cancel_fn: Callable[[], bool] | Non
 # --- 사람이 읽을 오류 설명 ---
 _MODEL_MISSING_RE = re.compile(r"model|모델", re.IGNORECASE)
 _QUOTA_RE = re.compile(r"quota|billing|credit|insufficient|balance|payment", re.IGNORECASE)
+# 다시 물어도 풀리지 않는 잔액 부족. 「quota」 낱말만으로는 분당 한도(제미나이)와 가려지지 않아 확실한 표시만 봐요.
+_OUT_OF_CREDIT_RE = re.compile(
+    r"insufficient[\s_-]*(?:quota|balance|credits?|funds)|billing_hard_limit|billing_not_active|credit balance is too low|out of credits?",
+    re.IGNORECASE,
+)
+OUT_OF_CREDIT_MESSAGE = "잔액이 떨어졌어요. 공급자 페이지에서 충전해 주세요."
 _KEY_RE = re.compile(r"api[\s_-]*key|credential|unauthenticated|unauthorized", re.IGNORECASE)
 _CONTEXT_RE = re.compile(r"context|too\s+(?:long|large|many)|maximum.*token|token.*(?:limit|exceed)|at most", re.IGNORECASE)
 _IMAGE_RE = re.compile(r"image|vision|multimodal|image_url", re.IGNORECASE)
 
 
+def is_out_of_credit(status: int, body: str) -> bool:
+    """잔액이 없어 거절된 답인지 봅니다. body 는 오류 본문 전체입니다."""
+    return status == 402 or (status in (400, 403, 429) and bool(_OUT_OF_CREDIT_RE.search(str(body or "")[:4000])))
+
+
 def describe_http_error(status: int, detail: str = "") -> str:
     """HTTP 상태와 서버가 준 말을 보고 무엇을 하면 되는지 한 문장으로 알려 줍니다."""
     d = str(detail or "")
+    if is_out_of_credit(status, d):
+        return OUT_OF_CREDIT_MESSAGE
     if status in (400, 403) and _KEY_RE.search(d) and re.search(r"invalid|not valid|expired|missing|incorrect", d, re.IGNORECASE):
         return "API 키가 맞지 않아요. 설정에서 키를 다시 붙여 넣어 주세요."
     if status == 401:
         return "API 키가 틀렸거나 만료됐어요. 설정에서 키를 다시 붙여 넣어 주세요."
-    if status == 402 or (status in (400, 403, 429) and _QUOTA_RE.search(d)):
+    if status in (400, 403, 429) and _QUOTA_RE.search(d):
         return "이 키의 잔액이나 사용 한도가 부족해요. 공급자 페이지에서 결제·한도를 확인해 주세요."
     if status == 403:
         return "이 키로는 쓸 수 없는 모델이거나 지역·권한 제한에 걸렸어요. 모델과 키 권한을 확인해 주세요."

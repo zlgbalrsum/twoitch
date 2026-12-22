@@ -30,6 +30,9 @@ def _check_llm(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
     label = _PROVIDER_LABELS.get(prov, prov)
     model = str(cfg.get(_MODEL_FIELDS.get(prov, "")) or "").strip()
     if not store.has_credentials(prov):
+        slot = {"openai_compat": "openai", "gemini_native": "gemini", "vertex_sa": "vertex_sa"}.get(prov, "")
+        if slot in store.to_public_dict()["held_keys"]:
+            return _check("llm", "AI 연결", "error", f"{label} 주소가 다른 서버로 바뀌어 저장된 키를 쓰지 않아요.", "새 주소의 키를 넣거나 원래 주소로 되돌려 주세요.")
         if prov == "vertex_sa":
             return _check("llm", "AI 연결", "error", f"{label} 서비스 계정 JSON이 저장돼 있지 않아요.", "설정에서 서비스 계정 JSON을 저장해 주세요.")
         return _check("llm", "AI 연결", "error", f"{label} API 키가 저장돼 있지 않아요.", "설정에서 API 키를 저장해 주세요.")
