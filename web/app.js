@@ -1,62 +1,42 @@
 (() => {
   "use strict";
 
+  // 모델 이름은 shared-info.js(생성 파일) 한 곳에서만 와요.
+  const CHAT = globalThis.SHARED_INFO.defaults.chat;
+  const DEFAULT_ELEVEN_MODEL = globalThis.SHARED_INFO.defaults.voice.elevenlabs;
   const OPENAI_PRESETS = {
     openai: {
       baseUrl: "https://api.openai.com/v1",
-      model: "gpt-4o-mini",
+      model: CHAT.openai.standard,
     },
     gemini: {
       baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-      model: "gemini-2.5-flash",
+      model: CHAT.gemini.standard,
     },
     openrouter: {
       baseUrl: "https://openrouter.ai/api/v1",
-      model: "google/gemini-2.5-flash",
+      model: `google/${CHAT.gemini.standard}`,
     },
   };
 
   const GEMINI_PRESETS = {
     aistudio: {
       baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-      model: "gemini-2.5-flash",
+      model: CHAT.gemini.standard,
     },
     vertex_express: {
       baseUrl: "https://aiplatform.googleapis.com/v1/publishers/google",
-      model: "gemini-2.5-flash",
+      model: CHAT.gemini.standard,
     },
   };
 
   const DEFAULT_GEMINI_BASE = GEMINI_PRESETS.aistudio.baseUrl;
-  const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+  const DEFAULT_GEMINI_MODEL = CHAT.gemini.standard;
   const DEFAULT_VERTEX_REGION = "global";
-  const DEFAULT_VERTEX_MODEL = "gemini-2.5-flash";
+  const DEFAULT_VERTEX_MODEL = CHAT.gemini.standard;
 
-  const SPEAKER_PALETTE_DARK = [
-    { color: "#f08ca3", soft: "rgba(240, 140, 163, 0.16)" },
-    { color: "#f4977a", soft: "rgba(244, 151, 122, 0.16)" },
-    { color: "#eab86b", soft: "rgba(234, 184, 107, 0.16)" },
-    { color: "#6ad1a5", soft: "rgba(106, 209, 165, 0.16)" },
-    { color: "#5cc9c4", soft: "rgba(92, 201, 196, 0.16)" },
-    { color: "#7ab8f5", soft: "rgba(122, 184, 245, 0.16)" },
-    { color: "#9aa8fb", soft: "rgba(154, 168, 251, 0.16)" },
-    { color: "#be9df7", soft: "rgba(190, 157, 247, 0.16)" },
-    { color: "#df98cf", soft: "rgba(223, 152, 207, 0.16)" },
-    { color: "#a8bbd0", soft: "rgba(168, 187, 208, 0.16)" },
-  ];
-
-  const SPEAKER_PALETTE_LIGHT = [
-    { color: "#9e2243", soft: "rgba(158, 34, 67, 0.09)" },
-    { color: "#963619", soft: "rgba(150, 54, 25, 0.09)" },
-    { color: "#784d04", soft: "rgba(120, 77, 4, 0.09)" },
-    { color: "#0e6242", soft: "rgba(14, 98, 66, 0.09)" },
-    { color: "#0b615f", soft: "rgba(11, 97, 95, 0.09)" },
-    { color: "#155090", soft: "rgba(21, 80, 144, 0.09)" },
-    { color: "#323f9e", soft: "rgba(50, 63, 158, 0.09)" },
-    { color: "#57319e", soft: "rgba(87, 49, 158, 0.09)" },
-    { color: "#7e286b", soft: "rgba(126, 40, 107, 0.09)" },
-    { color: "#33475e", soft: "rgba(51, 71, 94, 0.09)" },
-  ];
+  // 화자 이름표 색은 style.css 의 --tw-spk-1 ~ 6 에서 와요(색 값을 여기에 적지 않아요).
+  const SPEAKER_TONE_COUNT = 6;
 
   const CARD_EXT_RE = /\.(png|json|txt|md)$/i;
   const STICKER_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
@@ -64,14 +44,11 @@
   const STICKER_BATCH_SIZE = 4;
   const STICKER_FILTER_MIN_COUNT = 6;
   const STICKER_DELETE_CONFIRM_MS = 2000;
-  const VALID_THEMES = new Set(["folklore", "halo_light", "halo_dark", "light", "default"]);
-  const THEME_BRAND_COLORS = {
-    folklore: "#1c0709",
-    halo_dark: "#0f172a",
-    halo_light: "#f2efe8",
-    default: "#121216",
-    light: "#f6f7f9",
-  };
+  // 화면 말투는 하나(블루 레몬에이드)이고, 테마는 어두운 판(default)·밝은 판(light)만 있어요.
+  // 옛 테마 이름은 가까운 판으로 옮겨요.
+  const VALID_THEMES = new Set(["default", "light"]);
+  const LEGACY_THEME_MAP = { folklore: "default", halo_dark: "default", office: "default", halo_light: "light" };
+  const SETTINGS_TABS = ["watch", "link", "cast", "voice", "look", "auto"];
   const VALID_FONT_SIZES = new Set(["sm", "md", "lg", "xl"]);
   const VALID_DENSITIES = new Set(["compact", "normal"]);
   const VALID_CHAT_STYLES = new Set(["bubble", "vn", "stream"]);
@@ -160,6 +137,8 @@
     dockAspect: "gb_dock_aspect",
     previewShield: "gb_preview_shield",
     quickChipsOpen: "gb_quick_chips_open",
+    settingsTab: "gb_settings_tab",
+    closedPanels: "gb_closed_panels",
   };
   const THEATER_RATIO_MIN = 45;
   const THEATER_RATIO_MAX = 78;
@@ -179,6 +158,9 @@
   const el = {
     app: $("app"),
     brandLogo: $("brandLogo"),
+    settingsTabs: $("settingsTabs"),
+    sidebarBody: $("sidebarBody"),
+    onboardingSteps: $("onboardingSteps"),
     themeColorMeta: $("themeColorMeta"),
     appFaviconSvg: $("appFaviconSvg"),
     appFaviconPng: $("appFaviconPng"),
@@ -539,7 +521,10 @@
     busy: false,
     status: "idle",
     statusText: "대기 중",
-    theme: "folklore",
+    theme: "default",
+    settingsTab: "watch",
+    unreadBelow: 0,
+    wasDesktop: window.innerWidth >= 980,
     fontSize: "md",
     chatDensity: "normal",
     chatStyle: "bubble",
@@ -854,6 +839,25 @@
     return payload;
   }
 
+  // 되돌리기 어려운 단추는 두 번 눌러야 실행돼요. 처음 누르면 글자만 바뀌고, 잠시 뒤 원래대로 돌아가요.
+  function confirmTwice(btn, question) {
+    const reset = () => {
+      window.clearTimeout(btn._confirmTimer);
+      btn._confirmTimer = null;
+      btn.textContent = btn._confirmLabel;
+      btn.classList.remove("is-confirming");
+    };
+    if (btn._confirmTimer) {
+      reset();
+      return true;
+    }
+    btn._confirmLabel = btn.textContent;
+    btn.textContent = question;
+    btn.classList.add("is-confirming");
+    btn._confirmTimer = window.setTimeout(reset, MSG_DELETE_CONFIRM_MS);
+    return false;
+  }
+
   function hashString(str) {
     let h = 0;
     const s = String(str || "");
@@ -864,9 +868,9 @@
   }
 
   function syncThemeChrome(theme, opts = {}) {
-    const t = normalizeTheme(theme) || "folklore";
+    const t = normalizeTheme(theme) || "default";
     const notify = Boolean(opts && opts.notify === true);
-    const caption = THEME_BRAND_COLORS[t] || THEME_BRAND_COLORS.folklore;
+    const caption = cssColorToHex("var(--ds-face-0)") || (el.themeColorMeta && el.themeColorMeta.getAttribute("content")) || "";
     if (el.themeColorMeta && el.themeColorMeta.getAttribute("content") !== caption) {
       el.themeColorMeta.setAttribute("content", caption);
     }
@@ -916,7 +920,7 @@
   }
 
   function isLightTheme(theme) {
-    return theme === "light" || theme === "halo_light";
+    return theme === "light";
   }
 
   function normalizeHexColor(raw) {
@@ -1079,6 +1083,24 @@
     return false;
   }
 
+  // CSS 색 식(변수 · color-mix)을 지금 테마에서 실제 #rrggbb 로 풀어요.
+  function cssColorToHex(expr) {
+    if (!expr || !document.body) return "";
+    if (/^#[0-9a-f]{6}$/i.test(expr)) return expr.toLowerCase();
+    const probe = document.createElement("span");
+    probe.hidden = true;
+    probe.style.color = expr;
+    document.body.appendChild(probe);
+    const raw = getComputedStyle(probe).color || "";
+    probe.remove();
+    const nums = (raw.match(/-?\d*\.?\d+(?:e-?\d+)?/g) || []).slice(0, 3).map(Number);
+    if (nums.length < 3 || nums.some((v) => !Number.isFinite(v))) return "";
+    const scale = /^color\(/.test(raw) ? 255 : 1;
+    return `#${nums
+      .map((v) => Math.max(0, Math.min(255, Math.round(v * scale))).toString(16).padStart(2, "0"))
+      .join("")}`;
+  }
+
   function pickSpeakerTheme(speaker) {
     const light = isLightTheme(state.theme);
     const custom = findSpeakerColor(speaker);
@@ -1086,9 +1108,12 @@
       const readable = ensureReadableColor(custom, light);
       if (readable) return readable;
     }
-    const palette = light ? SPEAKER_PALETTE_LIGHT : SPEAKER_PALETTE_DARK;
     const key = normalizeSpeakerName(speaker) || String(speaker || "");
-    return palette[hashString(key) % palette.length];
+    const slot = (hashString(key) % SPEAKER_TONE_COUNT) + 1;
+    return {
+      color: `var(--tw-spk-${slot})`,
+      soft: `color-mix(in srgb, var(--tw-spk-${slot}) 14%, transparent)`,
+    };
   }
 
   function applySpeakerColorVars(row, speaker) {
@@ -1205,9 +1230,19 @@
     return window.innerWidth >= 980;
   }
 
-  function setSidebarOpen(open) {
+  function setSidebarOpen(open, opts = {}) {
+    const wasOpen = el.app.dataset.sidebar === "open";
     el.app.dataset.sidebar = open ? "open" : "closed";
     el.btnToggleSidebar.setAttribute("aria-expanded", open ? "true" : "false");
+    // 좁은 폭에서는 설정이 채팅을 덮는 서랍이라, 열면 안으로 · 닫으면 연 단추로 초점을 돌려줘요.
+    if (!isDesktop() && wasOpen !== Boolean(open) && !opts.skipFocus) {
+      if (open) {
+        const tab = el.settingsTabs ? el.settingsTabs.querySelector('.settings-tab[aria-selected="true"]') : null;
+        if (tab && typeof tab.focus === "function") tab.focus();
+      } else if (el.sidebar && el.sidebar.contains(document.activeElement)) {
+        el.btnToggleSidebar.focus();
+      }
+    }
     if (state.layoutMode === "theater" && state.dockActive) {
       scheduleDockUpdate(220);
     }
@@ -1218,7 +1253,121 @@
   }
 
   function initSidebar() {
-    setSidebarOpen(isDesktop());
+    setSidebarOpen(isDesktop(), { skipFocus: true });
+    const stored = readStorage(LS_KEYS.settingsTab);
+    setSettingsTab(SETTINGS_TABS.includes(stored) ? stored : "watch", { persist: false });
+    let closed = [];
+    try {
+      const raw = JSON.parse(readStorage(LS_KEYS.closedPanels) || "[]");
+      if (Array.isArray(raw)) closed = raw.map((v) => String(v));
+    } catch {
+      closed = [];
+    }
+    document.querySelectorAll("#sidebar .tab-page").forEach((page) => {
+      const panels = Array.from(page.children).filter((c) => c.tagName === "DETAILS");
+      const single = panels.length === 1;
+      if (single) page.dataset.single = "1";
+      panels.forEach((panel) => {
+        panel.open = single || !closed.includes(panel.id);
+        panel.addEventListener("toggle", () => {
+          if (single && !panel.open) {
+            panel.open = true;
+            return;
+          }
+          // 다른 탭에 있는 패널을 코드가 펼치면 그 탭으로 따라가요.
+          if (panel.open && page.hidden) setSettingsTab(page.dataset.tabPage);
+          if (!single) persistClosedPanels();
+        });
+      });
+    });
+  }
+
+  function persistClosedPanels() {
+    const closed = [];
+    document.querySelectorAll("#sidebar .tab-page:not([data-single]) > details.panel").forEach((panel) => {
+      if (!panel.open && panel.id) closed.push(panel.id);
+    });
+    writeStorage(LS_KEYS.closedPanels, JSON.stringify(closed));
+  }
+
+  function setSettingsTab(name, opts = {}) {
+    const tab = SETTINGS_TABS.includes(name) ? name : "watch";
+    state.settingsTab = tab;
+    if (el.app) el.app.dataset.settingsTab = tab;
+    document.querySelectorAll("#settingsTabs .settings-tab").forEach((btn) => {
+      const on = btn.dataset.settingsTab === tab;
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+      btn.tabIndex = on ? 0 : -1;
+    });
+    document.querySelectorAll("#sidebar .tab-page").forEach((page) => {
+      page.hidden = page.dataset.tabPage !== tab;
+    });
+    if (el.sidebarBody && !opts.keepScroll) el.sidebarBody.scrollTop = 0;
+    if (opts.persist !== false) writeStorage(LS_KEYS.settingsTab, tab);
+    if (opts.focus) {
+      const btn = document.querySelector(`#settingsTabs .settings-tab[data-settings-tab="${tab}"]`);
+      if (btn && typeof btn.focus === "function") btn.focus();
+    }
+  }
+
+  // 설정 안의 패널 하나를 보여 줘요: 옆창 열기 → 그 탭으로 → 펼치기 → 그 자리로.
+  function revealPanel(panel, focusEl) {
+    if (!panel) return;
+    setSidebarOpen(true, { skipFocus: true });
+    const page = typeof panel.closest === "function" ? panel.closest(".tab-page") : null;
+    if (page && page.dataset.tabPage) setSettingsTab(page.dataset.tabPage, { keepScroll: true });
+    panel.open = true;
+    window.setTimeout(() => {
+      if (typeof panel.scrollIntoView === "function") panel.scrollIntoView({ block: "start" });
+      const target = focusEl || panel.querySelector("summary");
+      if (target && typeof target.focus === "function") target.focus({ preventScroll: Boolean(focusEl) });
+    }, 60);
+  }
+
+  // 시작 안내의 세 단계가 실제 상태를 따라가요.
+  function getOnboardingProgress() {
+    const hasProfile = Array.isArray(state.apiProfiles) && state.apiProfiles.length > 0;
+    const api = Boolean(state.hasOpenaiKey || state.hasGeminiKey || state.hasVertexSa || hasProfile);
+    const win = getValidTargetHwnd() > 0;
+    const run = Boolean(state.running);
+    return { api, window: win, run };
+  }
+
+  function renderOnboarding() {
+    if (!el.onboardingSteps || !el.emptyBanner || el.emptyBanner.hidden) return;
+    const prog = getOnboardingProgress();
+    let current = "";
+    el.onboardingSteps.querySelectorAll(".onboarding-step").forEach((btn) => {
+      const key = btn.dataset.onboardStep;
+      const done = Boolean(prog[key]);
+      btn.classList.toggle("is-done", done);
+      const isCurrent = !done && !current;
+      if (isCurrent) current = key;
+      btn.classList.toggle("is-current", isCurrent);
+      if (isCurrent) btn.setAttribute("aria-current", "step");
+      else btn.removeAttribute("aria-current");
+      const strong = btn.querySelector("strong");
+      const label = strong ? strong.textContent : "";
+      btn.setAttribute("aria-label", done ? `${label} — 끝났어요` : label);
+    });
+    if (el.btnOpenOnboardingSettings) {
+      el.btnOpenOnboardingSettings.textContent = current ? "다음 단계 열기" : "말 걸어 보기";
+    }
+    const tabLink = document.getElementById("tabLink");
+    if (tabLink) {
+      if (prog.api) delete tabLink.dataset.attn;
+      else tabLink.dataset.attn = "1";
+    }
+  }
+
+  function openOnboardingStep(key) {
+    if (key === "api") {
+      revealPanel(el.panelApi);
+    } else if (key === "run" && getValidTargetHwnd() > 0) {
+      revealPanel(el.panelWindow, el.btnStart);
+    } else {
+      revealPanel(el.panelWindow, el.windowSelect);
+    }
   }
 
   /* ---------- Theme & Display Preferences ---------- */
@@ -1242,7 +1391,7 @@
   function normalizeTheme(raw) {
     if (raw === undefined || raw === null) return null;
     const val = String(raw).trim();
-    if (val === "office") return "halo_dark";
+    if (Object.prototype.hasOwnProperty.call(LEGACY_THEME_MAP, val)) return LEGACY_THEME_MAP[val];
     return VALID_THEMES.has(val) ? val : null;
   }
 
@@ -1385,10 +1534,10 @@
   function restoreDisplayPrefs() {
     const r = document.documentElement.dataset;
     const storedTheme = readStorage(LS_KEYS.theme);
-    const migrated = storedTheme === "office";
+    const migrated = Boolean(storedTheme) && Object.prototype.hasOwnProperty.call(LEGACY_THEME_MAP, storedTheme);
     applyDisplayPrefs(
       {
-        theme: storedTheme || r.theme || "folklore",
+        theme: storedTheme || r.theme || "default",
         fontSize: readStorage(LS_KEYS.fontSize) || r.fontSize || "md",
         chatDensity: readStorage(LS_KEYS.density) || r.density || "normal",
         chatStyle: readStorage(LS_KEYS.chatStyle) || r.chatStyle || "bubble",
@@ -1819,11 +1968,11 @@
   /* ---------- Status & Controls ---------- */
 
   function updatePauseButton() {
-    clearChildren(el.btnPause);
-    el.btnPause.appendChild(document.createTextNode(state.paused ? "재개 " : "일시정지 "));
-    const key = document.createElement("kbd");
-    key.textContent = "F9";
-    el.btnPause.appendChild(key);
+    const pauseLabel = state.paused ? "재개" : "일시정지";
+    if (el.btnPause.textContent !== pauseLabel) el.btnPause.textContent = pauseLabel;
+    el.btnPause.setAttribute("aria-label", pauseLabel);
+    el.btnPause.title = `${pauseLabel} (F9)`;
+    el.btnPause.setAttribute("aria-pressed", state.paused ? "true" : "false");
     el.btnPause.classList.toggle("btn-warn-active", Boolean(state.paused));
     el.btnPause.disabled = !state.running;
   }
@@ -1874,6 +2023,11 @@
 
   function syncTopStatusPill() {
     if (!el.statusPill || !el.statusText) return;
+    if (state.quitting) {
+      el.statusPill.dataset.status = "idle";
+      el.statusText.textContent = "종료했어요";
+      return;
+    }
     if (state.sseDisconnected) {
       el.statusPill.dataset.status = "disconnected";
       el.statusText.textContent = "서버 재연결 중...";
@@ -1942,6 +2096,10 @@
         showToast(warn, "warn");
       }
     }
+    if (data.can_undo_clear !== undefined) {
+      state.canUndoClear = Boolean(data.can_undo_clear);
+      syncClearButton();
+    }
     if (data.last_diff !== undefined) state.lastDiff = Number(data.last_diff) || 0;
     if (data.sent_count !== undefined) state.sentCount = Number(data.sent_count) || 0;
     if (data.max_calls !== undefined && Number(data.max_calls) > 0) state.maxCalls = Number(data.max_calls);
@@ -1954,6 +2112,7 @@
     el.counterBadge.textContent = `전송 ${state.sentCount} / ${state.maxCalls}`;
     el.counterBadge.classList.toggle("is-limit", state.maxCalls > 0 && state.sentCount >= state.maxCalls);
     syncBrandLiveState();
+    renderOnboarding();
 
     el.btnStart.disabled = state.running;
     el.btnStop.disabled = !state.running;
@@ -2339,6 +2498,13 @@
       MODEL_PROVIDERS.forEach(syncModelControls);
     }
 
+    if (Array.isArray(cfg.openai_tts_models)) {
+      fillModelChips("openai_tts", cfg.openai_tts_models, {}, (id) => {
+        if (el.openaiTtsModel) el.openaiTtsModel.value = id;
+      });
+    }
+    showEndedModels(cfg.ended_models);
+
     if (cfg.has_openai_key !== undefined) state.hasOpenaiKey = Boolean(cfg.has_openai_key);
     if (cfg.openai_key_hint !== undefined) state.openaiKeyHint = String(cfg.openai_key_hint || "");
     if (cfg.has_gemini_key !== undefined) state.hasGeminiKey = Boolean(cfg.has_gemini_key);
@@ -2528,8 +2694,9 @@
         state.hasGeminiKey ||
         state.hasVertexSa ||
         (Array.isArray(state.apiProfiles) && state.apiProfiles.length > 0);
-      if (hasSavedAuth && el.panelApi && el.panelApi.open) {
-        el.panelApi.open = false;
+      // 연결 탭은 패널이 하나라 늘 펼쳐 둬요. 키가 없을 때만 첫 탭을 연결로 맞춰요.
+      if (!hasSavedAuth && !readStorage(LS_KEYS.settingsTab)) {
+        setSettingsTab("link", { persist: false });
       }
     }
     if (!onlyPatched || cfg.cooldown_sec !== undefined || cfg.threshold !== undefined || cfg.stability_sec !== undefined || cfg.max_history !== undefined) {
@@ -2806,6 +2973,45 @@
     if (item.vision === true) return `${item.label} [이미지]`;
     if (item.vision === false) return `${item.label} [텍스트 전용]`;
     return item.label;
+  }
+
+  function fillModelChips(provider, ids, notes, onPick) {
+    const row = document.querySelector(`[data-model-chips="${provider}"]`);
+    if (!row) return;
+    clearChildren(row);
+    row.hidden = ids.length === 0;
+    for (const id of ids) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pill-btn model-chip";
+      btn.textContent = notes[id] ? `${id} (${notes[id]})` : id;
+      btn.dataset.modelProvider = provider;
+      btn.dataset.modelId = id;
+      btn.addEventListener("click", () => onPick(id));
+      row.appendChild(btn);
+    }
+  }
+
+  function buildModelChips() {
+    for (const [provider, table] of [["openai_compat", CHAT.openai], ["gemini_native", CHAT.gemini], ["vertex_sa", CHAT.gemini]]) {
+      const ui = getModelUi(provider);
+      if (ui && ui.modelInput) ui.modelInput.placeholder = table.standard;
+      fillModelChips(provider, table.suggest, { [table.standard]: "추천", [table.cheap]: "가성비" }, (id) => {
+        selectModelForProvider(provider, id);
+      });
+    }
+  }
+
+  // 끝난 모델을 골라 둔 채면 알려요. 요금이 달라질 수 있어 대신 바꾸지는 않아요.
+  function showEndedModels(list) {
+    const inputs = { openai_model: el.openaiModel, gemini_model: el.geminiModel, vertex_model: el.vertexModel, openai_tts_model: el.openaiTtsModel };
+    for (const item of Array.isArray(list) ? list : []) {
+      const key = `${item.field}:${item.model}`;
+      if (!inputs[item.field] || state.endedModelShown === key) continue;
+      state.endedModelShown = key;
+      const next = item.suggest ? `「${item.suggest}」 같은 새 모델로 바꿔 주세요.` : "다른 음성 서비스를 골라 주세요.";
+      showToast(`고른 모델 「${item.model}」은 서비스가 끝났어요. 설정에서 ${next}`, "warn");
+    }
   }
 
   function syncModelControls(provider) {
@@ -3701,7 +3907,7 @@
         const colorInput = document.createElement("input");
         colorInput.type = "color";
         colorInput.className = customColor ? "speaker-color-input is-custom" : "speaker-color-input";
-        colorInput.value = customColor || pickSpeakerTheme(item.key).color;
+        colorInput.value = customColor || cssColorToHex(pickSpeakerTheme(item.key).color);
         colorInput.setAttribute("aria-label", `${item.label} 이름표 색상`);
         colorInput.title = customColor ? `이름표 색상 (${customColor})` : "이름표 색상";
         applySpeakerColorVars(colorInput, item.key);
@@ -3723,7 +3929,7 @@
             colorInput.title = saved ? `이름표 색상 (${saved})` : "이름표 색상";
             btnResetColor.disabled = !saved;
           } else {
-            colorInput.value = findSpeakerColor(item.key) || pickSpeakerTheme(item.key).color;
+            colorInput.value = findSpeakerColor(item.key) || cssColorToHex(pickSpeakerTheme(item.key).color);
           }
         });
         btnResetColor.addEventListener("click", async () => {
@@ -4487,7 +4693,7 @@
     setControlValueIfIdle(el.ttsVolume, Math.round(state.ttsVolume * 100), fk("tts_volume"));
     setControlValueIfIdle(el.ttsSpeed, state.ttsSpeed, fk("tts_speed"));
 
-    if (cfg.elevenlabs_model !== undefined) setControlValueIfIdle(el.elevenModel, String(cfg.elevenlabs_model || "eleven_v4"), force);
+    if (cfg.elevenlabs_model !== undefined) setControlValueIfIdle(el.elevenModel, String(cfg.elevenlabs_model || DEFAULT_ELEVEN_MODEL), force);
     if (cfg.elevenlabs_stability !== undefined) setControlValueIfIdle(el.elevenStability, clampUnit(cfg.elevenlabs_stability, 1.0), force);
     if (cfg.elevenlabs_similarity !== undefined) setControlValueIfIdle(el.elevenSimilarity, clampUnit(cfg.elevenlabs_similarity, 1.0), force);
     if (cfg.elevenlabs_style !== undefined) setControlValueIfIdle(el.elevenStyle, clampUnit(cfg.elevenlabs_style, 0.0), force);
@@ -4504,7 +4710,7 @@
       setCheckboxIfIdle(el.chkOpenaiTtsReuse, Boolean(cfg.openai_tts_reuse_key), force);
     }
     if (cfg.openai_tts_model !== undefined) {
-      setControlValueIfIdle(el.openaiTtsModel, String(cfg.openai_tts_model || "gpt-4o-mini-tts"), force);
+      setControlValueIfIdle(el.openaiTtsModel, String(cfg.openai_tts_model || ""), force);
     }
     if (cfg.voicevox_base_url !== undefined) {
       setControlValueIfIdle(el.voicevoxBaseUrl, String(cfg.voicevox_base_url || "http://127.0.0.1:50021"), force);
@@ -4525,7 +4731,7 @@
       tts_volume: state.ttsVolume,
       tts_speed: state.ttsSpeed,
       tts_default_voice: state.ttsDefaultVoice,
-      elevenlabs_model: el.elevenModel ? (el.elevenModel.value.trim() || "eleven_v4") : "eleven_v4",
+      elevenlabs_model: el.elevenModel ? (el.elevenModel.value.trim() || DEFAULT_ELEVEN_MODEL) : DEFAULT_ELEVEN_MODEL,
       elevenlabs_stability: clampUnit(el.elevenStability ? el.elevenStability.value : 1.0, 1.0),
       elevenlabs_similarity: clampUnit(el.elevenSimilarity ? el.elevenSimilarity.value : 1.0, 1.0),
       elevenlabs_style: clampUnit(el.elevenStyle ? el.elevenStyle.value : 0.0, 0.0),
@@ -4533,7 +4739,7 @@
       elevenlabs_text_norm: VALID_ELEVEN_NORMS.has(normVal) ? normVal : "auto",
       openai_tts_base_url: el.openaiTtsBaseUrl ? (el.openaiTtsBaseUrl.value.trim() || "https://api.openai.com/v1") : "https://api.openai.com/v1",
       openai_tts_reuse_key: el.chkOpenaiTtsReuse ? Boolean(el.chkOpenaiTtsReuse.checked) : true,
-      openai_tts_model: el.openaiTtsModel ? (el.openaiTtsModel.value.trim() || "gpt-4o-mini-tts") : "gpt-4o-mini-tts",
+      openai_tts_model: el.openaiTtsModel ? el.openaiTtsModel.value.trim() : "",
       voicevox_base_url: el.voicevoxBaseUrl ? (el.voicevoxBaseUrl.value.trim() || "http://127.0.0.1:50021") : "http://127.0.0.1:50021",
     };
     if (includePlainKeys) {
@@ -5605,7 +5811,7 @@
     if (provider === "elevenlabs") {
       const normVal = el.elevenTextNorm ? String(el.elevenTextNorm.value || "auto").trim().toLowerCase() : "auto";
       spec.voice = voiceId;
-      spec.model = el.elevenModel ? (el.elevenModel.value.trim() || "eleven_v4") : "eleven_v4";
+      spec.model = el.elevenModel ? (el.elevenModel.value.trim() || DEFAULT_ELEVEN_MODEL) : DEFAULT_ELEVEN_MODEL;
       spec.stability = clampUnit(el.elevenStability ? el.elevenStability.value : 1.0, 1.0);
       spec.similarity = clampUnit(el.elevenSimilarity ? el.elevenSimilarity.value : 1.0, 1.0);
       spec.style = clampUnit(el.elevenStyle ? el.elevenStyle.value : 0.0, 0.0);
@@ -5615,7 +5821,7 @@
       const rawBase = el.openaiTtsBaseUrl ? el.openaiTtsBaseUrl.value.trim() : "";
       spec.base = (rawBase || "https://api.openai.com/v1").replace(/\/+$/, "");
       spec.voice = voiceId || "alloy";
-      spec.model = el.openaiTtsModel ? (el.openaiTtsModel.value.trim() || "gpt-4o-mini-tts") : "gpt-4o-mini-tts";
+      spec.model = el.openaiTtsModel ? el.openaiTtsModel.value.trim() : "";
     } else if (provider === "voicevox") {
       const rawBase = el.voicevoxBaseUrl ? el.voicevoxBaseUrl.value.trim() : "";
       spec.base = (rawBase || "http://127.0.0.1:50021").replace(/\/+$/, "");
@@ -5889,7 +6095,11 @@
       const active = val === "blur" || val === "hide";
       el.btnQuickShield.classList.toggle("active", active);
       el.btnQuickShield.setAttribute("aria-pressed", active ? "true" : "false");
-      el.btnQuickShield.textContent = val === "hide" ? "가림:숨김" : (val === "blur" ? "가림:흐림" : "가림");
+      el.btnQuickShield.dataset.shield = val;
+      el.btnQuickShield.setAttribute(
+        "aria-label",
+        val === "hide" ? "미리보기 가림: 완전 가리기" : (val === "blur" ? "미리보기 가림: 흐리게" : "미리보기 가림: 그대로")
+      );
       el.btnQuickShield.title = val === "hide"
         ? "안심 미리보기: 완전 가리기 (클릭: 그대로)"
         : (val === "blur" ? "안심 미리보기: 흐리게 (클릭: 완전 가리기)" : "안심 미리보기: 그대로 (클릭: 흐리게)");
@@ -6727,6 +6937,38 @@
     const prev = state.shortcutsPrevFocus;
     state.shortcutsPrevFocus = null;
     if (prev && typeof prev.focus === "function") prev.focus();
+  }
+
+  function getOpenModal() {
+    if (el.shortcutsModal && !el.shortcutsModal.hidden) return el.shortcutsModal;
+    if (el.pilotLogModal && !el.pilotLogModal.hidden) return el.pilotLogModal;
+    return null;
+  }
+
+  function trapModalTab(ev) {
+    const modal = getOpenModal();
+    if (!modal || ev.key !== "Tab") return false;
+    const items = Array.from(
+      modal.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])")
+    ).filter((n) => !n.disabled && !n.hidden && n.offsetParent !== null);
+    if (items.length === 0) {
+      ev.preventDefault();
+      return true;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (!modal.contains(active)) {
+      ev.preventDefault();
+      first.focus();
+    } else if (ev.shiftKey && active === first) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && active === last) {
+      ev.preventDefault();
+      first.focus();
+    }
+    return true;
   }
 
   function isEditableTarget(target) {
@@ -7950,6 +8192,24 @@
     }
   }
 
+  async function quitApp(btn) {
+    if (state.quitting || !confirmTwice(btn, "한 번 더 누르면 꺼져요")) return;
+    btn.disabled = true;
+    try {
+      await apiFetch("/api/app/quit", { method: "POST", body: {} });
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`종료 실패: ${formatError(err)}`, "err");
+      return;
+    }
+    state.quitting = true;
+    if (state.sse) state.sse.close();
+    stopTts();
+    syncTopStatusPill();
+    showToast("투위치를 종료했어요. 이 창은 닫아도 돼요.", "ok");
+    window.close();
+  }
+
   async function togglePause() {
     if (!state.running) return;
     try {
@@ -7995,11 +8255,15 @@
       behavior: smooth ? "smooth" : "auto",
     });
     state.autoFollow = true;
+    state.unreadBelow = 0;
+    el.btnScrollBottom.dataset.unread = "0";
     el.btnScrollBottom.hidden = true;
   }
 
   function updateEmptyBanner() {
     el.emptyBanner.hidden = el.chatList.children.length > 0;
+    syncClearButton();
+    renderOnboarding();
   }
 
   async function copyTextToClipboard(text, btn) {
@@ -8099,6 +8363,17 @@
     syncChatSearchFocus({ scroll: true });
   }
 
+  function getRowSearchText(row) {
+    if (!row) return "";
+    const ds = row.dataset || {};
+    if (typeof ds.rawText === "string") {
+      const body = ds.rawText.replace(/\[sticker:st_[a-zA-Z0-9_-]{4,24}\]/g, " ");
+      const who = typeof row.querySelector === "function" ? row.querySelector(".msg-speaker") : null;
+      return `${who ? who.textContent : ""} ${body}`.toLowerCase();
+    }
+    return String(row.textContent || "").toLowerCase();
+  }
+
   function applySpeakerFilter() {
     const target = state.activeSpeaker;
     const q = String(state.chatSearchQuery || "").trim().toLowerCase();
@@ -8119,7 +8394,7 @@
         row.hidden = speakerHide;
         continue;
       }
-      const searchHide = Boolean(q) && !String(row.textContent || "").toLowerCase().includes(q);
+      const searchHide = Boolean(q) && !getRowSearchText(row).includes(q);
       row.hidden = speakerHide || searchHide;
       if (!row.hidden && q) matches.push(row);
     }
@@ -8421,10 +8696,8 @@
     const head = typeof row.querySelector === "function" ? row.querySelector(".msg-head") : null;
     if (!head) return;
     if (typeof head.querySelector === "function" && head.querySelector(".msg-edited")) return;
-    const badge = document.createElement("span");
-    badge.className = "msg-edited";
-    badge.textContent = "(수정됨)";
-    head.appendChild(badge);
+    const metaBox = (typeof head.querySelector === "function" && head.querySelector(".msg-meta")) || head;
+    metaBox.appendChild(createEditedBadge());
   }
 
   function applyMessageUpdated(data) {
@@ -8574,6 +8847,7 @@
     btn.className = "msg-copy btn-msg-edit";
     btn.dataset.msgKey = msgKey;
     btn.textContent = "수정";
+    btn.title = "수정";
     btn.setAttribute("aria-label", "메시지 수정");
     btn.addEventListener("click", () => startInlineMessageEdit(row, rawId));
     return btn;
@@ -8634,6 +8908,7 @@
     btn.className = "msg-copy btn-msg-delete";
     btn.dataset.msgKey = msgKey;
     btn.textContent = "삭제";
+    btn.title = "삭제";
     btn.setAttribute("aria-label", "메시지 삭제");
     let confirming = false;
     let timer = null;
@@ -8758,6 +9033,21 @@
     };
   }
 
+  function createImageBadge() {
+    const badge = document.createElement("span");
+    badge.className = "img-badge";
+    badge.textContent = "화면";
+    badge.title = "게임 화면을 같이 보냈어요";
+    return badge;
+  }
+
+  function createEditedBadge() {
+    const ed = document.createElement("span");
+    ed.className = "msg-edited";
+    ed.textContent = "수정됨";
+    return ed;
+  }
+
   function buildMessageNode(msg, opts = {}) {
     const role = String(msg.role || "assistant").toLowerCase();
     const text = String(msg.text || "");
@@ -8819,11 +9109,17 @@
     copyBtn.type = "button";
     copyBtn.className = "msg-copy";
     copyBtn.textContent = "복사";
+    copyBtn.title = "복사";
     copyBtn.setAttribute("aria-label", "메시지 복사");
     copyBtn.addEventListener("click", () => {
       const latest = row.dataset.rawText !== undefined ? row.dataset.rawText : text;
       copyTextToClipboard(latest, copyBtn);
     });
+
+    const meta = document.createElement("span");
+    meta.className = "msg-meta";
+    const tools = document.createElement("span");
+    tools.className = "msg-tools";
 
     const hasServerId = msg.id !== undefined && msg.id !== null;
     row.dataset.rawText = text;
@@ -8835,63 +9131,45 @@
       retryBtn.className = "msg-copy btn-msg-regen";
       retryBtn.dataset.msgKey = msgKey;
       retryBtn.textContent = "다시 요청";
+      retryBtn.title = "마지막 메시지 다시 요청";
       retryBtn.setAttribute("aria-label", "마지막 메시지 다시 요청");
       retryBtn.hidden = true;
       retryBtn.addEventListener("click", () => regenerateLastTurn());
-      if (hasServerId) head.appendChild(createDeleteMessageButton(msg.id, msgKey));
-      head.appendChild(retryBtn);
-      if (hasServerId) head.appendChild(createEditMessageButton(row, msg.id, msgKey));
-      head.appendChild(copyBtn);
-      if (msg.edited === true) {
-        const ed = document.createElement("span");
-        ed.className = "msg-edited";
-        ed.textContent = "(수정됨)";
-        head.appendChild(ed);
-      }
-      if (msg.has_image) {
-        const badge = document.createElement("span");
-        badge.className = "img-badge";
-        badge.textContent = "화면 첨부";
-        head.appendChild(badge);
-      }
+      const who = document.createElement("span");
+      who.className = "msg-speaker";
+      who.textContent = String(msg.speaker || "나");
+      meta.appendChild(who);
       if (ts) {
         const tsSpan = document.createElement("span");
         tsSpan.className = "msg-ts";
         tsSpan.textContent = ts;
-        head.appendChild(tsSpan);
+        meta.appendChild(tsSpan);
       }
-      const who = document.createElement("span");
-      who.className = "msg-speaker";
-      who.textContent = String(msg.speaker || "나");
-      head.appendChild(who);
+      if (msg.has_image) meta.appendChild(createImageBadge());
+      if (msg.edited === true) meta.appendChild(createEditedBadge());
+      tools.appendChild(copyBtn);
+      if (hasServerId) tools.appendChild(createEditMessageButton(row, msg.id, msgKey));
+      tools.appendChild(retryBtn);
+      if (hasServerId) tools.appendChild(createDeleteMessageButton(msg.id, msgKey));
     } else {
       const who = document.createElement("span");
       who.className = "msg-speaker";
       who.textContent = String(msg.speaker || "동행");
-      head.appendChild(who);
+      meta.appendChild(who);
       if (ts) {
         const tsSpan = document.createElement("span");
         tsSpan.className = "msg-ts";
         tsSpan.textContent = ts;
-        head.appendChild(tsSpan);
+        meta.appendChild(tsSpan);
       }
-      if (msg.has_image) {
-        const badge = document.createElement("span");
-        badge.className = "img-badge";
-        badge.textContent = "화면 첨부";
-        head.appendChild(badge);
-      }
-      if (msg.edited === true) {
-        const ed = document.createElement("span");
-        ed.className = "msg-edited";
-        ed.textContent = "(수정됨)";
-        head.appendChild(ed);
-      }
+      if (msg.has_image) meta.appendChild(createImageBadge());
+      if (msg.edited === true) meta.appendChild(createEditedBadge());
       const ttsBtn = document.createElement("button");
       ttsBtn.type = "button";
       ttsBtn.className = "msg-copy btn-msg-tts";
       ttsBtn.dataset.msgKey = msgKey;
       ttsBtn.textContent = "듣기";
+      ttsBtn.title = "음성으로 듣기";
       ttsBtn.setAttribute("aria-label", "음성으로 듣기");
       const aiSpeaker = String(msg.speaker || "동행");
       ttsBtn.addEventListener("click", () => {
@@ -8904,15 +9182,18 @@
       regenBtn.className = "msg-copy btn-msg-regen";
       regenBtn.dataset.msgKey = msgKey;
       regenBtn.textContent = "다시 말하기";
+      regenBtn.title = "마지막 응답 다시 말하기";
       regenBtn.setAttribute("aria-label", "마지막 응답 다시 말하기");
       regenBtn.hidden = true;
       regenBtn.addEventListener("click", () => regenerateLastTurn());
-      head.appendChild(copyBtn);
-      if (hasServerId) head.appendChild(createEditMessageButton(row, msg.id, msgKey));
-      head.appendChild(ttsBtn);
-      head.appendChild(regenBtn);
-      if (hasServerId) head.appendChild(createDeleteMessageButton(msg.id, msgKey));
+      tools.appendChild(ttsBtn);
+      tools.appendChild(copyBtn);
+      if (hasServerId) tools.appendChild(createEditMessageButton(row, msg.id, msgKey));
+      tools.appendChild(regenBtn);
+      if (hasServerId) tools.appendChild(createDeleteMessageButton(msg.id, msgKey));
     }
+    head.appendChild(meta);
+    head.appendChild(tools);
 
     const bubble = document.createElement("div");
     bubble.className = "msg-bubble";
@@ -8986,8 +9267,13 @@
     syncRegenerateButtons();
     updateEmptyBanner();
     if (shouldScroll) {
-      if (follow) scrollToBottom(false);
-      else el.btnScrollBottom.hidden = false;
+      if (follow) {
+        scrollToBottom(false);
+      } else {
+        state.unreadBelow += 1;
+        el.btnScrollBottom.dataset.unread = String(Math.min(99, state.unreadBelow));
+        el.btnScrollBottom.hidden = false;
+      }
     }
     return node.dataset.msgKey || true;
   }
@@ -9134,12 +9420,28 @@
     await dispatchChatText(text, existing);
   }
 
+  // 비운 직후 빈 방에서는 같은 단추가 「되돌리기」가 돼요.
+  function syncClearButton() {
+    if (!el.btnClearChat || el.btnClearChat._confirmTimer) return;
+    const undo = state.canUndoClear && el.chatList.children.length === 0;
+    el.btnClearChat.dataset.undo = undo ? "1" : "";
+    el.btnClearChat.textContent = undo ? "비운 대화 되돌리기" : "대화 비우기";
+  }
+
   async function clearChat() {
+    const undo = el.btnClearChat.dataset.undo === "1";
+    if (!undo && !confirmTwice(el.btnClearChat, "이 방 대화를 비울까요?")) return;
     try {
+      if (undo) {
+        const res = await apiFetch("/api/chat/undo-clear", { method: "POST" });
+        await loadMessages();
+        showToast(`대화 ${res.restored}개를 되돌렸어요.`, "ok");
+        return;
+      }
       await apiFetch("/api/chat/clear", { method: "POST" });
       stopTts();
       clearMessageList();
-      showToast("대화를 비웠습니다.");
+      showToast("대화를 비웠어요. 같은 단추를 누르면 되돌릴 수 있어요.");
     } catch (err) {
       showToast(`대화 비우기 실패: ${formatError(err)}`, "err");
     }
@@ -9352,6 +9654,15 @@
       clearMessageList();
     });
 
+    es.addEventListener("messages_reload", () => {
+      clearMessageDrafts();
+      loadMessages({ preserveView: true });
+    });
+
+    es.addEventListener("config_reloaded", () => {
+      loadConfig({ forceControls: true });
+    });
+
     es.addEventListener("message_deleted", (ev) => {
       const data = parseEventData(ev.data);
       const id = data && typeof data === "object" ? data.id : data;
@@ -9387,6 +9698,7 @@
 
     es.onerror = () => {
       es.close();
+      if (state.quitting) return;
       state.sse = null;
       state.sseDisconnected = true;
       syncTopStatusPill();
@@ -9397,19 +9709,11 @@
   /* ---------- Event Binding ---------- */
 
   function openOnboardingSettings() {
-    setSidebarOpen(true);
-    const hasAnyKey = state.hasOpenaiKey || state.hasGeminiKey || state.hasVertexSa;
-    const panel = hasAnyKey ? el.panelWindow : el.panelApi;
-    if (panel) {
-      panel.open = true;
-      window.setTimeout(() => {
-        panel.scrollIntoView({ behavior: "smooth", block: "start" });
-        const focusEl = hasAnyKey
-          ? el.windowSelect
-          : Array.from(panel.querySelectorAll("input:not([type='radio']), select, summary")).find((n) => !n.closest("[hidden]"));
-        if (focusEl && typeof focusEl.focus === "function") focusEl.focus();
-      }, 120);
-    }
+    const prog = getOnboardingProgress();
+    if (!prog.api) openOnboardingStep("api");
+    else if (!prog.window) openOnboardingStep("window");
+    else if (!prog.run) openOnboardingStep("run");
+    else if (el.chatInput) el.chatInput.focus();
   }
 
   function bindEvents() {
@@ -9754,6 +10058,36 @@
     el.btnCloseSidebar.addEventListener("click", () => setSidebarOpen(false));
     el.drawerBackdrop.addEventListener("click", () => setSidebarOpen(false));
     el.btnOpenOnboardingSettings.addEventListener("click", openOnboardingSettings);
+    if (el.onboardingSteps) {
+      el.onboardingSteps.querySelectorAll(".onboarding-step").forEach((btn) => {
+        btn.addEventListener("click", () => openOnboardingStep(btn.dataset.onboardStep));
+      });
+    }
+    if (el.settingsTabs) {
+      el.settingsTabs.addEventListener("click", (ev) => {
+        const btn = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".settings-tab") : null;
+        if (btn) setSettingsTab(btn.dataset.settingsTab);
+      });
+      el.settingsTabs.addEventListener("keydown", (ev) => {
+        const idx = SETTINGS_TABS.indexOf(state.settingsTab);
+        let next = -1;
+        if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = (idx + 1) % SETTINGS_TABS.length;
+        else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") next = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+        else if (ev.key === "Home") next = 0;
+        else if (ev.key === "End") next = SETTINGS_TABS.length - 1;
+        if (next < 0) return;
+        ev.preventDefault();
+        setSettingsTab(SETTINGS_TABS[next], { focus: true });
+      });
+    }
+    if (el.windowSelect) el.windowSelect.addEventListener("change", renderOnboarding);
+    window.addEventListener("resize", () => {
+      // 폭이 넓어져 서랍이 옆자리로 바뀌면 가림막 상태가 남지 않게 맞춰요.
+      if (state.wasDesktop !== isDesktop()) {
+        state.wasDesktop = isDesktop();
+        if (!state.wasDesktop && el.app.dataset.sidebar === "open") setSidebarOpen(false, { skipFocus: true });
+      }
+    });
     if (el.btnTheater) el.btnTheater.addEventListener("click", toggleTheaterMode);
     if (el.btnDockFit) el.btnDockFit.addEventListener("click", fitDockNow);
     if (el.btnDockExit) el.btnDockExit.addEventListener("click", exitTheaterMode);
@@ -9917,6 +10251,7 @@
     }
     el.btnStart.addEventListener("click", startWatcher);
     el.btnStop.addEventListener("click", stopWatcher);
+    document.querySelectorAll('[data-action="quit-app"]').forEach((btn) => btn.addEventListener("click", () => quitApp(btn)));
     el.btnPause.addEventListener("click", togglePause);
     el.btnCaptureNow.addEventListener("click", captureNow);
     el.btnResetCount.addEventListener("click", resetCount);
@@ -9948,12 +10283,6 @@
         el.geminiModel.value = preset.model;
         syncModelControls("gemini_native");
         showToast(`${btn.textContent} 주소와 기본 모델명을 채웠습니다.`);
-      });
-    });
-
-    document.querySelectorAll(".model-chip[data-model-provider]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        selectModelForProvider(btn.dataset.modelProvider, btn.dataset.modelId);
       });
     });
 
@@ -10096,15 +10425,17 @@
     if (el.btnStickerSave) el.btnStickerSave.addEventListener("click", saveStickerMeta);
     if (el.btnStickerDelete) el.btnStickerDelete.addEventListener("click", deleteSticker);
     if (el.btnStickerPicker) el.btnStickerPicker.addEventListener("click", toggleStickerPopover);
-    if (el.stickerPickerFilter) el.stickerPickerFilter.addEventListener("input", renderStickerPopover);
+    if (el.stickerPickerFilter) {
+      el.stickerPickerFilter.addEventListener("input", renderStickerPopover);
+      // 채팅 입력칸과 같은 폼 안에 있어, 막지 않으면 검색 Enter 가 쓰던 글을 보내요.
+      el.stickerPickerFilter.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") ev.preventDefault();
+      });
+    }
     if (el.btnOpenStickerPanel) {
       el.btnOpenStickerPanel.addEventListener("click", () => {
         closeStickerPopover();
-        setSidebarOpen(true);
-        if (el.panelStickers) {
-          el.panelStickers.open = true;
-          window.setTimeout(() => el.panelStickers.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
-        }
+        revealPanel(el.panelStickers);
       });
     }
     document.addEventListener("click", (ev) => {
@@ -10227,7 +10558,13 @@
     el.chatScroll.addEventListener("scroll", () => {
       const near = isNearBottom();
       state.autoFollow = near;
-      if (near) el.btnScrollBottom.hidden = true;
+      if (near) {
+        state.unreadBelow = 0;
+        el.btnScrollBottom.dataset.unread = "0";
+        el.btnScrollBottom.hidden = true;
+      } else if (el.chatList.children.length > 0) {
+        el.btnScrollBottom.hidden = false;
+      }
     });
     el.btnScrollBottom.addEventListener("click", () => scrollToBottom(true));
 
@@ -10264,6 +10601,7 @@
     });
 
     document.addEventListener("keydown", (ev) => {
+      if (trapModalTab(ev)) return;
       if (ev.key === "Escape" && el.shortcutsModal && !el.shortcutsModal.hidden) {
         closeShortcutsModal();
         return;
@@ -10290,6 +10628,16 @@
       }
       if (ev.key === "Escape" && !isDesktop() && el.app.dataset.sidebar === "open") {
         setSidebarOpen(false);
+        return;
+      }
+      if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.isComposing && !isEditableTarget(ev.target) && !getOpenModal()) {
+        ev.preventDefault();
+        if (el.chatInput) el.chatInput.focus();
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key === "," && !getOpenModal()) {
+        ev.preventDefault();
+        toggleSidebar();
         return;
       }
       if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.isComposing && !isEditableTarget(ev.target)) {
@@ -10353,6 +10701,7 @@
     restoreDisplayPrefs();
     initSidebar();
     syncProviderView();
+    buildModelChips();
     MODEL_PROVIDERS.forEach(syncModelControls);
     updatePersonaCount();
     syncAuthorNoteUi({ skipInput: true });

@@ -47,13 +47,57 @@ _LEADING_EMOJI_RE = re.compile(
 )
 
 
+def _decode_text(raw: bytes) -> str:
+    """UTF-8을 먼저 보고, 메모장·옛 도구가 만든 UTF-16·CP949 파일도 글자가 깨지지 않게 읽습니다."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        encodings: tuple[str, ...] = ("utf-16",)
+    else:
+        encodings = ("utf-8-sig", "cp949")
+    for enc in encodings:
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("파일의 글자 인코딩을 알 수 없어요. UTF-8로 다시 저장해 주세요.")
+
+
+def _load_json_object(text: str) -> dict[str, Any]:
+    try:
+        obj = json.loads(text, strict=False)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"카드 JSON 형식이 올바르지 않아요 ({exc.lineno}번째 줄 근처).") from exc
+    except RecursionError as exc:
+        raise ValueError("카드 JSON이 너무 깊게 겹쳐 있어 읽을 수 없어요.") from exc
+    if not isinstance(obj, dict):
+        raise ValueError("JSON 카드는 객체 형식이어야 합니다.")
+    return obj
+
+
 def _b64_decode_utf8(data: bytes) -> str:
+    """base64로 감싼 카드 글을 풉니다. 감싸지 않고 JSON을 그대로 넣은 카드도 받습니다."""
+    if data.lstrip()[:1] == b"{":
+        return data.decode("utf-8")
     cleaned = re.sub(rb"\s+", b"", data)
     pad = (-len(cleaned)) % 4
     if pad:
         cleaned += b"=" * pad
     raw = base64.b64decode(cleaned)
     return raw.decode("utf-8")
+
+
+_MACRO_RE = re.compile(r"\{\{\s*(char|user)\s*\}\}|<(bot|user)>", re.IGNORECASE)
+_MACRO_COMMENT_RE = re.compile(r"\{\{//.*?\}\}", re.DOTALL)
+
+
+def fill_name_macros(text: str, char_name: str, user_name: str) -> str:
+    """카드에 적힌 {{char}}·{{user}} 자리표시를 실제 이름으로 바꿉니다."""
+    if not text or ("{{" not in text and "<" not in text):
+        return text
+
+    def _name(m: re.Match[str]) -> str:
+        return char_name if (m.group(1) or m.group(2)).lower() in ("char", "bot") else user_name
+
+    return _MACRO_RE.sub(_name, _MACRO_COMMENT_RE.sub("", text))
 
 
 def _decompress_bounded(data: bytes, max_bytes: int = MAX_CARD_BYTES) -> bytes:
@@ -116,11 +160,9 @@ def _extract_png_card_json(raw: bytes) -> tuple[dict[str, Any], str]:
     for key in ("ccv3", "chara"):
         if key in found:
             try:
-                obj = json.loads(found[key])
-            except Exception:
+                return _load_json_object(found[key]), key
+            except ValueError:
                 continue
-            if isinstance(obj, dict):
-                return obj, key
     raise ValueError("PNG 파일에 SillyTavern 캐릭터 카드 메타데이터(ccv3/chara)가 없습니다.")
 
 
@@ -160,8 +202,10 @@ def _parse_entries(book: Any) -> list[dict[str, Any]]:
         if raw_id is None and dict_key is not None and dict_key.strip():
             raw_id = dict_key
         eid = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else f"idx_{idx}"
-        if eid in seen_ids:
-            eid = f"{eid}_{idx}"
+        base_id, bump = eid, idx
+        while eid in seen_ids:
+            eid = f"{base_id}_{bump}"
+            bump += 1
         seen_ids.add(eid)
 
         title = str(entry.get("comment") or entry.get("name") or "").strip()
@@ -185,7 +229,7 @@ def _parse_entries(book: Any) -> list[dict[str, Any]]:
             raw_order = entry.get("order")
         try:
             order_val = int(raw_order) if raw_order is not None else 0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             order_val = 0
 
         is_world = bool(_WORLD_TAG_RE.search(title))
@@ -270,12 +314,10 @@ def load_card(path: Path | str, source: str = "file") -> dict[str, Any]:
         obj, chunk_key = _extract_png_card_json(raw)
         card = _normalize_st_card(obj, fallback_name, f"png:{chunk_key}")
     elif ext == ".json":
-        obj = json.loads(raw.decode("utf-8-sig"))
-        if not isinstance(obj, dict):
-            raise ValueError("JSON 카드는 객체 형식이어야 합니다.")
+        obj = _load_json_object(_decode_text(raw))
         card = _normalize_st_card(obj, fallback_name, "json")
     else:
-        text = raw.decode("utf-8-sig").replace("\r\n", "\n").strip()
+        text = _decode_text(raw).replace("\r\n", "\n").strip()
         card = {
             "name": fallback_name,
             "spec": ext.lstrip("."),
@@ -816,27 +858,50 @@ def _build_system_prompt_with_stats(
 
     card_name = str(card.get("name") or "동행").strip()
     meta_parts = [f"\n\n## Card Overview: {card_name}"]
-    desc = str(card.get("description") or "").strip()
-    pers = str(card.get("personality") or "").strip()
-    scen = str(card.get("scenario") or "").strip()
-    base_budget = 2200 if is_compact else 16000
-    if desc:
-        meta_parts.append(_compact_entry_text(desc, base_budget))
-    if pers:
-        meta_parts.append("Personality:\n" + _compact_entry_text(pers, 1000 if is_compact else 6000))
-    if scen and not is_compact:
+    user_label = re.sub(r"\s+", " ", str(persona_name or "")).strip()[:60] or "the user"
+
+    def _fill(raw_text: Any) -> str:
+        return fill_name_macros(str(raw_text or "").strip(), card_name, user_label).strip()
+
+    desc = _fill(card.get("description"))
+    pers = _fill(card.get("personality"))
+    scen = _fill(card.get("scenario"))
+    examples = re.sub(r"(?:\s*<START>\s*)+", "\n---\n", _fill(card.get("mes_example")), flags=re.IGNORECASE).strip("- \n")
+    # [붙일 제목, 원문, 글자 한도] — 자리가 모자라면 뒤쪽(말투 예시 → 배경 → 성격 → 소개)부터 줄입니다.
+    overview: list[list[Any]] = [["", desc, 2200 if is_compact else 16000]]
+    overview.append(["Personality:\n", pers, 1000 if is_compact else 6000])
+    if not is_compact:
         if effective_watch_mode == "video":
             scen_ctx = "watching a video together with the user"
         elif effective_watch_mode == "general":
             scen_ctx = "viewing a shared screen together with the user"
         else:
             scen_ctx = "watching the player play a PC game together"
-        meta_parts.append(f"Background scenario (context only; remember you are currently {scen_ctx}):\n" + _compact_entry_text(scen, 6000))
+        overview.append([f"Background scenario (context only; remember you are currently {scen_ctx}):\n", scen, 6000])
+    overview.append(
+        ["Speech examples (copy only the voice and wording style, never the events):\n", examples, 900 if is_compact else 6000]
+    )
 
-    meta_block = "\n".join(meta_parts)
-    if used_len + len(meta_block) <= body_cap:
-        sections.append(meta_block)
-        used_len += len(meta_block)
+    def _overview_block() -> str:
+        lines = [f"\n\n## Card Overview: {card_name}"]
+        lines += [title + _compact_entry_text(text, cap) for title, text, cap in overview if text and cap > 0]
+        return "\n".join(lines)
+
+    meta_block = _overview_block()
+    room = body_cap - used_len
+    if len(meta_block) > room:
+        if chosen_entries and room > 2000:
+            room = int(room * 0.6)  # 고른 항목이 들어갈 자리는 남겨 둡니다.
+        for part in reversed(overview):
+            over = len(meta_block) - room
+            if over <= 0:
+                break
+            cap = min(part[2], len(part[1])) - over - 20
+            part[2] = cap if cap >= 80 else 0
+            meta_block = _overview_block()
+        meta_block = meta_block[: max(0, room)]
+    sections.append(meta_block)
+    used_len += len(meta_block)
 
     if chosen_entries:
         world_entries = [e for e in chosen_entries if e.get("is_world") and not e.get("is_character")]
@@ -857,7 +922,7 @@ def _build_system_prompt_with_stats(
         total_ord = len(ordered)
         for idx, entry in enumerate(ordered):
             eid = str(entry["id"])
-            orig_text = str(entry.get("content") or "").strip()
+            orig_text = _fill(entry.get("content"))
             orig_len = len(orig_text)
             left = body_cap - used_len
             if left < 160:

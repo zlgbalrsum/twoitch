@@ -17,6 +17,10 @@ import urllib.parse
 import requests
 
 from . import llm_client
+from . import models as models_table
+from .config import is_local_url
+from .netutil import describe_http_error, describe_network_error, response_json, response_text
+from .storage import atomic_write_bytes
 
 _MAX_TTS_TEXT_CHARS = 500
 _MAX_CACHE_FILES = 300
@@ -33,16 +37,6 @@ _PAREN_WIDE_RE = re.compile(r"（[^（）]*）")
 _MARKDOWN_RE = re.compile(r"[*`#~]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
-_ELEVENLABS_MODEL_PRIORITY = (
-    "eleven_v4",
-    "eleven_multilingual_v2",
-    "eleven_flash_v2_5",
-)
-_OPENAI_TTS_PRESET_MODELS: tuple[dict[str, str], ...] = (
-    {"id": "gpt-4o-mini-tts", "name": "gpt-4o-mini-tts"},
-    {"id": "tts-1", "name": "tts-1"},
-    {"id": "tts-1-hd", "name": "tts-1-hd"},
-)
 _OPENAI_TTS_PRESET_VOICES: tuple[str, ...] = (
     "alloy",
     "ash",
@@ -129,11 +123,6 @@ def _check_http_url(raw: str, label: str = "base_url") -> str:
     return val
 
 
-def _is_local_host(url: str) -> bool:
-    host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
-    return host in ("127.0.0.1", "localhost", "::1")
-
-
 def _close_resp(resp: Any) -> None:
     close_fn = getattr(resp, "close", None)
     if callable(close_fn):
@@ -180,7 +169,7 @@ def _read_bounded_audio(resp: requests.Response, label: str) -> bytes:
 def _extract_http_error(resp: requests.Response, secrets: list[str]) -> str:
     detail = ""
     try:
-        data = resp.json()
+        data = response_json(resp)
         if isinstance(data, dict):
             err = data.get("detail") or data.get("error") or data.get("message")
             if isinstance(err, dict):
@@ -190,11 +179,51 @@ def _extract_http_error(resp: requests.Response, secrets: list[str]) -> str:
         elif isinstance(data, list) and data and isinstance(data[0], dict):
             detail = str(data[0].get("message") or data[0].get("error") or data[0])
     except Exception:
-        txt = getattr(resp, "text", "")
-        if isinstance(txt, str):
-            detail = txt.strip()[:240]
-    detail = llm_client.redact(detail or f"HTTP {resp.status_code}", secrets)
-    return detail[:280]
+        detail = response_text(resp).strip()[:240]
+    hint = describe_http_error(resp.status_code, detail)
+    detail = llm_client.redact(detail or f"HTTP {resp.status_code}", secrets)[:280]
+    return f"{detail} — {hint}" if hint else detail
+
+
+def _is_audio(data: bytes, content_type: str = "") -> bool:
+    """앞부분을 보고 음성인지 가립니다. 서버가 붙인 형식 이름보다 실제 내용을 먼저 믿습니다."""
+    head = data[:512]
+    if head.startswith((b"RIFF", b"ID3", b"OggS", b"fLaC", b"\x1aE\xdf\xa3")) or head[4:8] == b"ftyp":
+        return True
+    if len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
+        return True
+    ctype = content_type.lower()
+    if not head or ctype.startswith("text/") or "json" in ctype:
+        return False
+    try:
+        text = head.decode("utf-8", errors="strict" if len(data) <= 512 else "ignore")
+    except UnicodeDecodeError:
+        return True
+    return any(ch < " " and ch not in "\t\r\n" for ch in text)
+
+
+def _read_audio(resp: requests.Response, label: str, secrets: list[str]) -> bytes:
+    """음성 본문을 읽습니다. 200으로 온 오류 글·안내 페이지는 음성으로 굳히지 않고 오류로 알립니다."""
+    hdrs = getattr(resp, "headers", None)
+    raw_ct = (hdrs.get("content-type") or hdrs.get("Content-Type")) if hasattr(hdrs, "get") else ""
+    audio = _read_bounded_audio(resp, label)
+    if audio and not _is_audio(audio, raw_ct if isinstance(raw_ct, str) else ""):
+        body = audio[:800].decode("utf-8", errors="replace").strip()[:200]
+        raise TTSError(llm_client.redact(f"{label} 서버가 음성 대신 다른 내용을 보냈어요. 주소와 모델을 확인해 주세요. ({body})", secrets), 502)
+    return audio
+
+
+def _cut_at_boundary(text: str, limit: int) -> str:
+    """길이 제한에 걸리면 낱말 중간이 아니라 문장(없으면 띄어쓰기) 끝에서 자릅니다."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    floor = limit // 2
+    end = max(head.rfind(ch) for ch in ".!?…。！？")
+    if end >= floor:
+        return head[: end + 1]
+    space = head.rfind(" ")
+    return head[:space].rstrip() if space >= floor else head
 
 
 def strip_text_for_tts(text: str) -> str:
@@ -212,15 +241,15 @@ def strip_text_for_tts(text: str) -> str:
             break
     out = _MARKDOWN_RE.sub("", out)
     out = _WHITESPACE_RE.sub(" ", out).strip()
-    return out[:_MAX_TTS_TEXT_CHARS]
+    return _cut_at_boundary(out, _MAX_TTS_TEXT_CHARS)
 
 
 def _elevenlabs_model_rank(model_id: str) -> tuple[int, str]:
     low = model_id.strip().lower()
-    for idx, pref in enumerate(_ELEVENLABS_MODEL_PRIORITY):
+    for idx, pref in enumerate(models_table.ELEVENLABS_TTS_ORDER):
         if low == pref or low.startswith(pref + "_"):
             return (idx, low)
-    return (len(_ELEVENLABS_MODEL_PRIORITY), low)
+    return (len(models_table.ELEVENLABS_TTS_ORDER), low)
 
 
 def _openai_preset_voices() -> list[dict[str, str]]:
@@ -259,14 +288,14 @@ def list_tts_models(
         try:
             resp = _http_get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
-            raise TTSError(llm_client.redact(f"ElevenLabs 모델 조회 실패: {exc}", secrets), 502) from exc
+            raise TTSError(llm_client.redact(f"ElevenLabs 모델 조회 실패: {describe_network_error(exc)} ({exc})", secrets), 502) from exc
         if 300 <= resp.status_code < 400:
             _close_resp(resp)
             raise TTSError("ElevenLabs 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
         if resp.status_code >= 400:
             raise TTSError(f"ElevenLabs 모델 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
         try:
-            raw = resp.json()
+            raw = response_json(resp)
         except Exception as exc:
             raise TTSError("ElevenLabs 모델 응답을 JSON으로 해석하지 못했어요.", 502) from exc
         items = raw if isinstance(raw, list) else (raw.get("models") if isinstance(raw, dict) else [])
@@ -291,9 +320,18 @@ def list_tts_models(
         return {"ok": True, "provider": "elevenlabs", "source": "remote", "models": models, "warning": ""}
 
     if prov == "openai_tts":
-        presets = [dict(x) for x in _OPENAI_TTS_PRESET_MODELS]
+        presets = models_table.openai_tts_models()
         base = _check_http_url(base_url or cfg.get("openai_tts_base_url") or "https://api.openai.com/v1")
-        if not key and not _is_local_host(base):
+        official = models_table.is_official_openai(base)
+        if official and not presets:
+            return {
+                "ok": True,
+                "provider": "openai_tts",
+                "source": "preset",
+                "models": [],
+                "warning": "OpenAI 읽어 주기 모델은 모두 끝났어요. 다른 음성 서비스를 골라 주세요.",
+            }
+        if not key and not is_local_url(base):
             return {
                 "ok": True,
                 "provider": "openai_tts",
@@ -321,14 +359,14 @@ def list_tts_models(
                     "models": presets,
                     "warning": f"원격 모델 조회 실패({resp.status_code})로 기본 목록을 표시해요: {_extract_http_error(resp, secrets)}",
                 }
-            data = resp.json()
+            data = response_json(resp)
             raw_list = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
             seen: set[str] = set()
             tts_first: list[dict[str, str]] = []
             others: list[dict[str, str]] = []
             for item in raw_list or []:
                 mid = str(item.get("id") if isinstance(item, dict) else item or "").strip()
-                if not mid or mid in seen:
+                if not mid or mid in seen or (official and models_table.is_ended(mid)):
                     continue
                 seen.add(mid)
                 entry = {"id": mid, "name": mid}
@@ -382,14 +420,14 @@ def list_tts_voices(
         try:
             resp = _http_get(url, headers={"xi-api-key": key}, timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
-            raise TTSError(llm_client.redact(f"ElevenLabs 보이스 조회 실패: {exc}", secrets), 502) from exc
+            raise TTSError(llm_client.redact(f"ElevenLabs 보이스 조회 실패: {describe_network_error(exc)} ({exc})", secrets), 502) from exc
         if 300 <= resp.status_code < 400:
             _close_resp(resp)
             raise TTSError("ElevenLabs 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
         if resp.status_code >= 400:
             raise TTSError(f"ElevenLabs 보이스 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
         try:
-            raw = resp.json()
+            raw = response_json(resp)
         except Exception as exc:
             raise TTSError("ElevenLabs 보이스 응답을 JSON으로 해석하지 못했어요.", 502) from exc
         items = raw.get("voices") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
@@ -444,7 +482,7 @@ def list_tts_voices(
                     "voices": presets,
                     "warning": f"커스텀 보이스 조회 실패({resp.status_code})로 기본 10종을 표시해요.",
                 }
-            data = resp.json()
+            data = response_json(resp)
             raw_list = data if isinstance(data, list) else (data.get("voices") or data.get("data") or [] if isinstance(data, dict) else [])
             voices: list[dict[str, str]] = []
             for item in raw_list:
@@ -480,13 +518,13 @@ def list_tts_voices(
         try:
             resp = _http_get(f"{base}/speakers", timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
-            raise TTSError(llm_client.redact(f"VOICEVOX 연결 실패: {exc}", secrets), 502) from exc
+            raise TTSError(llm_client.redact(f"VOICEVOX 연결 실패: {describe_network_error(exc)} ({exc})", secrets), 502) from exc
         if 300 <= resp.status_code < 400:
             raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
         if resp.status_code >= 400:
             raise TTSError(f"VOICEVOX 화자 조회 실패 ({resp.status_code}): {_extract_http_error(resp, secrets)}", resp.status_code)
         try:
-            raw = resp.json()
+            raw = response_json(resp)
         except Exception as exc:
             raise TTSError("VOICEVOX 화자 응답을 JSON으로 해석하지 못했어요.", 502) from exc
         voices: list[dict[str, str]] = []
@@ -621,9 +659,25 @@ def clear_cache(cache_dir: Path | str) -> dict[str, int]:
     return {"removed_files": removed_files, "freed_bytes": freed_bytes}
 
 
+def _may_exceed_cache_limit(base: Path) -> bool:
+    """합성할 때마다 파일별 경로 검증을 돌지 않도록 개수·크기만 먼저 빠르게 셉니다."""
+    count = 0
+    total = 0
+    try:
+        with os.scandir(base) as it:
+            for entry in it:
+                count += 1
+                total += entry.stat(follow_symlinks=False).st_size
+    except OSError:
+        return True
+    return count > _MAX_CACHE_FILES or total > _MAX_CACHE_BYTES
+
+
 def _prune_cache_locked(cache_dir: Path) -> None:
     base = _resolve_safe_cache_dir(cache_dir)
     if base is None:
+        return
+    if not _may_exceed_cache_limit(base):
         return
     files, total_bytes = _iter_cache_audio_entries_locked(base)
     if len(files) <= _MAX_CACHE_FILES and total_bytes <= _MAX_CACHE_BYTES:
@@ -716,7 +770,7 @@ def synthesize_speech(
             raise TTSError("ElevenLabs API 키를 먼저 입력하거나 저장해 주세요.", 400)
         if not _ELEVENLABS_VOICE_ID_RE.fullmatch(vid):
             raise TTSError("올바른 ElevenLabs 보이스 ID가 필요해요.", 400)
-        model_id = str(cfg.get("elevenlabs_model") or "eleven_v4").strip() or "eleven_v4"
+        model_id = str(cfg.get("elevenlabs_model") or models_table.ELEVENLABS_TTS).strip() or models_table.ELEVENLABS_TTS
         def _unit_float(val: Any, default: float) -> float:
             if isinstance(val, bool) or val is None:
                 return default
@@ -748,9 +802,9 @@ def synthesize_speech(
         )
     elif prov == "openai_tts":
         base = _check_http_url(cfg.get("openai_tts_base_url") or "https://api.openai.com/v1")
-        if not key and not _is_local_host(base):
+        if not key and not is_local_url(base):
             raise TTSError("OpenAI TTS API 키를 먼저 입력하거나 저장해 주세요.", 400)
-        model_id = str(cfg.get("openai_tts_model") or "gpt-4o-mini-tts").strip() or "gpt-4o-mini-tts"
+        model_id = str(cfg.get("openai_tts_model") or models_table.OPENAI_TTS).strip() or models_table.OPENAI_TTS
         eff_voice = vid or "alloy"
         cache_spec.update({"base": base, "voice": eff_voice, "model": model_id})
     else:
@@ -782,7 +836,7 @@ def synthesize_speech(
             if not _is_link_or_junction(raw_cache_file) and cache_file.is_file():
                 try:
                     data = cache_file.read_bytes()
-                    if data:
+                    if _is_audio(data):
                         os.utime(cache_file, None)
                         return data, content_type, True
                 except OSError:
@@ -851,7 +905,7 @@ def synthesize_speech(
                     err_txt = _extract_http_error(resp, secrets)
                     _close_resp(resp)
                     raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
-                audio = _read_bounded_audio(resp, "ElevenLabs")
+                audio = _read_audio(resp, "ElevenLabs", secrets)
             elif prov == "openai_tts":
                 headers = {"Content-Type": "application/json"}
                 if key:
@@ -878,7 +932,7 @@ def synthesize_speech(
                     err_txt = _extract_http_error(resp, secrets)
                     _close_resp(resp)
                     raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
-                audio = _read_bounded_audio(resp, "OpenAI TTS")
+                audio = _read_audio(resp, "OpenAI TTS", secrets)
             else:
                 q_resp = _http_post(
                     f"{cache_spec['base']}/audio_query",
@@ -890,7 +944,7 @@ def synthesize_speech(
                     raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
                 if q_resp.status_code >= 400:
                     raise TTSError(f"VOICEVOX 쿼리 실패 ({q_resp.status_code}): {_extract_http_error(q_resp, secrets)}", q_resp.status_code)
-                query_obj = q_resp.json()
+                query_obj = response_json(q_resp)
                 if not isinstance(query_obj, dict):
                     raise TTSError("VOICEVOX 쿼리 응답 형식이 올바르지 않아요.", 502)
                 query_obj["speedScale"] = speed
@@ -909,13 +963,13 @@ def synthesize_speech(
                     err_txt = _extract_http_error(s_resp, secrets)
                     _close_resp(s_resp)
                     raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {err_txt}", s_resp.status_code)
-                audio = _read_bounded_audio(s_resp, "VOICEVOX")
+                audio = _read_audio(s_resp, "VOICEVOX", secrets)
         except TTSError:
             raise
         except requests.Timeout as exc:
             raise TTSError(llm_client.redact(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", secrets), 504) from exc
         except requests.RequestException as exc:
-            raise TTSError(llm_client.redact(f"TTS 네트워크 오류: {exc}", secrets), 502) from exc
+            raise TTSError(llm_client.redact(f"TTS 네트워크 오류: {describe_network_error(exc)} ({exc})", secrets), 502) from exc
         except Exception as exc:
             raise TTSError(llm_client.redact(f"TTS 처리 중 오류가 발생했어요: {exc}", secrets), 502) from exc
 
@@ -923,19 +977,11 @@ def synthesize_speech(
             raise TTSError("TTS 서버가 빈 오디오를 반환했어요.", 502)
 
         with _CACHE_LOCK:
-            tmp: Path | None = None
             try:
-                tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_bytes(audio)
-                os.replace(tmp, cache_file)
-                tmp = None
+                atomic_write_bytes(cache_file, audio, durable=False)
                 _prune_cache_locked(cache_dir)
             except OSError:
-                if tmp is not None:
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                pass
 
         assert my_flight is not None
         my_flight["audio"] = audio

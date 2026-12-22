@@ -11,8 +11,11 @@ import re
 import shutil
 import stat
 import threading
+import time
 from typing import Any
 import uuid
+
+from .storage import atomic_write_json, replace_with_retry
 
 SESSION_ID_RE = re.compile(r"^s_[a-f0-9]{10}$")
 MAX_SESSIONS = 100
@@ -23,6 +26,7 @@ VALID_SOURCE_MODES = {"", "game", "video", "general"}
 MAX_AUTHOR_NOTE_CHARS = 3000
 MAX_MEMORY_CHARS = 6000
 MAX_SESSION_MESSAGES = 400
+MAX_TRASH_FILES = 50
 _CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 
 
@@ -59,10 +63,14 @@ def _sanitize_author_note(raw: Any) -> str:
 def _sanitize_messages(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
-    out = [copy.deepcopy(m) for m in raw if isinstance(m, dict)]
+    out = [m for m in raw if isinstance(m, dict)]
     if len(out) > MAX_SESSION_MESSAGES:
         out = out[-MAX_SESSION_MESSAGES:]
-    return out
+    # 메시지는 대부분 단순 값뿐이라 얕은 복사로 충분하고, 중첩 값이 있을 때만 깊은 복사합니다.
+    return [
+        copy.deepcopy(m) if any(isinstance(v, (dict, list)) for v in m.values()) else dict(m)
+        for m in out
+    ]
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -98,20 +106,34 @@ def _parse_summarized_count(raw: Any) -> int:
         return 0
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    try:
-        with tmp.open("w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except Exception:
+def _atomic_write_json(path: Path, data: Any, *, durable: bool = True) -> None:
+    # 들여쓰기를 넣으면 순수 파이썬 인코더로 떨어져 몇 배 느려지므로 한 줄로 씁니다 (대사마다 저장).
+    atomic_write_json(path, data, indent=None, durable=durable)
+
+
+def _read_json(path: Path) -> Any:
+    """JSON을 읽습니다. 다른 프로그램이 잠깐 잡고 있으면(공유 위반) 짧게 다시 시도합니다."""
+    for delay in (0.03, 0.08, 0.2, None):
         try:
-            tmp.unlink(missing_ok=True)
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            raise
         except OSError:
-            pass
-        raise
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _count_ua(msgs: list[Any]) -> int:
+    return sum(1 for m in msgs if isinstance(m, dict) and m.get("role") in ("user", "assistant"))
+
+
+def _adjust_summarized_count(raw_msgs: Any, kept: list[dict[str, Any]], count: int) -> int:
+    """오래된 메시지를 잘라 냈으면 요약 완료 개수도 잘린 만큼 줄여 요약 누락을 막습니다."""
+    if not isinstance(raw_msgs, list):
+        return count
+    dropped = max(0, _count_ua(raw_msgs) - _count_ua(kept))
+    return max(0, count - dropped)
 
 
 def _make_summary(data: dict[str, Any]) -> dict[str, Any]:
@@ -172,7 +194,7 @@ class SessionStore:
         except OSError:
             pass
 
-    def _rebuild_index_from_files_locked(self) -> list[dict[str, Any]]:
+    def _rebuild_index_from_files_locked(self, *, write: bool = True) -> list[dict[str, Any]]:
         base = self._dir.resolve()
         recovered: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -189,7 +211,7 @@ class SessionStore:
             try:
                 if p.is_symlink() or not p.is_file() or p.resolve().parent != base:
                     continue
-                raw = json.loads(p.read_text(encoding="utf-8"))
+                raw = _read_json(p)
             except Exception:
                 continue
             if not isinstance(raw, dict):
@@ -217,17 +239,22 @@ class SessionStore:
             )
         recovered.sort(key=lambda x: x["updated_at"], reverse=True)
         recovered = recovered[:MAX_SESSIONS]
-        try:
-            self._write_index_locked(recovered)
-        except OSError:
-            pass
+        if write and recovered:
+            try:
+                self._write_index_locked(recovered)
+            except OSError:
+                pass
         return recovered
 
     def _read_index_locked(self) -> list[dict[str, Any]]:
         if not self._index_path.is_file():
-            return []
+            # 목록 파일만 없어졌고 대화 파일은 남아 있으면 파일에서 목록을 되살립니다.
+            return self._rebuild_index_from_files_locked()
         try:
-            raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+            raw = _read_json(self._index_path)
+        except OSError:
+            # 읽기 실패(잠금 등)는 손상이 아니므로 백업·덮어쓰기 없이 파일에서만 목록을 만듭니다.
+            return self._rebuild_index_from_files_locked(write=False)
         except Exception:
             self._backup_corrupt_index_locked()
             return self._rebuild_index_from_files_locked()
@@ -265,7 +292,8 @@ class SessionStore:
 
     def _write_index_locked(self, entries: list[dict[str, Any]]) -> None:
         ordered = sorted(entries, key=lambda x: str(x.get("updated_at") or ""), reverse=True)[:MAX_SESSIONS]
-        _atomic_write_json(self._index_path, {"sessions": ordered})
+        # 목록은 대화 파일에서 언제든 되살릴 수 있어 디스크 동기화를 기다리지 않습니다.
+        _atomic_write_json(self._index_path, {"sessions": ordered}, durable=False)
 
     def _upsert_index_locked(self, summary: dict[str, Any]) -> None:
         entries = [e for e in self._read_index_locked() if e["id"] != summary["id"]]
@@ -360,6 +388,10 @@ class SessionStore:
                 "updated_at": _now_iso(),
             }
             _atomic_write_json(self._session_path(new_sid), data)
+            try:
+                shutil.copy2(self._archive_path(norm), self._archive_path(new_sid))
+            except FileNotFoundError:
+                pass
             self._upsert_index_locked(_make_summary(data))
             return copy.deepcopy(data)
 
@@ -376,12 +408,15 @@ class SessionStore:
             if not path.is_file():
                 return None
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = _read_json(path)
             except Exception:
                 return None
             if not isinstance(raw, dict):
                 return None
-            sum_cnt = _parse_summarized_count(raw.get("summarized_count"))
+            msgs = _sanitize_messages(raw.get("messages"))
+            sum_cnt = _adjust_summarized_count(
+                raw.get("messages"), msgs, _parse_summarized_count(raw.get("summarized_count"))
+            )
             return {
                 "id": norm,
                 "title": _sanitize_title(raw.get("title"), "새 대화"),
@@ -389,7 +424,7 @@ class SessionStore:
                 "source_mode": _sanitize_source_mode(raw.get("source_mode")),
                 "source_process": _sanitize_source_process(raw.get("source_process")),
                 "author_note": _sanitize_author_note(raw.get("author_note")),
-                "messages": _sanitize_messages(raw.get("messages")),
+                "messages": msgs,
                 "memory_summary": _sanitize_memory(raw.get("memory_summary")),
                 "summarized_count": sum_cnt,
                 "updated_at": str(raw.get("updated_at") or _now_iso()),
@@ -415,6 +450,8 @@ class SessionStore:
                     prev_sm = existing.get("source_mode", "")
                     prev_sp = existing.get("source_process", "")
                     prev_an = existing.get("author_note", "")
+            msgs = _sanitize_messages(data.get("messages"))
+            sum_cnt = _adjust_summarized_count(data.get("messages"), msgs, sum_cnt)
             payload = {
                 "id": sid,
                 "title": _sanitize_title(data.get("title"), "새 대화"),
@@ -422,14 +459,14 @@ class SessionStore:
                 "source_mode": _sanitize_source_mode(data.get("source_mode")) if has_sm else prev_sm,
                 "source_process": _sanitize_source_process(data.get("source_process")) if has_sp else prev_sp,
                 "author_note": _sanitize_author_note(data.get("author_note")) if has_an else prev_an,
-                "messages": _sanitize_messages(data.get("messages")),
+                "messages": msgs,
                 "memory_summary": _sanitize_memory(data.get("memory_summary")),
                 "summarized_count": sum_cnt,
                 "updated_at": _now_iso(),
             }
             _atomic_write_json(path, payload)
             self._upsert_index_locked(_make_summary(payload))
-            return copy.deepcopy(payload)
+            return payload
 
     def update_session_source(self, sid: str, source_mode: str = "", source_process: str = "") -> dict[str, Any] | None:
         """세션의 최초/현재 출처 모드와 프로세스 메타데이터를 갱신합니다."""
@@ -498,6 +535,88 @@ class SessionStore:
             if not _is_link_or_junction(raw_path):
                 path = raw_path.resolve()
                 if path.parent == base and path.is_file():
-                    path.unlink(missing_ok=True)
+                    archived = self.load_archived(norm)
+                    trash = self._trash_path(norm, "deleted")
+                    replace_with_retry(path, trash)
+                    if archived:
+                        self._drop_archive(norm, trash.with_suffix(".jsonl"))
+                    self._prune_trash()
                     removed_file = True
             return removed_index or removed_file
+
+    # --- 넘친 대화 보관 / 휴지 폴더 ---
+    def _archive_path(self, sid: str) -> Path:
+        return self._dir / "archive" / f"{self._session_path(sid).stem}.jsonl"
+
+    def archive_messages(self, sid: str, msgs: list[dict[str, Any]]) -> bool:
+        """방에 다 못 담는 오래된 대화를 보관 파일 끝에 덧붙입니다. 그 방의 첫 보관이면 True 입니다."""
+        with self._lock:
+            path = self._archive_path(sid)
+            first = not path.exists()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8", newline="\n") as fp:
+                fp.write("".join(json.dumps(m, ensure_ascii=False) + "\n" for m in msgs))
+            return first
+
+    def load_archived(self, sid: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            try:
+                lines = self._archive_path(sid).read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                return out
+        for line in lines:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue  # 쓰다가 꺼진 마지막 줄만 건너뜁니다.
+            if isinstance(item, dict):
+                out.append(item)
+        return out
+
+    def _drop_archive(self, sid: str, move_to: Path | None = None) -> None:
+        path = self._archive_path(sid)
+        if move_to is not None and path.exists():
+            replace_with_retry(path, move_to)
+        path.unlink(missing_ok=True)
+
+    def _trash_path(self, sid: str, why: str) -> Path:
+        folder = self._dir / "trash"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / f"{self._session_path(sid).stem}.{why}.{time.time_ns():020d}.json"
+
+    def _prune_trash(self) -> None:
+        """휴지 폴더에는 최근 것만 남깁니다."""
+        def stamp(p: Path) -> str:
+            return p.name.split(".")[-2]
+
+        try:
+            files = sorted((self._dir / "trash").glob("s_*.json"), key=stamp, reverse=True)
+            for old in files[MAX_TRASH_FILES:]:
+                old.unlink(missing_ok=True)
+                old.with_suffix(".jsonl").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def trash_cleared(self, sid: str, messages: list[dict[str, Any]], summarized_count: int) -> str:
+        """비우기 직전의 대화(보관분 포함)를 휴지 폴더에 적고 파일 이름을 돌려줍니다."""
+        with self._lock:
+            archived = self.load_archived(sid)
+            path = self._trash_path(sid, "cleared")
+            _atomic_write_json(path, {"messages": [*archived, *messages], "summarized_count": summarized_count})
+            self._drop_archive(sid)
+            self._prune_trash()
+            return path.name
+
+    def latest_cleared(self, sid: str) -> str:
+        """이 방에서 마지막으로 비운 대화의 휴지 파일 이름(없으면 빈 글)."""
+        try:
+            return max((p.name for p in (self._dir / "trash").glob(f"{self._session_path(sid).stem}.cleared.*.json")), default="")
+        except (OSError, ValueError):
+            return ""
+
+    def read_cleared(self, name: str) -> dict[str, Any]:
+        return _read_json(self._dir / "trash" / Path(name).name)
+
+    def forget_cleared(self, name: str) -> None:
+        (self._dir / "trash" / Path(name).name).unlink(missing_ok=True)

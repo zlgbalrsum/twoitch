@@ -1,0 +1,62 @@
+"""모델 이름을 쓰는 곳은 모두 여기를 봅니다. 이름 · 종료일 · 기본값의 원본은 생성 파일 shared_info.py 예요."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+import urllib.parse
+
+from .shared_info import SHARED, is_ended, model_info
+
+_CHAT = SHARED["defaults"]["chat"]
+OPENAI_CHAT = str(_CHAT["openai"]["standard"])
+GEMINI_CHAT = str(_CHAT["gemini"]["standard"])
+ELEVENLABS_TTS = str(SHARED["defaults"]["voice"]["elevenlabs"])
+_VOICE_ROWS = [r for r in SHARED["voices"] if not r.get("use")]
+ELEVENLABS_TTS_ORDER = tuple(str(r["id"]) for r in _VOICE_ROWS if r["provider"] == "elevenlabs")
+OPENAI_TTS = next((str(r["id"]) for r in _VOICE_ROWS if r["provider"] == "openai"), "")
+_GEMINI_GEN_RE = re.compile(r"gemini-(\d+)")
+
+
+def gemini_suggestions() -> list[dict[str, Any]]:
+    return [{"id": m, "label": m, "vision": True} for m in _CHAT["gemini"]["suggest"] if not is_ended(m)]
+
+
+def openai_tts_models(day: str | None = None) -> list[dict[str, str]]:
+    """OpenAI 읽어 주기 모델. 종료일이 되면 저절로 목록에서 빠집니다."""
+    return [
+        {"id": str(r["id"]), "name": str(r["id"])}
+        for r in _VOICE_ROWS
+        if r["provider"] == "openai" and not re.search(r"\d{4}-\d{2}-\d{2}$", r["id"]) and not is_ended(r["id"], day)
+    ]
+
+
+def is_official_openai(base_url: Any) -> bool:
+    return urllib.parse.urlsplit(str(base_url or "https://api.openai.com")).hostname == "api.openai.com"
+
+
+def gemini_thinking_config(model: str, effort: str, budgets: dict[str, int]) -> dict[str, Any]:
+    """3세대부터는 생각 단계(thinkingLevel), 그 전은 토큰 수(thinkingBudget)로 보냅니다."""
+    levels = ((model_info(model) or {}).get("think") or {}).get("levels")
+    if not levels:
+        gen = _GEMINI_GEN_RE.search(str(model or "").lower())
+        if not gen or int(gen.group(1)) < 3:
+            return {"thinkingBudget": budgets[effort]}
+        levels = ["low", "medium", "high"]
+    return {"thinkingLevel": effort if effort in levels else levels[0]}
+
+
+def ended_choices(cfg: dict[str, Any], day: str | None = None) -> list[dict[str, str]]:
+    """지금 고른 모델 가운데 끝난 것. 요금이 달라질 수 있어 말없이 바꾸지 않고 알리기만 합니다."""
+    provider = str(cfg.get("provider") or "")
+    fields = {"openai_compat": "openai_model", "gemini_native": "gemini_model", "vertex_sa": "vertex_model"}
+    picked = [fields[provider]] if provider in fields else []
+    if cfg.get("tts_provider") == "openai_tts" and is_official_openai(cfg.get("openai_tts_base_url")):
+        picked.append("openai_tts_model")
+    out: list[dict[str, str]] = []
+    for field in picked:
+        name = str(cfg.get(field) or "")
+        if is_ended(name, day):
+            default = {"openai_model": OPENAI_CHAT, "openai_tts_model": ""}.get(field, GEMINI_CHAT)
+            out.append({"field": field, "model": name, "suggest": default})
+    return out

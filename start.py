@@ -19,10 +19,11 @@ import threading
 import time
 import webbrowser
 
-from app.config import ConfigStore
+from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
 from app.hotkeys import HotkeyManager
+from app.instance import InstanceLock
 from app.server import (
     DEFAULT_PORT,
     THEME_CHROME_PALETTE,
@@ -422,7 +423,7 @@ def _read_saved_theme_readonly(data_dir: Path) -> str:
     try:
         if not cfg_path.is_file() or cfg_path.is_symlink():
             return ""
-        obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+        obj = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         if isinstance(obj, dict):
             return str(obj.get("theme") or "").strip()
     except Exception:
@@ -524,9 +525,43 @@ def _enable_dpi_awareness() -> None:
         pass
 
 
+def _use_safe_console() -> None:
+    """출력을 파일로 돌리거나 옛 콘솔에서 켜도, 못 찍는 글자 때문에 꺼지지 않게 합니다."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace", line_buffering=True)
+            except (OSError, ValueError):
+                pass
+
+
+def _open_running_instance(lock: InstanceLock, args: argparse.Namespace) -> int:
+    port = lock.find_running_port()
+    if not port:
+        print("투위치가 이미 켜져 있는데 응답이 없어요. 잠시 뒤 다시 켜거나, 먼저 켠 창을 닫아 주세요.")
+        return 1
+    url = f"http://127.0.0.1:{port}"
+    print(f"투위치가 이미 켜져 있어요: {url}")
+    if not args.no_browser:
+        open_app_window(url, get_data_dir(), prefer_tab=args.tab)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    _use_safe_console()
     _enable_dpi_awareness()
     args = parse_args(argv)
+    lock = InstanceLock(get_data_dir())
+    if not lock.acquire():
+        return _open_running_instance(lock, args)
+    try:
+        return _run(args, lock)
+    finally:
+        lock.release()
+
+
+def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
     store = ConfigStore()
     engine = WatcherEngine(store, port=args.port)
     docker = WindowDocker(state_file=store.path.parent / "dock_state.json")
@@ -545,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
             logs_dir=store.path.parent / "logs",
             docker=docker,
         )
+        lock.publish_port(port)
         hk_status = hotkeys.start()
         engine.set_hotkeys_status(hk_status)
         url = f"http://127.0.0.1:{port}"

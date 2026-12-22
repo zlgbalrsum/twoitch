@@ -17,19 +17,16 @@ import os
 from pathlib import Path
 import queue
 import re
+import secrets
+import select
 import socket
-import tempfile
+import sys
 import threading
 import time
 from typing import Any
 import urllib.parse
 
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
-
-try:
-    import winreg
-except ImportError:  # pragma: no cover
-    winreg = None  # type: ignore[assignment]
+from PIL import Image, ImageOps
 
 from . import capture as capture_mod
 from . import card_loader
@@ -37,6 +34,15 @@ from . import config as config_mod
 from . import llm_client
 from . import tts as tts_mod
 from .tts import TTSError
+from .appearance import (
+    THEME_CHROME_PALETTE,
+    _get_favicon_bytes,
+    _list_installed_fonts,
+    _normalize_theme_key,
+    _parse_favicon_size,
+    build_chromium_theme_prefs,  # noqa: F401  (start.py가 이 모듈에서 가져다 씁니다)
+    render_favicon_png,
+)
 from .config import (
     ConfigStore,
     PROJECT_ROOT,
@@ -45,9 +51,11 @@ from .config import (
     parse_vertex_sa_json,
     resolve_cards_dir,
 )
+from .diagnostics import run_diagnostics
 from .dock import WindowDocker
 from .engine import WatcherEngine
 from .pilot import PilotError
+from .storage import atomic_write_bytes, replace_with_retry
 
 DEFAULT_PORT = 18770
 MAX_PORT_SCAN = 20  # 18770 ~ 18790
@@ -71,98 +79,6 @@ _STICKER_MIME = {
 }
 SSE_PING_INTERVAL = 15.0
 
-THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
-    "folklore": {
-        "dark": True,
-        "caption": "#1c0709",
-        "text": "#f5e9ea",
-        "icon_bg": "#5c141c",
-        "icon_fg": "#f7e8ea",
-        "dot": "#ff4d5a",
-        "border": "#8a2430",
-    },
-    "halo_dark": {
-        "dark": True,
-        "caption": "#0f172a",
-        "text": "#e2e8f0",
-        "icon_bg": "#1e3a5f",
-        "icon_fg": "#e0f2fe",
-        "dot": "#38bdf8",
-        "border": "#335c8a",
-    },
-    "halo_light": {
-        "dark": False,
-        "caption": "#f2efe8",
-        "text": "#1f2430",
-        "icon_bg": "#233044",
-        "icon_fg": "#f8f6f1",
-        "dot": "#c2410c",
-        "border": "#3b4c66",
-    },
-    "default": {
-        "dark": True,
-        "caption": "#121216",
-        "text": "#efeff1",
-        "icon_bg": "#3b2d66",
-        "icon_fg": "#f3efff",
-        "dot": "#a970ff",
-        "border": "#604aa3",
-    },
-    "light": {
-        "dark": False,
-        "caption": "#f6f7f9",
-        "text": "#18181b",
-        "icon_bg": "#27272a",
-        "icon_fg": "#ffffff",
-        "dot": "#772ce8",
-        "border": "#3f3f46",
-    },
-}
-_FAVICON_ALLOWED_SIZES: frozenset[int] = frozenset({16, 20, 24, 32, 36, 40, 48, 64, 96, 128, 192, 256})
-_FAVICON_DEFAULT_PNG_SIZE = 256
-_FAVICON_ICO_SIZES: tuple[tuple[int, int], ...] = (
-    (16, 16),
-    (24, 24),
-    (32, 32),
-    (48, 48),
-    (64, 64),
-    (128, 128),
-    (256, 256),
-)
-_FAVICON_CACHE_LOCK = threading.Lock()
-_FAVICON_CACHE: dict[tuple[str, str], bytes] = {}
-_FAVICON_PNG_CACHE: dict[tuple[str, int], bytes] = {}
-
-
-def _normalize_theme_key(raw: Any) -> str:
-    key = str(raw or "").strip().lower()
-    if key == "office":
-        return "halo_dark"
-    if key in THEME_CHROME_PALETTE:
-        return key
-    return "folklore"
-
-
-def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
-    s = str(hex_str or "").strip().lstrip("#")
-    val = int(s, 16)
-    return (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF
-
-
-def build_chromium_theme_prefs(theme: Any) -> dict[str, Any]:
-    """THEME_CHROME_PALETTE 단일 원본에서 Chromium browser.theme 딕셔너리를 생성합니다."""
-    pal = THEME_CHROME_PALETTE[_normalize_theme_key(theme)]
-    caption = str(pal["caption"]).strip().lstrip("#")
-    r, g, b = _hex_to_rgb(caption)
-    return {
-        "color_scheme2": 2 if bool(pal["dark"]) else 1,
-        "user_color2": (0xFF000000 | int(caption, 16)) - 0x100000000,
-        "color_variant2": 1,
-        "is_grayscale2": (max(r, g, b) - min(r, g, b)) <= 6,
-        "follows_system_colors": False,
-    }
-
-
 _LAUNCHED_THEME_LOCK = threading.Lock()
 _ENV_WINDOW_THEME = str(os.environ.get("GAME_BUDDY_WINDOW_THEME") or "").strip()
 _LAUNCHED_WINDOW_THEME: str = _normalize_theme_key(_ENV_WINDOW_THEME) if _ENV_WINDOW_THEME else ""
@@ -178,214 +94,12 @@ def set_launched_window_theme(theme: Any) -> str:
         return _LAUNCHED_WINDOW_THEME
 
 
-def _render_favicon_svg(theme: str) -> bytes:
-    pal = THEME_CHROME_PALETTE[_normalize_theme_key(theme)]
-    bg = pal["icon_bg"]
-    fg = pal["icon_fg"]
-    dot = pal["dot"]
-    border = pal["border"]
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
-        f'<path d="M 15.5 5.5 H 47 A 12 12 0 0 1 59 17.5 V 39 A 12 12 0 0 1 47 51 '
-        f'H 24.5 L 12.2 59.6 Q 10.2 61 11.1 58.6 L 14.3 50.8 A 12 12 0 0 1 3.5 39 V 17.5 '
-        f'A 12 12 0 0 1 15.5 5.5 Z" fill="{bg}" stroke="{border}" stroke-width="2.4" stroke-linejoin="round"/>'
-        f'<polygon points="24,16.8 42.2,28.2 24,39.8" fill="{fg}" stroke="{fg}" stroke-width="2.4" stroke-linejoin="round"/>'
-        f'<circle cx="53.2" cy="11" r="8.8" fill="{bg}"/>'
-        f'<circle cx="53.2" cy="11" r="6" fill="{dot}"/>'
-        "</svg>"
-    )
-    return svg.encode("utf-8")
-
-
-def _render_favicon_master_image(theme: str) -> Image.Image:
-    pal = THEME_CHROME_PALETTE[_normalize_theme_key(theme)]
-    bg = str(pal["icon_bg"])
-    fg = str(pal["icon_fg"])
-    dot = str(pal["dot"])
-    border = str(pal["border"])
-    br, bg_c, bb = _hex_to_rgb(border)
-    # 투명 배경의 RGB를 테두리 색과 맞춰 리사이즈·샤픈 시 어두운 헤일로 방지
-    img = Image.new("RGBA", (512, 512), (br, bg_c, bb, 0))
-    draw = ImageDraw.Draw(img)
-    # 둥근 방송 말풍선 테두리 (512x512 슈퍼샘플링, 패딩 최소화)
-    draw.rounded_rectangle((18, 36, 480, 416), radius=104, fill=border)
-    tail_outer = [(208, 402), (96, 476), (122, 394)]
-    draw.polygon(tail_outer, fill=border)
-    draw.line(tail_outer, fill=border, width=16, joint="curve")
-    # 말풍선 내부 채움
-    draw.rounded_rectangle((36, 54, 462, 398), radius=86, fill=bg)
-    draw.polygon([(190, 394), (112, 450), (132, 386)], fill=bg)
-    # 중앙 약간 오른쪽 재생 삼각형 (둥근 꼭짓점)
-    tri = [(192, 134), (338, 226), (192, 318)]
-    draw.polygon(tri, fill=fg)
-    draw.line(tri + [tri[0]], fill=fg, width=16, joint="curve")
-    for px, py in tri:
-        draw.ellipse((px - 8, py - 8, px + 8, py + 8), fill=fg)
-    # 우측 상단 LIVE 점 (icon_bg 얇은 링으로 선명하게 분리)
-    draw.ellipse((356, 18, 496, 158), fill=bg)
-    draw.ellipse((378, 40, 474, 136), fill=dot)
-    return img
-
-
-def _resize_favicon_image(master: Image.Image, size: int) -> Image.Image:
-    resized = master.resize((size, size), Image.Resampling.LANCZOS)
-    if size <= 64:
-        rgb = resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.6, percent=90, threshold=2))
-        alpha = resized.getchannel("A")
-        resized = Image.merge("RGBA", (*rgb.split(), alpha))
-    return resized
-
-
-def render_favicon_png(theme: str, size: int = _FAVICON_DEFAULT_PNG_SIZE) -> bytes | None:
-    """테마와 허용 크기에 맞는 RGBA PNG 파비콘 바이트를 생성·캐시합니다."""
-    norm = _normalize_theme_key(theme)
-    sz = size if size in _FAVICON_ALLOWED_SIZES else _FAVICON_DEFAULT_PNG_SIZE
-    cache_key = (norm, sz)
-    with _FAVICON_CACHE_LOCK:
-        cached = _FAVICON_PNG_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    try:
-        master = _render_favicon_master_image(norm)
-        resized = _resize_favicon_image(master, sz)
-        buf = io.BytesIO()
-        resized.save(buf, format="PNG", optimize=True)
-        data = buf.getvalue()
-    except Exception:
-        return None
-    with _FAVICON_CACHE_LOCK:
-        _FAVICON_PNG_CACHE[cache_key] = data
-    return data
-
-
-def _parse_favicon_size(raw: Any) -> int:
-    if raw is None or isinstance(raw, bool):
-        return _FAVICON_DEFAULT_PNG_SIZE
-    try:
-        sz = int(str(raw).strip())
-    except ValueError:
-        return _FAVICON_DEFAULT_PNG_SIZE
-    return sz if sz in _FAVICON_ALLOWED_SIZES else _FAVICON_DEFAULT_PNG_SIZE
-
-
-def _get_favicon_bytes(kind: str, theme: str, size: int = _FAVICON_DEFAULT_PNG_SIZE) -> bytes | None:
-    norm = _normalize_theme_key(theme)
-    if kind == "png":
-        return render_favicon_png(norm, size)
-    cache_key = (kind, norm)
-    with _FAVICON_CACHE_LOCK:
-        cached = _FAVICON_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    try:
-        if kind == "svg":
-            data = _render_favicon_svg(norm)
-        elif kind == "ico":
-            master = _render_favicon_master_image(norm)
-            frames = [_resize_favicon_image(master, sz) for sz, _ in _FAVICON_ICO_SIZES]
-            buf = io.BytesIO()
-            frames[-1].save(buf, format="ICO", append_images=frames[:-1])
-            data = buf.getvalue()
-        else:
-            return None
-    except Exception:
-        return None
-    with _FAVICON_CACHE_LOCK:
-        _FAVICON_CACHE[cache_key] = data
-    return data
-
 _SAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
-_FONT_TYPE_SUFFIX_RE = re.compile(r"\s*\((?:TrueType|OpenType|All\s*res|Type\s*1|Bitmap)\)\s*$", re.IGNORECASE)
-_FONT_STYLE_SUFFIX_RE = re.compile(
-    r"[\s\-]+(?:Regular|Bold|Italic|Oblique|Medium|Semi\s*Bold|Demi\s*Bold|Extra\s*Bold|Ultra\s*Bold|"
-    r"Light|Extra\s*Light|Ultra\s*Light|Thin|Black|Heavy|Condensed|Narrow|Extended|Book|Roman|Normal|"
-    r"Variable|VF)\s*$",
-    re.IGNORECASE,
-)
-_FONT_UNSAFE_RE = re.compile(r'[;{}()<>\\/"\'`\r\n:]')
-_HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
-_PRIORITY_FONTS = (
-    "pretendard",
-    "wanted",
-    "suit",
-    "noto",
-    "nanum",
-    "malgun",
-    "batang",
-    "gungsuh",
-    "gulim",
-    "dotum",
-    "ridi",
-    "kopub",
-    "gmarket",
-    "d2coding",
-    "maruburi",
-    "paperlogy",
-    "ibm plex",
-)
-_MAX_FONTS = 300
-
-
-def _clean_font_display_names(val_name: str, blocked_token: str) -> list[str]:
-    base = _FONT_TYPE_SUFFIX_RE.sub("", str(val_name or "").strip())
-    if not base:
-        return []
-    out: list[str] = []
-    for part in base.split("&"):
-        name = part.strip()
-        while True:
-            nxt = _FONT_STYLE_SUFFIX_RE.sub("", name).strip()
-            if not nxt or nxt == name:
-                break
-            name = nxt
-        if not name or name.startswith("@") or len(name) > 80:
-            continue
-        if _FONT_UNSAFE_RE.search(name):
-            continue
-        if blocked_token and blocked_token in name.lower():
-            continue
-        out.append(name)
-    return out
-
-
-def _list_installed_fonts() -> list[str]:
-    """Windows 레지스트리에서 설치된 폰트 표시명만 수집합니다 (경로·계정명 비노출)."""
-    if os.name != "nt" or winreg is None:
-        return []
-    blocked = (os.environ.get("USERNAME") or "").strip().lower()
-    if len(blocked) < 3:
-        blocked = ""
-    subkey = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
-    seen: dict[str, str] = {}
-    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        try:
-            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
-                idx = 0
-                while True:
-                    try:
-                        val_name, _val_data, _val_type = winreg.EnumValue(key, idx)
-                    except OSError:
-                        break
-                    idx += 1
-                    for fname in _clean_font_display_names(val_name, blocked):
-                        lk = fname.lower()
-                        if lk not in seen:
-                            seen[lk] = fname
-        except OSError:
-            continue
-
-    def _sort_key(item: tuple[str, str]) -> tuple[int, str]:
-        lk, orig = item
-        if _HANGUL_RE.search(orig) or any(lk.startswith(p) for p in _PRIORITY_FONTS):
-            return (0, lk)
-        return (1, lk)
-
-    ordered = [orig for _lk, orig in sorted(seen.items(), key=_sort_key)]
-    return ordered[:_MAX_FONTS]
 _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/shared-info.js": ("shared-info.js", "application/javascript; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
 
@@ -470,20 +184,14 @@ def _collect_req_secrets(body: Any, out: list[str]) -> None:
                     out.append(sv)
 
 
-def _write_temp_file(dest_dir: Path, data: bytes, suffix: str = ".tmp") -> Path:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="wb", delete=False, dir=dest_dir, prefix=".", suffix=suffix) as tf:
-            tmp_path = Path(tf.name)
-            tf.write(data)
-        return tmp_path
-    except Exception:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
+def _store_by_hash(dest_dir: Path, data: bytes, ext: str) -> str:
+    """내용 해시 이름으로 한 번만 저장하고 파일 이름을 돌려줍니다."""
+    fname = f"{hashlib.sha256(data).hexdigest()[:16]}{ext}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / fname
+    if not dest.is_file():
+        atomic_write_bytes(dest, data)
+    return fname
 
 
 def _sanitize_upload_filename(raw_name: str) -> str:
@@ -508,7 +216,7 @@ def _list_st_cards(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return {"available": False, "source": "none", "cards": []}
     items: list[dict[str, Any]] = []
     try:
-        for p in sorted(chars_dir.iterdir(), key=lambda x: x.stat().st_mtime if x.is_file() else 0, reverse=True):
+        for p in chars_dir.iterdir():
             if not p.is_file() or p.is_symlink():
                 continue
             ext = p.suffix.lower()
@@ -535,6 +243,7 @@ def _list_st_cards(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             )
     except OSError:
         return {"available": False, "source": "none", "cards": []}
+    items.sort(key=lambda x: x["mtime"], reverse=True)
     return {"available": True, "source": source, "cards": items}
 
 
@@ -601,10 +310,95 @@ _PILOT_LOG_ALLOWED_KEYS = frozenset(
 )
 
 _DEFAULT_REQUEST_TIMEOUT = 30.0
+# 화면을 새로고침하거나 닫으면 흔히 나는, 받을 쪽이 사라진 오류
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _SLOW_POST_TIMEOUTS: dict[str, float] = {
     "/api/tts/speak": 120.0,
     "/api/test-connection": 60.0,
     "/api/models": 60.0,
+}
+
+
+_MEDIA_ROUTES = (
+    ("/api/avatars/", "avatars", _AVATAR_FILENAME_RE, "프로필 사진"),
+    ("/api/stickers/", "stickers", _STICKER_FILENAME_RE, "스티커"),
+)
+_GET_ROUTES: dict[str, str] = {
+    "/api/diagnostics": "_get_diagnostics",
+    "/custom-theme.css": "_get_custom_theme_css",
+    "/api/state": "_get_state",
+    "/api/windows": "_get_windows",
+    "/api/config": "_get_config",
+    "/api/st-cards": "_get_st_cards",
+    "/api/fonts": "_get_fonts",
+    "/api/dock/status": "_get_dock_status",
+    "/api/card/current": "_get_card_current",
+    "/api/chat/messages": "_get_chat_messages",
+    "/api/config/export": "_get_config_export",
+    "/api/tts/cache": "_get_tts_cache",
+    "/api/sessions/export": "_get_sessions_export",
+    "/api/sessions": "_get_sessions",
+    "/api/preview.jpg": "_get_preview_jpg",
+    "/api/pilot/log": "_get_pilot_log",
+    "/api/events": "_get_events",
+}
+_POST_ROUTES: dict[str, str] = {
+    "/api/app/quit": "_post_app_quit",
+    "/api/config": "_post_config",
+    "/api/config/import": "_post_config_import",
+    "/api/card/load": "_post_card_load",
+    "/api/card/upload": "_post_card_upload",
+    "/api/card/select": "_post_card_select",
+    "/api/watcher/start": "_post_watcher_start",
+    "/api/watcher/stop": "_post_watcher_stop",
+    "/api/watcher/pause": "_post_watcher_pause",
+    "/api/watcher/reset-count": "_post_watcher_reset_count",
+    "/api/watcher/capture-now": "_post_watcher_capture_now",
+    "/api/chat/send": "_post_chat_send",
+    "/api/chat/clear": "_post_chat_clear",
+    "/api/chat/undo-clear": "_post_chat_undo_clear",
+    "/api/chat/save": "_post_chat_save",
+    "/api/chat/delete": "_post_chat_delete",
+    "/api/chat/edit": "_post_chat_edit",
+    "/api/chat/regenerate": "_post_chat_regenerate",
+    "/api/chat/cancel": "_post_chat_cancel",
+    "/api/test-connection": "_post_test_connection",
+    "/api/models": "_post_models",
+    "/api/profiles/save": "_post_profiles_save",
+    "/api/profiles/activate": "_post_profiles_activate",
+    "/api/profiles/delete": "_post_profiles_delete",
+    "/api/dock/enable": "_post_dock_enable",
+    "/api/dock/update": "_post_dock_update",
+    "/api/dock/disable": "_post_dock_disable",
+    "/api/window/theme": "_post_window_theme",
+    "/api/pilot/step": "_post_pilot_step",
+    "/api/pilot/start": "_post_pilot_start",
+    "/api/pilot/stop": "_post_pilot_stop",
+    "/api/pilot/confirm": "_post_pilot_confirm",
+    "/api/pilot/advance": "_post_pilot_advance",
+    "/api/pilot/reset": "_post_pilot_reset",
+    "/api/pilot/client-state": "_post_pilot_client_state",
+    "/api/avatars/upload": "_post_avatars_upload",
+    "/api/avatars/delete": "_post_avatars_delete",
+    "/api/colors/set": "_post_colors_set",
+    "/api/colors/delete": "_post_colors_delete",
+    "/api/stickers/upload": "_post_stickers_upload",
+    "/api/stickers/update": "_post_stickers_update",
+    "/api/stickers/delete": "_post_stickers_delete",
+    "/api/sessions/create": "_post_sessions_create",
+    "/api/sessions/switch": "_post_sessions_switch",
+    "/api/sessions/rename": "_post_sessions_rename",
+    "/api/sessions/delete": "_post_sessions_delete",
+    "/api/sessions/duplicate": "_post_sessions_duplicate",
+    "/api/sessions/author-note": "_post_sessions_author_note",
+    "/api/memory/update": "_post_memory_update",
+    "/api/memory/summarize": "_post_memory_summarize",
+    "/api/tts/cache/clear": "_post_tts_cache_clear",
+    "/api/tts/models": "_post_tts_models",
+    "/api/tts/voices": "_post_tts_voices",
+    "/api/tts/voice-map/set": "_post_tts_voice_map_set",
+    "/api/tts/voice-map/delete": "_post_tts_voice_map_delete",
+    "/api/tts/speak": "_post_tts_speak",
 }
 
 
@@ -618,6 +412,72 @@ def _make_default_docker(config_store: ConfigStore) -> WindowDocker:
     except (TypeError, ValueError):
         pass
     return WindowDocker()
+
+
+class PayloadTooLarge(OverflowError):
+    """요청·파일 크기 제한 초과 (HTTP 413)."""
+
+
+def _hwnd_field(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("창 번호(hwnd)가 올바르지 않아요. 창 목록을 새로고침해 다시 골라 주세요.")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        val = -1
+    if not 0 <= val <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("창 번호(hwnd)가 올바르지 않아요. 창 목록을 새로고침해 다시 골라 주세요.")
+    return val
+
+
+def _opt_hwnd_field(raw: Any) -> int | None:
+    return None if raw is None or raw == "" else _hwnd_field(raw)
+
+
+def _bool_field(raw: Any, default: bool) -> bool:
+    """"false"·"0" 같은 글자도 뜻대로 읽습니다 (bool("false")는 True라서)."""
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        return True
+    return bool(raw)
+
+
+def _dpr_field(raw: Any) -> float:
+    if raw is None or raw == "":
+        return 1.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        val = math.nan
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("화면 배율(dpr)은 0보다 큰 숫자여야 해요.")
+    return val
+
+
+def _http_url_field(raw: Any, label: str = "base_url") -> str:
+    val = str(raw or "").strip()
+    if val and not val.lower().startswith(("http://", "https://")):
+        raise ValueError(f"{label}은 http:// 또는 https:// 주소여야 합니다.")
+    return val
+
+
+def _decode_image_base64(raw: Any) -> bytes:
+    text = str(raw or "").strip()
+    if text.lower().startswith("data:") and "," in text:
+        text = text.split(",", 1)[1].strip()
+    if not text:
+        raise ValueError("이미지 데이터가 비어 있습니다.")
+    try:
+        data = base64.b64decode(text)
+    except Exception as exc:
+        raise ValueError("이미지 base64 형식이 올바르지 않습니다.") from exc
+    if not data:
+        raise ValueError("이미지 데이터가 비어 있습니다.")
+    return data
 
 
 class GameBuddyHTTPServer(ThreadingHTTPServer):
@@ -651,6 +511,11 @@ class GameBuddyHTTPServer(ThreadingHTTPServer):
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.cards_dir.mkdir(parents=True, exist_ok=True)
         super().__init__(server_address, GameBuddyHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], (*_CLIENT_GONE, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class GameBuddyHandler(BaseHTTPRequestHandler):
@@ -800,12 +665,15 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 lim_lbl = f"{max_bytes // (1024 * 1024)}MB"
             else:
                 lim_lbl = f"{max(1, max_bytes // 1024)}KB"
-            raise OverflowError(f"요청 크기가 제한({lim_lbl})을 초과했습니다.")
+            raise PayloadTooLarge(f"요청 크기가 제한({lim_lbl})을 초과했습니다.")
         if length == 0:
             self._body_consumed = True
             return b""
         data = self.rfile.read(length)
         self._body_consumed = True
+        if len(data) < length:
+            self.close_connection = True
+            raise ValueError("요청이 중간에 끊겨 다 받지 못했어요. 다시 시도해 주세요.")
         return data
 
     def _read_json(self) -> dict[str, Any]:
@@ -850,6 +718,28 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if not raw_key and provider in ("elevenlabs", "openai_tts"):
             raw_key = self.server.config_store.get_tts_api_key(provider)
         return raw_key
+
+    def _tts_request(self, body: dict[str, Any]) -> tuple[dict[str, Any], str, str, str]:
+        """TTS 요청 공통 준비: (설정, 공급자, 요청 주소, 쓸 키). 저장된 주소와 다른 곳에는 저장된 키를 보내지 않습니다."""
+        cfg = self.server.config_store.get_config()
+        prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
+        base_url = _http_url_field(body.get("base_url"))
+        allow_saved = True
+        if base_url and prov in ("openai_tts", "elevenlabs"):
+            saved_base = (
+                str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
+                if prov == "openai_tts"
+                else _DEFAULT_ELEVENLABS_BASE
+            )
+            allow_saved = _same_url_origin(base_url, saved_base)
+        raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
+        if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
+            raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
+        return cfg, prov, base_url, raw_key
+
+    def _send_tts_error(self, exc: TTSError, raw_key: str) -> None:
+        status = max(400, min(599, exc.status_code))
+        self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=status)
 
     # --- GET ---
     def do_GET(self) -> None:
@@ -901,215 +791,206 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._send_bytes(data, ctype, status=HTTPStatus.OK, cache_control=cc)
                 return
 
-            if path == "/custom-theme.css":
-                data_root = self.server.config_store.path.parent.resolve()
-                raw_data_css = data_root / "custom-theme.css"
-                themes_root = (PROJECT_ROOT / "themes").resolve()
-                raw_local_css = themes_root / "custom.css"
-                for raw_cand, allowed_root in ((raw_data_css, data_root), (raw_local_css, themes_root)):
-                    if raw_cand.is_symlink():
-                        continue
-                    try:
-                        cand = raw_cand.resolve()
-                    except OSError:
-                        continue
-                    if cand.parent == allowed_root and cand.is_file():
-                        self._send_bytes(
-                            cand.read_bytes(),
-                            "text/css; charset=utf-8",
-                            status=HTTPStatus.OK,
-                            cache_control="no-store",
-                        )
-                        return
+            for prefix, folder, name_re, label in _MEDIA_ROUTES:
+                if path.startswith(prefix):
+                    self._send_media(folder, path[len(prefix) :], name_re, label)
+                    return
+            handler_name = _GET_ROUTES.get(path)
+            if handler_name is not None:
+                getattr(self, handler_name)(parsed_url.query)
+                return
+
+            self._send_json({"ok": False, "error": "요청한 경로를 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
+        except _CLIENT_GONE:
+            self.close_connection = True
+        except Exception as exc:
+            self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _get_custom_theme_css(self, query: str) -> None:
+        data_root = self.server.config_store.path.parent.resolve()
+        raw_data_css = data_root / "custom-theme.css"
+        themes_root = (PROJECT_ROOT / "themes").resolve()
+        raw_local_css = themes_root / "custom.css"
+        for raw_cand, allowed_root in ((raw_data_css, data_root), (raw_local_css, themes_root)):
+            if raw_cand.is_symlink():
+                continue
+            try:
+                cand = raw_cand.resolve()
+            except OSError:
+                continue
+            if cand.parent == allowed_root and cand.is_file():
                 self._send_bytes(
-                    b"/* optional custom theme */\n",
+                    cand.read_bytes(),
                     "text/css; charset=utf-8",
                     status=HTTPStatus.OK,
                     cache_control="no-store",
                 )
                 return
+        self._send_bytes(
+            b"/* optional custom theme */\n",
+            "text/css; charset=utf-8",
+            status=HTTPStatus.OK,
+            cache_control="no-store",
+        )
 
-            if path == "/api/state":
-                st = self.server.engine.get_state()
-                st["config"] = self.server.config_store.to_public_dict()
-                self._send_json(st)
-                return
-            if path == "/api/windows":
-                self._send_json({"windows": capture_mod.list_windows()})
-                return
-            if path == "/api/config":
-                self._send_json(self.server.config_store.to_public_dict())
-                return
-            if path == "/api/st-cards":
-                self._send_json(_list_st_cards(self.server.config_store.get_config()))
-                return
-            if path == "/api/fonts":
-                self._send_json({"ok": True, "fonts": _list_installed_fonts()})
-                return
-            if path == "/api/dock/status":
-                self._send_json(self.server.docker.status())
-                return
-            if path.startswith("/api/avatars/"):
-                fname = path[len("/api/avatars/") :]
-                if not _AVATAR_FILENAME_RE.fullmatch(fname):
-                    self._send_json({"ok": False, "error": "올바르지 않은 프로필 사진 이름입니다."}, status=HTTPStatus.BAD_REQUEST)
-                    return
-                avatars_dir = (self.server.config_store.path.parent / "avatars").resolve()
-                target = (avatars_dir / fname).resolve()
-                if avatars_dir not in target.parents or not target.is_file():
-                    self._send_json({"ok": False, "error": "프로필 사진을 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
-                    return
-                ctype = "image/webp" if fname.endswith(".webp") else "image/png"
-                self._send_bytes(
-                    target.read_bytes(),
-                    ctype,
-                    status=HTTPStatus.OK,
-                    cache_control="public, max-age=31536000, immutable",
-                )
-                return
-            if path.startswith("/api/stickers/"):
-                fname = path[len("/api/stickers/") :]
-                if not _STICKER_FILENAME_RE.fullmatch(fname):
-                    self._send_json({"ok": False, "error": "올바르지 않은 스티커 파일 이름입니다."}, status=HTTPStatus.BAD_REQUEST)
-                    return
-                stickers_dir = (self.server.config_store.path.parent / "stickers").resolve()
-                target = (stickers_dir / fname).resolve()
-                if stickers_dir not in target.parents or not target.is_file():
-                    self._send_json({"ok": False, "error": "스티커를 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
-                    return
-                ctype = _STICKER_MIME.get(Path(fname).suffix.lower(), "application/octet-stream")
-                self._send_bytes(
-                    target.read_bytes(),
-                    ctype,
-                    status=HTTPStatus.OK,
-                    cache_control="public, max-age=31536000, immutable",
-                )
-                return
-            if path == "/api/card/current":
-                self._send_json({"card": self.server.engine.get_current_card()})
-                return
-            if path == "/api/chat/messages":
-                self._send_json({"messages": self.server.engine.get_messages()})
-                return
-            if path == "/api/config/export":
-                exp_fn = getattr(self.server.config_store, "export_safe_config", None)
-                if callable(exp_fn):
-                    safe_cfg = exp_fn()
-                else:
-                    mod_exp = getattr(config_mod, "export_safe_config", None)
-                    if not callable(mod_exp):
-                        raise RuntimeError("설정 내보내기 기능을 사용할 수 없습니다.")
-                    safe_cfg = mod_exp(self.server.config_store.get_config())
-                payload = json.dumps(safe_cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
-                self._send_bytes(
-                    payload,
-                    "application/json; charset=utf-8",
-                    status=HTTPStatus.OK,
-                    cache_control="no-store",
-                    extra_headers={
-                        "Content-Disposition": 'attachment; filename="twoitch-config.json"; filename*=UTF-8\'\'twoitch-config.json'
-                    },
-                )
-                return
-            if path == "/api/tts/cache":
-                cache_dir = self.server.config_store.path.parent / "tts-cache"
-                stats_fn = getattr(tts_mod, "get_cache_stats", None)
-                if callable(stats_fn):
-                    stats = stats_fn(cache_dir)
-                else:
-                    stats = {
-                        "files": 0,
-                        "bytes": 0,
-                        "max_files": int(getattr(tts_mod, "_MAX_CACHE_FILES", 300)),
-                        "max_bytes": int(getattr(tts_mod, "_MAX_CACHE_BYTES", 150 * 1024 * 1024)),
-                    }
-                self._send_json({"ok": True, **stats})
-                return
-            if path == "/api/sessions/export":
-                qs = urllib.parse.parse_qs(parsed_url.query)
-                sid = (qs.get("id") or [""])[0].strip() or None
-                fmt = (qs.get("format") or ["md"])[0].strip().lower() or "md"
-                try:
-                    exp_res = self.server.engine.export_session(sid=sid, fmt=fmt)
-                except ValueError as exc:
-                    self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.BAD_REQUEST)
-                    return
-                if exp_res is None:
-                    self._send_json({"ok": False, "error": "해당 대화방을 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
-                    return
-                fname, payload, ctype = exp_res
-                ext = fmt if fmt in ("md", "txt", "json") else "md"
-                ascii_fallback = f"twoitch-chat.{ext}"
-                encoded_name = urllib.parse.quote(fname, safe="")
-                self._send_bytes(
-                    payload,
-                    ctype,
-                    status=HTTPStatus.OK,
-                    cache_control="no-store",
-                    extra_headers={
-                        "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}'
-                    },
-                )
-                return
-            if path == "/api/sessions":
-                st = self.server.engine.get_state()
-                self._send_json(
-                    {
-                        "ok": True,
-                        "active_session_id": st.get("active_session_id", ""),
-                        "sessions": st.get("sessions", []),
-                    }
-                )
-                return
-            if path == "/api/preview.jpg":
-                jpeg = self.server.engine.get_preview_jpeg()
-                if not jpeg:
-                    self.send_response(int(HTTPStatus.NO_CONTENT))
-                    self.send_header("Content-Length", "0")
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    return
-                self._send_bytes(jpeg, "image/jpeg", status=HTTPStatus.OK, cache_control="no-store")
-                return
-            if path == "/api/pilot/log":
-                qs = urllib.parse.parse_qs(parsed_url.query)
-                raw_lim = (qs.get("limit") or ["30"])[0]
-                try:
-                    lim = int(str(raw_lim).strip())
-                except (TypeError, ValueError):
-                    lim = 30
-                lim = max(1, min(100, lim))
-                log_path = self.server.config_store.path.parent / "logs" / "pilot.jsonl"
-                log_lock = getattr(self.server.engine, "_pilot_log_lock", None)
-                entries: list[dict[str, Any]] = []
-                total = 0
-                with (log_lock if log_lock is not None else contextlib.nullcontext()):
-                    if log_path.is_file() and not log_path.is_symlink():
-                        try:
-                            lines = [ln for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-                        except OSError:
-                            lines = []
-                        total = len(lines)
-                        for ln in lines[-lim:]:
-                            try:
-                                obj = json.loads(ln)
-                            except Exception:
-                                continue
-                            if isinstance(obj, dict):
-                                entries.append({k: obj[k] for k in _PILOT_LOG_ALLOWED_KEYS if k in obj})
-                self._send_json({"ok": True, "entries": entries, "total": total})
-                return
-            if path == "/api/events":
-                origin = self.headers.get("Origin")
-                if origin is not None and (not origin.strip() or origin.strip().rstrip("/").lower() not in self._allowed_origins()):
-                    self._send_json({"ok": False, "error": "허용되지 않은 Origin 요청입니다."}, status=HTTPStatus.FORBIDDEN)
-                    return
-                self._handle_sse()
-                return
+    def _get_state(self, query: str) -> None:
+        st = self.server.engine.get_state()
+        st["config"] = self.server.config_store.to_public_dict()
+        self._send_json(st)
 
-            self._send_json({"ok": False, "error": "요청한 경로를 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
-        except Exception as exc:
-            self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+    def _get_windows(self, query: str) -> None:
+        self._send_json({"windows": capture_mod.list_windows()})
+
+    def _get_config(self, query: str) -> None:
+        self._send_json(self.server.config_store.to_public_dict())
+
+    def _get_st_cards(self, query: str) -> None:
+        self._send_json(_list_st_cards(self.server.config_store.get_config()))
+
+    def _get_fonts(self, query: str) -> None:
+        self._send_json({"ok": True, "fonts": _list_installed_fonts()})
+
+    def _get_dock_status(self, query: str) -> None:
+        self._send_json(self.server.docker.status())
+
+    def _get_card_current(self, query: str) -> None:
+        self._send_json({"card": self.server.engine.get_current_card()})
+
+    def _get_chat_messages(self, query: str) -> None:
+        self._send_json({"messages": self.server.engine.get_messages()})
+
+    def _get_config_export(self, query: str) -> None:
+        exp_fn = getattr(self.server.config_store, "export_safe_config", None)
+        if callable(exp_fn):
+            safe_cfg = exp_fn()
+        else:
+            mod_exp = getattr(config_mod, "export_safe_config", None)
+            if not callable(mod_exp):
+                raise RuntimeError("설정 내보내기 기능을 사용할 수 없습니다.")
+            safe_cfg = mod_exp(self.server.config_store.get_config())
+        payload = json.dumps(safe_cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+        self._send_bytes(
+            payload,
+            "application/json; charset=utf-8",
+            status=HTTPStatus.OK,
+            cache_control="no-store",
+            extra_headers={
+                "Content-Disposition": 'attachment; filename="twoitch-config.json"; filename*=UTF-8\'\'twoitch-config.json'
+            },
+        )
+
+    def _get_tts_cache(self, query: str) -> None:
+        cache_dir = self.server.config_store.path.parent / "tts-cache"
+        stats_fn = getattr(tts_mod, "get_cache_stats", None)
+        if callable(stats_fn):
+            stats = stats_fn(cache_dir)
+        else:
+            stats = {
+                "files": 0,
+                "bytes": 0,
+                "max_files": int(getattr(tts_mod, "_MAX_CACHE_FILES", 300)),
+                "max_bytes": int(getattr(tts_mod, "_MAX_CACHE_BYTES", 150 * 1024 * 1024)),
+            }
+        self._send_json({"ok": True, **stats})
+
+    def _get_sessions_export(self, query: str) -> None:
+        qs = urllib.parse.parse_qs(query)
+        sid = (qs.get("id") or [""])[0].strip() or None
+        fmt = (qs.get("format") or ["md"])[0].strip().lower() or "md"
+        try:
+            exp_res = self.server.engine.export_session(sid=sid, fmt=fmt)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": self._safe_error(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if exp_res is None:
+            self._send_json({"ok": False, "error": "해당 대화방을 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+            return
+        fname, payload, ctype = exp_res
+        ext = fmt if fmt in ("md", "txt", "json") else "md"
+        ascii_fallback = f"twoitch-chat.{ext}"
+        encoded_name = urllib.parse.quote(fname, safe="")
+        self._send_bytes(
+            payload,
+            ctype,
+            status=HTTPStatus.OK,
+            cache_control="no-store",
+            extra_headers={
+                "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}'
+            },
+        )
+
+    def _get_sessions(self, query: str) -> None:
+        st = self.server.engine.get_state()
+        self._send_json(
+            {
+                "ok": True,
+                "active_session_id": st.get("active_session_id", ""),
+                "sessions": st.get("sessions", []),
+            }
+        )
+
+    def _get_preview_jpg(self, query: str) -> None:
+        jpeg = self.server.engine.get_preview_jpeg()
+        if not jpeg:
+            self.send_response(int(HTTPStatus.NO_CONTENT))
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self._send_bytes(jpeg, "image/jpeg", status=HTTPStatus.OK, cache_control="no-store")
+
+    def _get_pilot_log(self, query: str) -> None:
+        qs = urllib.parse.parse_qs(query)
+        raw_lim = (qs.get("limit") or ["30"])[0]
+        try:
+            lim = int(str(raw_lim).strip())
+        except (TypeError, ValueError):
+            lim = 30
+        lim = max(1, min(100, lim))
+        log_path = self.server.config_store.path.parent / "logs" / "pilot.jsonl"
+        log_lock = getattr(self.server.engine, "_pilot_log_lock", None)
+        entries: list[dict[str, Any]] = []
+        total = 0
+        with (log_lock if log_lock is not None else contextlib.nullcontext()):
+            if log_path.is_file() and not log_path.is_symlink():
+                try:
+                    lines = [ln for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                except OSError:
+                    lines = []
+                total = len(lines)
+                for ln in lines[-lim:]:
+                    try:
+                        obj = json.loads(ln)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict):
+                        entries.append({k: obj[k] for k in _PILOT_LOG_ALLOWED_KEYS if k in obj})
+        self._send_json({"ok": True, "entries": entries, "total": total})
+
+    def _get_events(self, query: str) -> None:
+        origin = self.headers.get("Origin")
+        if origin is not None and (not origin.strip() or origin.strip().rstrip("/").lower() not in self._allowed_origins()):
+            self._send_json({"ok": False, "error": "허용되지 않은 Origin 요청입니다."}, status=HTTPStatus.FORBIDDEN)
+            return
+        self._handle_sse()
+
+    def _send_media(self, folder: str, fname: str, name_re: re.Pattern[str], label: str) -> None:
+        if not name_re.fullmatch(fname):
+            self._send_json({"ok": False, "error": f"올바르지 않은 {label} 파일 이름입니다."}, status=HTTPStatus.BAD_REQUEST)
+            return
+        root = (self.server.config_store.path.parent / folder).resolve()
+        target = (root / fname).resolve()
+        if root not in target.parents or not target.is_file():
+            self._send_json({"ok": False, "error": f"{label} 파일을 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
+            return
+        self._send_bytes(
+            target.read_bytes(),
+            _STICKER_MIME.get(target.suffix.lower(), "application/octet-stream"),
+            cache_control="public, max-age=31536000, immutable",
+        )
+
+    def _get_diagnostics(self, query: str) -> None:
+        self._send_json(run_diagnostics(self.server.config_store, self.server.engine, capture_mod))
 
     def _set_request_timeout(self, timeout: float | None) -> None:
         req = getattr(self, "request", None)
@@ -1130,19 +1011,26 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
         q = self.server.engine.subscribe()
+        next_ping = time.monotonic() + SSE_PING_INTERVAL
         try:
             init_payload = json.dumps(self.server.engine.get_state(), ensure_ascii=False)
             self.wfile.write(f"event: state\ndata: {init_payload}\n\n".encode("utf-8"))
             self.wfile.flush()
             while not self.server.engine._shutdown_event.is_set():  # noqa: SLF001
                 try:
-                    ev, data = q.get(timeout=SSE_PING_INTERVAL)
+                    ev, data = q.get(timeout=min(1.0, max(0.01, next_ping - time.monotonic())))
                     if ev is None:
                         break
                     body = json.dumps(data, ensure_ascii=False)
                     self.wfile.write(f"event: {ev}\ndata: {body}\n\n".encode("utf-8"))
                     self.wfile.flush()
                 except queue.Empty:
+                    # 창이 닫힌 것을 다음 알림 때까지 기다리지 않고 알아채요.
+                    if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1024):
+                        break
+                    if time.monotonic() < next_ping:
+                        continue
+                    next_ping = time.monotonic() + SSE_PING_INTERVAL
                     self.wfile.write(b"event: ping\ndata: {}\n\n")
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -1163,861 +1051,19 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if slow_timeout is not None:
             self._set_request_timeout(slow_timeout)
         try:
-            if path == "/api/config":
-                body = self._read_json()
-                pub = self.server.config_store.update(body)
-                if "vertex_sa_json" in body or body.get("clear_vertex_sa"):
-                    llm_client.clear_token_cache()
-                self.server.engine.on_config_updated()
-                self._send_json({"ok": True, **pub})
-                return
-
-            if path == "/api/config/import":
-                raw = self._read_body(MAX_CONFIG_IMPORT_BYTES)
-                if not raw.strip():
-                    raise ValueError("가져올 설정 JSON 본문이 비어 있습니다.")
-                try:
-                    obj = json.loads(raw.decode("utf-8"))
-                except Exception as exc:
-                    raise ValueError("설정 파일이 올바른 JSON이 아닙니다.") from exc
-                if not isinstance(obj, dict):
-                    raise ValueError("JSON 객체 형식이 필요합니다.")
-                filt_fn = getattr(config_mod, "filter_importable_config", None)
-                if not callable(filt_fn):
-                    raise RuntimeError("설정 불러오기 기능을 사용할 수 없습니다.")
-                filtered = filt_fn(obj)
-                if not isinstance(filtered, dict):
-                    filtered = {}
-                applied_keys = sorted(str(k) for k in filtered.keys())
-                if filtered:
-                    self.server.config_store.update(filtered)
-                    self.server.engine.on_config_updated()
-                self._send_json({"ok": True, "applied_keys": applied_keys})
-                return
-
-            if path == "/api/card/load":
-                body = self._read_json()
-                raw_path = str(body.get("path") or "").strip()
-                st_filename = str(body.get("st_filename") or "").strip()
-                source = str(body.get("source") or "file").strip() or "file"
-                if st_filename:
-                    resolved = _resolve_st_filename(st_filename, self.server.config_store.get_config())
-                    raw_path = str(resolved)
-                elif raw_path:
-                    if "\x00" in raw_path:
-                        raise ValueError("올바르지 않은 카드 파일 경로입니다.")
-                    cand = Path(raw_path)
-                    if cand.is_symlink():
-                        raise PermissionError("심볼릭 링크 카드 파일은 열 수 없습니다.")
-                    resolved = cand.resolve()
-                    if resolved.name.lower() in _BLOCKED_CARD_FILENAMES:
-                        raise PermissionError("보안상 해당 파일은 열 수 없습니다.")
-                    cur_cfg = self.server.config_store.get_config()
-                    allowed_roots = [self.server.cards_dir.resolve()]
-                    st_dir, _src = resolve_cards_dir(cur_cfg)
-                    if st_dir is not None:
-                        allowed_roots.append(st_dir.resolve())
-                    if not any(root in resolved.parents for root in allowed_roots):
-                        raise PermissionError("허용된 카드 폴더 밖의 파일은 열 수 없습니다.")
-                    raw_path = str(resolved)
-                if not raw_path:
-                    self.server.engine.unload_card()
-                    self._send_json({"ok": True, "card": None})
-                    return
-                detail = self.server.engine.load_card(raw_path, source=source)
-                self._send_json({"ok": True, "card": detail})
-                return
-
-            if path == "/api/card/upload":
-                self._handle_card_upload()
-                return
-
-            if path == "/api/card/select":
-                body = self._read_json()
-                ids = body.get("selected_entries")
-                if ids is None:
-                    ids = body.get("entry_ids")
-                if not isinstance(ids, list):
-                    raise ValueError("selected_entries 목록이 필요합니다.")
-                pmode = str(body.get("prompt_mode") or "").strip()
-                if pmode in ("compact", "full"):
-                    self.server.config_store.update({"prompt_mode": pmode})
-                res = self.server.engine.select_card_entries(ids)
-                self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/watcher/start":
-                body = self._read_json()
-                hwnd = body.get("hwnd")
-                if hwnd is None:
-                    raise ValueError("hwnd 값이 필요합니다.")
-                state = self.server.engine.start(int(hwnd), title=body.get("title"))
-                self._send_json({"ok": True, "state": state})
-                return
-
-            if path == "/api/watcher/stop":
-                self._read_body(MAX_JSON_BYTES)
-                state = self.server.engine.stop()
-                self._send_json({"ok": True, "state": state})
-                return
-
-            if path == "/api/watcher/pause":
-                body = self._read_json()
-                val = body.get("paused") if "paused" in body else None
-                state = self.server.engine.set_paused(None if val is None else bool(val))
-                self._send_json({"ok": True, "state": state})
-                return
-
-            if path == "/api/watcher/reset-count":
-                self._read_body(MAX_JSON_BYTES)
-                state = self.server.engine.reset_count()
-                self._send_json({"ok": True, "state": state})
-                return
-
-            if path == "/api/watcher/capture-now":
-                self._read_body(MAX_JSON_BYTES)
-                res = self.server.engine.capture_now()
-                self._send_json(res)
-                return
-
-            if path == "/api/chat/send":
-                body = self._read_json()
-                text = str(body.get("text") or "")
-                attach = bool(body.get("attach_screen", True))
-                res = self.server.engine.send_user_message(text, attach_screen=attach)
-                self._send_json(res)
-                return
-
-            if path == "/api/chat/clear":
-                self._read_body(MAX_JSON_BYTES)
-                self.server.engine.clear_messages()
-                self._send_json({"ok": True})
-                return
-
-            if path == "/api/chat/save":
-                self._read_body(MAX_JSON_BYTES)
-                res = self.server.engine.save_log(self.server.logs_dir)
-                self._send_json(res)
-                return
-
-            if path == "/api/chat/delete":
-                body = self._read_json()
-                msg_id = body.get("id")
-                if msg_id is None or (isinstance(msg_id, str) and not msg_id.strip()):
-                    raise ValueError("삭제할 메시지 id가 필요합니다.")
-                if not self.server.engine.delete_message(msg_id):
-                    self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
-                    return
-                self._send_json({"ok": True, "id": msg_id})
-                return
-
-            if path == "/api/chat/edit":
-                body = self._read_json()
-                msg_id = body.get("id")
-                if msg_id is None or (isinstance(msg_id, str) and not msg_id.strip()):
-                    raise ValueError("수정할 메시지 id가 필요합니다.")
-                raw_text = body.get("text")
-                if not isinstance(raw_text, str):
-                    raise ValueError("수정할 메시지 text가 필요합니다.")
-                raw_tts = body.get("tts") if "tts" in body else None
-                res = self.server.engine.edit_message(msg_id, raw_text, tts=raw_tts)
-                if res is None:
-                    self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
-                    return
-                self._send_json(res)
-                return
-
-            if path == "/api/chat/regenerate":
-                self._read_body(MAX_JSON_BYTES)
-                res = self.server.engine.regenerate_last_turn()
-                if not res.get("ok"):
-                    st = int(res.get("status") or HTTPStatus.BAD_REQUEST)
-                    self._send_json({"ok": False, "error": str(res.get("error") or "재생성에 실패했어요.")}, status=st)
-                    return
-                self._send_json({"ok": True, "removed_ids": list(res.get("removed_ids") or [])})
-                return
-
-            if path == "/api/chat/cancel":
-                self._read_body(MAX_JSON_BYTES)
-                res = self.server.engine.cancel_current_generation()
-                self._send_json(res)
-                return
-
-            if path == "/api/test-connection":
-                body = self._read_json()
-                saved_cfg = self.server.config_store.get_config()
-                cfg = dict(saved_cfg)
-                prov = str(body.get("provider") or cfg["provider"]).strip()
-                if prov in ("openai_compat", "gemini_native", "vertex_sa"):
-                    cfg["provider"] = prov
-                for k in (
-                    "openai_base_url",
-                    "openai_model",
-                    "gemini_base_url",
-                    "gemini_model",
-                    "vertex_project_id",
-                    "vertex_region",
-                    "vertex_model",
-                    "vertex_base_url",
-                ):
-                    if isinstance(body.get(k), str):
-                        val = body[k].strip()
-                        if k.endswith("_url") and val and not (val.startswith("http://") or val.startswith("https://")):
-                            raise ValueError(f"{k}는 http:// 또는 https:// 주소여야 합니다.")
-                        if val or k in ("vertex_base_url", "vertex_project_id"):
-                            cfg[k] = val
-                if isinstance(body.get("base_url"), str) and body["base_url"].strip():
-                    bu = body["base_url"].strip()
-                    if not (bu.startswith("http://") or bu.startswith("https://")):
-                        raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
-                    if cfg["provider"] == "gemini_native":
-                        cfg["gemini_base_url"] = bu
-                    elif cfg["provider"] == "vertex_sa":
-                        cfg["vertex_base_url"] = bu
-                    else:
-                        cfg["openai_base_url"] = bu
-                if isinstance(body.get("model"), str) and body["model"].strip():
-                    md = body["model"].strip()
-                    if cfg["provider"] == "gemini_native":
-                        cfg["gemini_model"] = md
-                    elif cfg["provider"] == "vertex_sa":
-                        cfg["vertex_model"] = md
-                    else:
-                        cfg["openai_model"] = md
-
-                if cfg["provider"] == "vertex_sa":
-                    saved_vbase = str(saved_cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
-                        str(saved_cfg.get("vertex_region") or "global")
-                    )
-                    req_vbase = str(cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
-                        str(cfg.get("vertex_region") or "global")
-                    )
-                    same_v_origin = _same_url_origin(req_vbase, saved_vbase)
-                    raw_sa = body.get("vertex_sa_json")
-                    has_explicit_sa = raw_sa is not None and not (isinstance(raw_sa, str) and not raw_sa.strip())
-                    if has_explicit_sa:
-                        sa_obj = parse_vertex_sa_json(raw_sa)
-                    elif not same_v_origin:
-                        raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 서비스 계정 JSON을 직접 입력해 주세요.")
-                    else:
-                        sa_obj = self.server.config_store.get_vertex_sa()
-                    vpk = str(body.get("vertex_proxy_key") or "").strip()
-                    if not vpk and same_v_origin:
-                        vpk = self.server.config_store.get_vertex_proxy_key()
-                    res = llm_client.test_connection(cfg, "", vertex_sa=sa_obj, vertex_proxy_key=vpk)
-                else:
-                    raw_key = str(body.get("api_key") or "").strip()
-                    if not raw_key:
-                        field = "gemini_api_key" if cfg["provider"] == "gemini_native" else "openai_api_key"
-                        raw_key = str(body.get(field) or "").strip()
-                    if cfg["provider"] == "gemini_native":
-                        saved_base = str(saved_cfg.get("gemini_base_url") or _DEFAULT_GEMINI_BASE).strip()
-                        req_base = str(cfg.get("gemini_base_url") or saved_base).strip()
-                    else:
-                        saved_base = str(saved_cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
-                        req_base = str(cfg.get("openai_base_url") or saved_base).strip()
-                    same_origin = _same_url_origin(req_base, saved_base)
-                    if not raw_key:
-                        if not same_origin:
-                            raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 API 키를 직접 입력해 주세요.")
-                        raw_key = self.server.config_store.get_api_key(cfg["provider"])
-                    res = llm_client.test_connection(cfg, raw_key)
-                self._send_json(res)
-                return
-
-            if path == "/api/models":
-                body = self._read_json()
-                cfg = self.server.config_store.get_config()
-                prov = str(body.get("provider") or cfg["provider"]).strip()
-                if prov not in ("openai_compat", "gemini_native", "vertex_sa"):
-                    raise ValueError("지원하지 않는 공급자입니다.")
-                base_url = str(body.get("base_url") or "").strip()
-                if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
-                    raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
-                raw_key = str(body.get("api_key") or "").strip()
-                if not raw_key:
-                    field = "gemini_api_key" if prov == "gemini_native" else ("vertex_proxy_key" if prov == "vertex_sa" else "openai_api_key")
-                    raw_key = str(body.get(field) or "").strip()
-                allow_saved = True
-                if base_url:
-                    if prov == "gemini_native":
-                        saved_base = str(cfg.get("gemini_base_url") or _DEFAULT_GEMINI_BASE).strip()
-                    elif prov == "vertex_sa":
-                        saved_base = str(cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
-                            str(cfg.get("vertex_region") or "global")
-                        )
-                    else:
-                        saved_base = str(cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
-                    allow_saved = _same_url_origin(base_url, saved_base)
-                if not raw_key and prov in ("openai_compat", "gemini_native"):
-                    if not allow_saved:
-                        raise ValueError("저장된 주소와 다른 base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
-                    raw_key = self.server.config_store.get_api_key(prov)
-                vpk = str(body.get("vertex_proxy_key") or "").strip() or (raw_key if prov == "vertex_sa" else "")
-                if not vpk and prov == "vertex_sa":
-                    if not allow_saved:
-                        raise ValueError("저장된 주소와 다른 Vertex base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
-                    vpk = self.server.config_store.get_vertex_proxy_key()
-                res = llm_client.list_models(
-                    cfg,
-                    api_key=raw_key,
-                    base_url=base_url,
-                    provider=prov,
-                    vertex_proxy_key=vpk,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/profiles/save":
-                body = self._read_json()
-                prof = self.server.config_store.save_profile(body)
-                if prof.get("provider") == "vertex_sa" and body.get("activate", True):
-                    llm_client.clear_token_cache()
-                self.server.engine.on_config_updated()
-                self._send_json({"ok": True, "profile": prof, "config": self.server.config_store.to_public_dict()})
-                return
-
-            if path == "/api/profiles/activate":
-                body = self._read_json()
-                pid = str(body.get("id") or body.get("profile_id") or "").strip()
-                prof = self.server.config_store.activate_profile(pid)
-                if prof.get("provider") == "vertex_sa":
-                    llm_client.clear_token_cache()
-                self.server.engine.on_config_updated()
-                self._send_json({"ok": True, "config": self.server.config_store.to_public_dict()})
-                return
-
-            if path == "/api/profiles/delete":
-                body = self._read_json()
-                pid = str(body.get("id") or body.get("profile_id") or "").strip()
-                self.server.config_store.delete_profile(pid)
-                self.server.engine.on_config_updated()
-                self._send_json({"ok": True, "config": self.server.config_store.to_public_dict()})
-                return
-
-            if path == "/api/dock/enable":
-                body = self._read_json()
-                game_hwnd = body.get("game_hwnd")
-                if game_hwnd is None:
-                    game_hwnd = body.get("hwnd")
-                if game_hwnd is None:
-                    game_hwnd = self.server.engine.get_state().get("target_hwnd")
-                rect_css = body.get("rect_css") if "rect_css" in body else body.get("rect")
-                raw_dpr = body.get("dpr", 1.0)
-                dpr = float(1.0 if raw_dpr is None or raw_dpr == "" else raw_dpr)
-                default_aspect = str(self.server.config_store.get_config().get("dock_aspect") or "native")
-                aspect = str(body.get("aspect") or default_aspect)
-                maximize_app = bool(body.get("maximize_app", True))
-                app_title = str(body.get("app_title") or "투위치")
-                client_id = str(body.get("client_id") or "")
-                res = self.server.docker.enable(
-                    game_hwnd=int(game_hwnd or 0),
-                    rect_css=rect_css,
-                    dpr=dpr,
-                    aspect=aspect,
-                    maximize_app=maximize_app,
-                    app_title=app_title,
-                    client_id=client_id,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/dock/update":
-                body = self._read_json()
-                rect_css = body.get("rect_css") if "rect_css" in body else body.get("rect")
-                raw_dpr = body.get("dpr", 1.0)
-                dpr = float(1.0 if raw_dpr is None or raw_dpr == "" else raw_dpr)
-                default_aspect = str(self.server.config_store.get_config().get("dock_aspect") or "native")
-                aspect = str(body.get("aspect") or default_aspect)
-                res = self.server.docker.update(rect_css=rect_css, dpr=dpr, aspect=aspect)
-                self._send_json(res)
-                return
-
-            if path == "/api/dock/disable":
-                body = self._read_json()
-                restore_game = bool(body.get("restore_game", True))
-                restore_app = bool(body.get("restore_app", True))
-                client_id = str(body.get("client_id") or "")
-                res = self.server.docker.disable(
-                    restore_game=restore_game,
-                    restore_app=restore_app,
-                    client_id=client_id,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/window/theme":
-                body = self._read_json()
-                raw_theme = body.get("theme")
-                if raw_theme is None or not str(raw_theme).strip():
-                    raw_theme = self.server.config_store.get_config().get("theme")
-                norm_theme = _normalize_theme_key(raw_theme)
-                app_title = str(body.get("app_title") or "투위치").strip()[:120] or "투위치"
-                pal = THEME_CHROME_PALETTE[norm_theme]
-                applied = bool(
-                    self.server.docker.apply_window_theme(
-                        norm_theme,
-                        app_title=app_title,
-                        dark=bool(pal["dark"]),
-                        caption_hex=str(pal["caption"]),
-                        text_hex=str(pal["text"]),
-                        border_hex=str(pal.get("border") or ""),
-                        icon_provider=lambda sz, _t=norm_theme: render_favicon_png(_t, sz),
-                    )
-                )
-                with _LAUNCHED_THEME_LOCK:
-                    launched_theme = _LAUNCHED_WINDOW_THEME or ""
-                self._send_json(
-                    {
-                        "ok": True,
-                        "theme": norm_theme,
-                        "applied": applied,
-                        "launched_theme": launched_theme,
-                        "titlebar_restart_required": bool(launched_theme and norm_theme != launched_theme),
-                    }
-                )
-                return
-
-            if path == "/api/pilot/step":
-                body = self._read_json()
-                raw_ut = body.get("user_text")
-                if raw_ut is None:
-                    raw_ut = body.get("text")
-                user_text = str(raw_ut or "")
-                raw_hx = body.get("hint_x")
-                raw_hy = body.get("hint_y")
-                has_hx = raw_hx is not None
-                has_hy = raw_hy is not None
-                hint_x: float | None = None
-                hint_y: float | None = None
-                if has_hx != has_hy:
-                    raise ValueError("hint_x와 hint_y는 함께 전달해야 합니다.")
-                if has_hx and has_hy:
-                    if isinstance(raw_hx, bool) or isinstance(raw_hy, bool):
-                        raise ValueError("hint_x/hint_y는 0..1 범위의 숫자여야 합니다.")
-                    try:
-                        hx_val = float(raw_hx)
-                        hy_val = float(raw_hy)
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError("hint_x/hint_y는 0..1 범위의 숫자여야 합니다.") from exc
-                    if not (math.isfinite(hx_val) and math.isfinite(hy_val) and 0.0 <= hx_val <= 1.0 and 0.0 <= hy_val <= 1.0):
-                        raise ValueError("hint_x/hint_y는 0..1 범위의 유한한 숫자여야 합니다.")
-                    hint_x = hx_val
-                    hint_y = hy_val
-                res = self.server.engine.pilot_step(user_text=user_text, hwnd=body.get("hwnd"), hint_x=hint_x, hint_y=hint_y)
-                self._send_json(res)
-                return
-
-            if path == "/api/pilot/start":
-                body = self._read_json()
-                res = self.server.engine.pilot_start_auto(hwnd=body.get("hwnd"))
-                self._send_json(res)
-                return
-
-            if path == "/api/pilot/stop":
-                body = self._read_json()
-                reason = str(body.get("reason") or "")
-                res = self.server.engine.pilot_stop_auto(reason=reason)
-                self._send_json(res)
-                return
-
-            if path == "/api/pilot/confirm":
-                body = self._read_json()
-                approve_raw = body.get("approve")
-                if not isinstance(approve_raw, bool):
-                    raise ValueError("approve(true/false) 값이 필요합니다.")
-                res = self.server.engine.pilot_confirm_pending(approve=approve_raw)
-                self._send_json(res)
-                return
-
-            if path == "/api/pilot/advance":
-                body = self._read_json()
-                method = body.get("method") if "method" in body else "click"
-                res = self.server.engine.pilot_advance_once(method=str(method) if method is not None else "", hwnd=body.get("hwnd"))
-                self._send_json(res)
-                return
-
-            if path == "/api/pilot/reset":
-                self._read_json()
-                res = self.server.engine.pilot_reset_count()
-                self._send_json(res)
-                return
-
-            if path == "/api/pilot/client-state":
-                body = self._read_json()
-                tts_playing: bool | None = None
-                tts_pending: int | None = None
-                typing: bool | None = None
-                seq: int | None = None
-                turn_id: str | None = None
-                is_lead: bool | None = None
-                if "tts_playing" in body and body["tts_playing"] is not None:
-                    if not isinstance(body["tts_playing"], bool):
-                        raise ValueError("tts_playing 값은 불리언(true/false)이어야 합니다.")
-                    tts_playing = body["tts_playing"]
-                if "tts_pending" in body and body["tts_pending"] is not None:
-                    raw_tp = body["tts_pending"]
-                    if isinstance(raw_tp, bool) or not isinstance(raw_tp, int):
-                        raise ValueError("tts_pending 값은 정수여야 합니다.")
-                    tts_pending = max(0, min(100, raw_tp))
-                if "typing" in body and body["typing"] is not None:
-                    if not isinstance(body["typing"], bool):
-                        raise ValueError("typing 값은 불리언(true/false)이어야 합니다.")
-                    typing = body["typing"]
-                if "seq" in body and body["seq"] is not None:
-                    raw_seq = body["seq"]
-                    if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 0:
-                        raise ValueError("seq 값은 0 이상의 정수여야 합니다.")
-                    seq = raw_seq
-                if "turn_id" in body and body["turn_id"] is not None:
-                    if not isinstance(body["turn_id"], str):
-                        raise ValueError("turn_id 값은 문자열이어야 합니다.")
-                    turn_id = body["turn_id"].strip()[:64]
-                if "is_lead" in body and body["is_lead"] is not None:
-                    if not isinstance(body["is_lead"], bool):
-                        raise ValueError("is_lead 값은 불리언(true/false)이어야 합니다.")
-                    is_lead = body["is_lead"]
-                res = self.server.engine.update_pilot_client_state(
-                    tts_playing=tts_playing,
-                    tts_pending=tts_pending,
-                    typing=typing,
-                    seq=seq,
-                    turn_id=turn_id,
-                    is_lead=is_lead,
-                )
-                self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/avatars/upload":
-                self._handle_avatar_upload()
-                return
-
-            if path == "/api/avatars/delete":
-                body = self._read_json()
-                speaker = str(body.get("speaker") or "").strip()
-                if not speaker:
-                    raise ValueError("화자 이름(speaker)이 필요합니다.")
-                avatars = self.server.config_store.delete_speaker_avatar(speaker)
-                self.server.engine.broadcast_state()
-                self._send_json({"ok": True, "speaker_avatars": avatars})
-                return
-
-            if path == "/api/colors/set":
-                body = self._read_json()
-                speaker = str(body.get("speaker") or "").strip()
-                if not speaker:
-                    raise ValueError("화자 이름(speaker)이 필요합니다.")
-                raw_color = body.get("color")
-                if not isinstance(raw_color, str):
-                    raise ValueError("색상(color) 값이 필요합니다.")
-                colors = self.server.config_store.set_speaker_color(speaker, raw_color)
-                self.server.engine.broadcast_state()
-                self._send_json({"ok": True, "speaker_colors": colors})
-                return
-
-            if path == "/api/colors/delete":
-                body = self._read_json()
-                speaker = str(body.get("speaker") or "").strip()
-                if not speaker:
-                    raise ValueError("화자 이름(speaker)이 필요합니다.")
-                colors = self.server.config_store.delete_speaker_color(speaker)
-                self.server.engine.broadcast_state()
-                self._send_json({"ok": True, "speaker_colors": colors})
-                return
-
-            if path == "/api/stickers/upload":
-                self._handle_stickers_upload()
-                return
-
-            if path == "/api/stickers/update":
-                body = self._read_json()
-                sid = str(body.get("id") or "").strip()
-                stickers = self.server.config_store.update_sticker(
-                    sid,
-                    name=body.get("name") if "name" in body else None,
-                    speaker=body.get("speaker") if "speaker" in body else None,
-                    hint=body.get("hint") if "hint" in body else None,
-                )
-                self.server.engine.broadcast_state()
-                self._send_json({"ok": True, "stickers": stickers})
-                return
-
-            if path == "/api/stickers/delete":
-                body = self._read_json()
-                sid = str(body.get("id") or "").strip()
-                stickers = self.server.config_store.delete_sticker(sid)
-                self.server.engine.broadcast_state()
-                self._send_json({"ok": True, "stickers": stickers})
-                return
-
-            if path == "/api/sessions/create":
-                body = self._read_json()
-                title = str(body.get("title") or "새 대화")
-                sess = self.server.engine.create_session(title=title)
-                self._send_json(
-                    {
-                        "ok": True,
-                        "session": sess,
-                        "state": self.server.engine.get_state(),
-                        "messages": self.server.engine.get_messages(),
-                    }
-                )
-                return
-
-            if path == "/api/sessions/switch":
-                body = self._read_json()
-                sid = str(body.get("id") or "").strip()
-                res = self.server.engine.switch_session(sid)
-                self._send_json({"ok": True, "state": res["state"], "messages": res["messages"]})
-                return
-
-            if path == "/api/sessions/rename":
-                body = self._read_json()
-                sid = str(body.get("id") or "").strip()
-                title = str(body.get("title") or "")
-                summary = self.server.engine.rename_session(sid, title)
-                self._send_json({"ok": True, "session": summary, "state": self.server.engine.get_state()})
-                return
-
-            if path == "/api/sessions/delete":
-                body = self._read_json()
-                sid = str(body.get("id") or "").strip()
-                res = self.server.engine.delete_session(sid)
-                self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/sessions/duplicate":
-                body = self._read_json()
-                sid = str(body.get("id") or "").strip() or None
-                switch_val = bool(body.get("switch", True))
-                res = self.server.engine.duplicate_session(sid=sid, switch=switch_val)
-                if res is None:
-                    self._send_json({"ok": False, "error": "해당 대화방을 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
-                    return
-                self._send_json({"ok": True, "id": res["id"], "session": res["session"]})
-                return
-
-            if path == "/api/sessions/author-note":
-                body = self._read_json()
-                sid = str(body.get("id") or "").strip() or None
-                note = str(body.get("author_note") or "") if "author_note" in body else ""
-                try:
-                    res = self.server.engine.update_session_author_note(sid, note)
-                except FileNotFoundError as exc:
-                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.NOT_FOUND)
-                    return
-                self._send_json({"ok": True, "id": res["id"], "author_note": res["author_note"]})
-                return
-
-            if path == "/api/memory/update":
-                body = self._read_json()
-                summary = str(body.get("summary") if "summary" in body else "")
-                updated = self.server.engine.update_memory(summary)
-                self._send_json({"ok": True, "memory_summary": updated, "state": self.server.engine.get_state()})
-                return
-
-            if path == "/api/memory/summarize":
-                self._read_json()
-                res = self.server.engine.trigger_summarize(manual=True)
-                self._send_json(res)
-                return
-
-            if path == "/api/tts/cache/clear":
-                self._read_body(MAX_JSON_BYTES)
-                cache_dir = self.server.config_store.path.parent / "tts-cache"
-                clr_fn = getattr(tts_mod, "clear_cache", None)
-                if callable(clr_fn):
-                    res = clr_fn(cache_dir)
-                else:
-                    res = {"removed_files": 0, "freed_bytes": 0}
-                self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/tts/models":
-                body = self._read_json()
-                cfg = self.server.config_store.get_config()
-                prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
-                base_url = str(body.get("base_url") or "").strip()
-                if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
-                    raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
-                allow_saved = True
-                if base_url and prov in ("openai_tts", "elevenlabs"):
-                    saved_base = (
-                        str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
-                        if prov == "openai_tts"
-                        else _DEFAULT_ELEVENLABS_BASE
-                    )
-                    allow_saved = _same_url_origin(base_url, saved_base)
-                raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
-                if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
-                    raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
-                try:
-                    res = tts_mod.list_tts_models(cfg, provider=prov, api_key=raw_key, base_url=base_url)
-                except TTSError as exc:
-                    st = max(400, min(599, exc.status_code))
-                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=st)
-                    return
-                self._send_json(res)
-                return
-
-            if path == "/api/tts/voices":
-                body = self._read_json()
-                cfg = self.server.config_store.get_config()
-                prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
-                base_url = str(body.get("base_url") or "").strip()
-                if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
-                    raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
-                allow_saved = True
-                if base_url and prov in ("openai_tts", "elevenlabs"):
-                    saved_base = (
-                        str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
-                        if prov == "openai_tts"
-                        else _DEFAULT_ELEVENLABS_BASE
-                    )
-                    allow_saved = _same_url_origin(base_url, saved_base)
-                raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
-                if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
-                    raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
-                try:
-                    res = tts_mod.list_tts_voices(cfg, provider=prov, api_key=raw_key, base_url=base_url)
-                except TTSError as exc:
-                    st = max(400, min(599, exc.status_code))
-                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=st)
-                    return
-                self._send_json(res)
-                return
-
-            if path == "/api/tts/voice-map/set":
-                body = self._read_json()
-                speaker = str(body.get("speaker") or "").strip()
-                if not speaker:
-                    raise ValueError("화자 이름(speaker)이 필요해요.")
-                if isinstance(body.get("entry"), dict):
-                    entry = dict(body["entry"])
-                else:
-                    entry = {
-                        "voice_id": body.get("voice_id", ""),
-                        "label": body.get("label", ""),
-                        "lang": body.get("lang", ""),
-                        "muted": body.get("muted", False),
-                    }
-                vmap = self.server.config_store.set_tts_voice(speaker, entry)
-                self.server.engine.broadcast_state()
-                self._send_json({"ok": True, "tts_voice_map": vmap})
-                return
-
-            if path == "/api/tts/voice-map/delete":
-                body = self._read_json()
-                speaker = str(body.get("speaker") or "").strip()
-                if not speaker:
-                    raise ValueError("화자 이름(speaker)이 필요해요.")
-                vmap = self.server.config_store.delete_tts_voice(speaker)
-                self.server.engine.broadcast_state()
-                self._send_json({"ok": True, "tts_voice_map": vmap})
-                return
-
-            if path == "/api/tts/speak":
-                body = self._read_json()
-                cfg = self.server.config_store.get_config()
-                prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
-                base_url = str(body.get("base_url") or "").strip()
-                if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
-                    raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
-                allow_saved = True
-                if base_url and prov in ("openai_tts", "elevenlabs"):
-                    saved_base = (
-                        str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
-                        if prov == "openai_tts"
-                        else _DEFAULT_ELEVENLABS_BASE
-                    )
-                    allow_saved = _same_url_origin(base_url, saved_base)
-                if base_url:
-                    if prov == "openai_tts":
-                        cfg["openai_tts_base_url"] = base_url
-                    elif prov == "voicevox":
-                        cfg["voicevox_base_url"] = base_url
-                if isinstance(body.get("model"), str) and body["model"].strip():
-                    if prov == "elevenlabs":
-                        cfg["elevenlabs_model"] = body["model"].strip()[:100]
-                    elif prov == "openai_tts":
-                        cfg["openai_tts_model"] = body["model"].strip()[:120]
-                raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
-                if not allow_saved and not raw_key and prov in ("openai_tts", "elevenlabs"):
-                    raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
-                req_speaker = str(body.get("speaker") or "").strip()
-                req_voice_id = str(body.get("voice_id") or "").strip()
-                req_lang = str(body.get("lang") or "").strip()
-                if req_speaker:
-                    vmap = cfg.get("tts_voice_map") or {}
-                    resolved_entry = (
-                        vmap.get(req_speaker)
-                        if (isinstance(vmap, dict) and req_speaker in vmap)
-                        else self.server.config_store.get_tts_voice(req_speaker)
-                    )
-                    if isinstance(resolved_entry, dict):
-                        if bool(resolved_entry.get("muted", False)):
-                            self._send_json(
-                                {"ok": False, "error": "음소거된 화자는 음성을 합성하지 않아요."},
-                                status=HTTPStatus.BAD_REQUEST,
-                            )
-                            return
-                        if not req_voice_id:
-                            req_voice_id = str(resolved_entry.get("voice_id") or "").strip()
-                        if not req_lang:
-                            req_lang = str(resolved_entry.get("lang") or "").strip()
-                try:
-                    synth_res = tts_mod.synthesize_speech(
-                        cfg=cfg,
-                        data_dir=self.server.config_store.path.parent,
-                        text=str(body.get("text") or ""),
-                        speaker=req_speaker,
-                        voice_id=req_voice_id,
-                        lang=req_lang,
-                        provider=prov,
-                        api_key=raw_key,
-                    )
-                    audio, ctype, hit = synth_res[:3]
-                except TTSError as exc:
-                    st = max(400, min(599, exc.status_code))
-                    self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=st)
-                    return
-                resp_headers: dict[str, str] = {"X-TTS-Cache": "hit" if hit else "miss"}
-                try:
-                    req_speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
-                except (TypeError, ValueError):
-                    req_speed = 1.0
-                eff_speed = req_speed
-                if len(synth_res) >= 4 and synth_res[3] is not None:
-                    try:
-                        eff_speed = round(float(synth_res[3]), 2)
-                    except (TypeError, ValueError):
-                        eff_speed = req_speed
-                else:
-                    eff_fn = getattr(tts_mod, "get_effective_tts_speed", None) or getattr(tts_mod, "get_effective_speed", None)
-                    if callable(eff_fn):
-                        try:
-                            eff_speed = round(float(eff_fn(prov, req_speed)), 2)
-                        except Exception:
-                            eff_speed = req_speed
-                    elif prov == "elevenlabs":
-                        eff_speed = round(max(0.7, min(1.2, req_speed)), 2)
-                if eff_speed != req_speed or prov == "elevenlabs":
-                    resp_headers["X-TTS-Effective-Speed"] = f"{eff_speed:g}"
-                self._send_bytes(
-                    audio,
-                    ctype,
-                    status=HTTPStatus.OK,
-                    cache_control="no-store",
-                    extra_headers=resp_headers,
-                )
+            handler_name = _POST_ROUTES.get(path)
+            if handler_name is not None:
+                getattr(self, handler_name)()
                 return
 
             self._send_json({"ok": False, "error": "요청한 경로를 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
-        except OverflowError as exc:
+        except _CLIENT_GONE:
+            self.close_connection = True
+        except PayloadTooLarge as exc:
             self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         except PermissionError as exc:
             self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.FORBIDDEN)
-        except (ValueError, FileNotFoundError, PilotError) as exc:
+        except (ValueError, OverflowError, FileNotFoundError, PilotError) as exc:
             self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.BAD_REQUEST)
         except RuntimeError as exc:
             self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.CONFLICT)
@@ -2028,6 +1074,763 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self._set_request_timeout(_DEFAULT_REQUEST_TIMEOUT)
             self._req_secrets = []
 
+    def _post_app_quit(self) -> None:
+        """감시를 멈추고 답을 보낸 뒤 서버를 닫습니다. 나머지 정리는 start.py 가 이어서 해요."""
+        self._read_body(MAX_JSON_BYTES)
+        self.server.engine.stop()
+        self.close_connection = True
+        self._send_json({"ok": True})
+        threading.Thread(target=self.server.shutdown, name="app-quit", daemon=True).start()
+
+    def _post_config(self) -> None:
+        body = self._read_json()
+        pub = self.server.config_store.update(body)
+        if "vertex_sa_json" in body or body.get("clear_vertex_sa"):
+            llm_client.clear_token_cache()
+        self.server.engine.on_config_updated()
+        self._send_json({"ok": True, **pub, "adjusted": config_mod.describe_adjustments(body, pub)})
+
+    def _post_config_import(self) -> None:
+        raw = self._read_body(MAX_CONFIG_IMPORT_BYTES)
+        if not raw.strip():
+            raise ValueError("가져올 설정 JSON 본문이 비어 있습니다.")
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("설정 파일이 올바른 JSON이 아닙니다.") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("JSON 객체 형식이 필요합니다.")
+        filt_fn = getattr(config_mod, "filter_importable_config", None)
+        if not callable(filt_fn):
+            raise RuntimeError("설정 불러오기 기능을 사용할 수 없습니다.")
+        filtered = filt_fn(obj)
+        if not isinstance(filtered, dict):
+            filtered = {}
+        applied_keys = sorted(str(k) for k in filtered.keys())
+        adjusted: list[dict[str, Any]] = []
+        if filtered:
+            pub = self.server.config_store.update(filtered)
+            adjusted = config_mod.describe_adjustments(filtered, pub)
+            self.server.engine.on_config_updated()
+        self._send_json({"ok": True, "applied_keys": applied_keys, "adjusted": adjusted})
+
+    def _post_card_load(self) -> None:
+        body = self._read_json()
+        raw_path = str(body.get("path") or "").strip()
+        st_filename = str(body.get("st_filename") or "").strip()
+        source = str(body.get("source") or "file").strip() or "file"
+        if st_filename:
+            resolved = _resolve_st_filename(st_filename, self.server.config_store.get_config())
+            raw_path = str(resolved)
+        elif raw_path:
+            if "\x00" in raw_path:
+                raise ValueError("올바르지 않은 카드 파일 경로입니다.")
+            cand = Path(raw_path)
+            if cand.is_symlink():
+                raise PermissionError("심볼릭 링크 카드 파일은 열 수 없습니다.")
+            resolved = cand.resolve()
+            if resolved.name.lower() in _BLOCKED_CARD_FILENAMES:
+                raise PermissionError("보안상 해당 파일은 열 수 없습니다.")
+            cur_cfg = self.server.config_store.get_config()
+            allowed_roots = [self.server.cards_dir.resolve()]
+            st_dir, _src = resolve_cards_dir(cur_cfg)
+            if st_dir is not None:
+                allowed_roots.append(st_dir.resolve())
+            if not any(root in resolved.parents for root in allowed_roots):
+                raise PermissionError("허용된 카드 폴더 밖의 파일은 열 수 없습니다.")
+            raw_path = str(resolved)
+        if not raw_path:
+            self.server.engine.unload_card()
+            self._send_json({"ok": True, "card": None})
+            return
+        detail = self.server.engine.load_card(raw_path, source=source)
+        self._send_json({"ok": True, "card": detail})
+
+    def _post_card_upload(self) -> None:
+        self._handle_card_upload()
+
+    def _post_card_select(self) -> None:
+        body = self._read_json()
+        ids = body.get("selected_entries")
+        if ids is None:
+            ids = body.get("entry_ids")
+        if not isinstance(ids, list):
+            raise ValueError("selected_entries 목록이 필요합니다.")
+        pmode = str(body.get("prompt_mode") or "").strip()
+        if pmode in ("compact", "full"):
+            self.server.config_store.update({"prompt_mode": pmode})
+        res = self.server.engine.select_card_entries(ids)
+        self._send_json({"ok": True, **res})
+
+    def _post_watcher_start(self) -> None:
+        body = self._read_json()
+        hwnd = body.get("hwnd")
+        if hwnd is None:
+            raise ValueError("hwnd 값이 필요합니다.")
+        state = self.server.engine.start(_hwnd_field(hwnd), title=body.get("title"))
+        self._send_json({"ok": True, "state": state})
+
+    def _post_watcher_stop(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        state = self.server.engine.stop()
+        self._send_json({"ok": True, "state": state})
+
+    def _post_watcher_pause(self) -> None:
+        body = self._read_json()
+        val = body.get("paused") if "paused" in body else None
+        state = self.server.engine.set_paused(None if val is None else _bool_field(val, True))
+        self._send_json({"ok": True, "state": state})
+
+    def _post_watcher_reset_count(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        state = self.server.engine.reset_count()
+        self._send_json({"ok": True, "state": state})
+
+    def _post_watcher_capture_now(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        res = self.server.engine.capture_now()
+        self._send_json(res)
+
+    def _post_chat_send(self) -> None:
+        body = self._read_json()
+        text = str(body.get("text") or "")
+        attach = _bool_field(body.get("attach_screen"), True)
+        res = self.server.engine.send_user_message(text, attach_screen=attach)
+        self._send_json(res)
+
+    def _post_chat_clear(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        self.server.engine.clear_messages()
+        self._send_json({"ok": True})
+
+    def _post_chat_undo_clear(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        self._send_json({"ok": True, "restored": self.server.engine.undo_clear()})
+
+    def _post_chat_save(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        res = self.server.engine.save_log(self.server.logs_dir)
+        self._send_json(res)
+
+    def _post_chat_delete(self) -> None:
+        body = self._read_json()
+        msg_id = body.get("id")
+        if msg_id is None or (isinstance(msg_id, str) and not msg_id.strip()):
+            raise ValueError("삭제할 메시지 id가 필요합니다.")
+        if not self.server.engine.delete_message(msg_id):
+            self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+            return
+        self._send_json({"ok": True, "id": msg_id})
+
+    def _post_chat_edit(self) -> None:
+        body = self._read_json()
+        msg_id = body.get("id")
+        if msg_id is None or (isinstance(msg_id, str) and not msg_id.strip()):
+            raise ValueError("수정할 메시지 id가 필요합니다.")
+        raw_text = body.get("text")
+        if not isinstance(raw_text, str):
+            raise ValueError("수정할 메시지 text가 필요합니다.")
+        raw_tts = body.get("tts") if "tts" in body else None
+        res = self.server.engine.edit_message(msg_id, raw_text, tts=raw_tts)
+        if res is None:
+            self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+            return
+        self._send_json(res)
+
+    def _post_chat_regenerate(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        res = self.server.engine.regenerate_last_turn()
+        if not res.get("ok"):
+            st = int(res.get("status") or HTTPStatus.BAD_REQUEST)
+            self._send_json({"ok": False, "error": str(res.get("error") or "재생성에 실패했어요.")}, status=st)
+            return
+        self._send_json({"ok": True, "removed_ids": list(res.get("removed_ids") or [])})
+
+    def _post_chat_cancel(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        res = self.server.engine.cancel_current_generation()
+        self._send_json(res)
+
+    def _post_test_connection(self) -> None:
+        body = self._read_json()
+        saved_cfg = self.server.config_store.get_config()
+        cfg = dict(saved_cfg)
+        prov = str(body.get("provider") or cfg["provider"]).strip()
+        if prov in ("openai_compat", "gemini_native", "vertex_sa"):
+            cfg["provider"] = prov
+        for k in (
+            "openai_base_url",
+            "openai_model",
+            "gemini_base_url",
+            "gemini_model",
+            "vertex_project_id",
+            "vertex_region",
+            "vertex_model",
+            "vertex_base_url",
+        ):
+            if isinstance(body.get(k), str):
+                val = body[k].strip()
+                if k.endswith("_url") and val and not (val.startswith("http://") or val.startswith("https://")):
+                    raise ValueError(f"{k}는 http:// 또는 https:// 주소여야 합니다.")
+                if val or k in ("vertex_base_url", "vertex_project_id"):
+                    cfg[k] = val
+        if isinstance(body.get("base_url"), str) and body["base_url"].strip():
+            bu = body["base_url"].strip()
+            if not (bu.startswith("http://") or bu.startswith("https://")):
+                raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
+            if cfg["provider"] == "gemini_native":
+                cfg["gemini_base_url"] = bu
+            elif cfg["provider"] == "vertex_sa":
+                cfg["vertex_base_url"] = bu
+            else:
+                cfg["openai_base_url"] = bu
+        if isinstance(body.get("model"), str) and body["model"].strip():
+            md = body["model"].strip()
+            if cfg["provider"] == "gemini_native":
+                cfg["gemini_model"] = md
+            elif cfg["provider"] == "vertex_sa":
+                cfg["vertex_model"] = md
+            else:
+                cfg["openai_model"] = md
+
+        if cfg["provider"] == "vertex_sa":
+            saved_vbase = str(saved_cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
+                str(saved_cfg.get("vertex_region") or "global")
+            )
+            req_vbase = str(cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
+                str(cfg.get("vertex_region") or "global")
+            )
+            same_v_origin = _same_url_origin(req_vbase, saved_vbase)
+            raw_sa = body.get("vertex_sa_json")
+            has_explicit_sa = raw_sa is not None and not (isinstance(raw_sa, str) and not raw_sa.strip())
+            if has_explicit_sa:
+                sa_obj = parse_vertex_sa_json(raw_sa)
+            elif not same_v_origin:
+                raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 서비스 계정 JSON을 직접 입력해 주세요.")
+            else:
+                sa_obj = self.server.config_store.get_vertex_sa()
+            vpk = str(body.get("vertex_proxy_key") or "").strip()
+            if not vpk and same_v_origin:
+                vpk = self.server.config_store.get_vertex_proxy_key()
+            res = llm_client.test_connection(cfg, "", vertex_sa=sa_obj, vertex_proxy_key=vpk)
+        else:
+            raw_key = str(body.get("api_key") or "").strip()
+            if not raw_key:
+                field = "gemini_api_key" if cfg["provider"] == "gemini_native" else "openai_api_key"
+                raw_key = str(body.get(field) or "").strip()
+            if cfg["provider"] == "gemini_native":
+                saved_base = str(saved_cfg.get("gemini_base_url") or _DEFAULT_GEMINI_BASE).strip()
+                req_base = str(cfg.get("gemini_base_url") or saved_base).strip()
+            else:
+                saved_base = str(saved_cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
+                req_base = str(cfg.get("openai_base_url") or saved_base).strip()
+            same_origin = _same_url_origin(req_base, saved_base)
+            if not raw_key:
+                if not same_origin:
+                    raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 API 키를 직접 입력해 주세요.")
+                raw_key = self.server.config_store.get_api_key(cfg["provider"])
+            res = llm_client.test_connection(cfg, raw_key)
+        self._send_json(res)
+
+    def _post_models(self) -> None:
+        body = self._read_json()
+        cfg = self.server.config_store.get_config()
+        prov = str(body.get("provider") or cfg["provider"]).strip()
+        if prov not in ("openai_compat", "gemini_native", "vertex_sa"):
+            raise ValueError("지원하지 않는 공급자입니다.")
+        base_url = _http_url_field(body.get("base_url"))
+        raw_key = str(body.get("api_key") or "").strip()
+        if not raw_key:
+            field = "gemini_api_key" if prov == "gemini_native" else ("vertex_proxy_key" if prov == "vertex_sa" else "openai_api_key")
+            raw_key = str(body.get(field) or "").strip()
+        allow_saved = True
+        if base_url:
+            if prov == "gemini_native":
+                saved_base = str(cfg.get("gemini_base_url") or _DEFAULT_GEMINI_BASE).strip()
+            elif prov == "vertex_sa":
+                saved_base = str(cfg.get("vertex_base_url") or "").strip() or _official_vertex_base(
+                    str(cfg.get("vertex_region") or "global")
+                )
+            else:
+                saved_base = str(cfg.get("openai_base_url") or _DEFAULT_OPENAI_BASE).strip()
+            allow_saved = _same_url_origin(base_url, saved_base)
+        if not raw_key and prov in ("openai_compat", "gemini_native"):
+            if not allow_saved:
+                raise ValueError("저장된 주소와 다른 base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
+            raw_key = self.server.config_store.get_api_key(prov)
+        vpk = str(body.get("vertex_proxy_key") or "").strip() or (raw_key if prov == "vertex_sa" else "")
+        if not vpk and prov == "vertex_sa":
+            if not allow_saved:
+                raise ValueError("저장된 주소와 다른 Vertex base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
+            vpk = self.server.config_store.get_vertex_proxy_key()
+        res = llm_client.list_models(
+            cfg,
+            api_key=raw_key,
+            base_url=base_url,
+            provider=prov,
+            vertex_proxy_key=vpk,
+        )
+        self._send_json(res)
+
+    def _post_profiles_save(self) -> None:
+        body = self._read_json()
+        prof = self.server.config_store.save_profile(body)
+        if prof.get("provider") == "vertex_sa" and body.get("activate", True):
+            llm_client.clear_token_cache()
+        self.server.engine.on_config_updated()
+        self._send_json({"ok": True, "profile": prof, "config": self.server.config_store.to_public_dict()})
+
+    def _post_profiles_activate(self) -> None:
+        body = self._read_json()
+        pid = str(body.get("id") or body.get("profile_id") or "").strip()
+        prof = self.server.config_store.activate_profile(pid)
+        if prof.get("provider") == "vertex_sa":
+            llm_client.clear_token_cache()
+        self.server.engine.on_config_updated()
+        self._send_json({"ok": True, "config": self.server.config_store.to_public_dict()})
+
+    def _post_profiles_delete(self) -> None:
+        body = self._read_json()
+        pid = str(body.get("id") or body.get("profile_id") or "").strip()
+        self.server.config_store.delete_profile(pid)
+        self.server.engine.on_config_updated()
+        self._send_json({"ok": True, "config": self.server.config_store.to_public_dict()})
+
+    def _post_dock_enable(self) -> None:
+        body = self._read_json()
+        game_hwnd = body.get("game_hwnd")
+        if game_hwnd is None:
+            game_hwnd = body.get("hwnd")
+        if game_hwnd is None:
+            game_hwnd = self.server.engine.get_state().get("target_hwnd")
+        rect_css = body.get("rect_css") if "rect_css" in body else body.get("rect")
+        dpr = _dpr_field(body.get("dpr"))
+        default_aspect = str(self.server.config_store.get_config().get("dock_aspect") or "native")
+        aspect = str(body.get("aspect") or default_aspect)
+        maximize_app = _bool_field(body.get("maximize_app"), True)
+        app_title = str(body.get("app_title") or "투위치")
+        client_id = str(body.get("client_id") or "")
+        res = self.server.docker.enable(
+            game_hwnd=_hwnd_field(game_hwnd or 0),
+            rect_css=rect_css,
+            dpr=dpr,
+            aspect=aspect,
+            maximize_app=maximize_app,
+            app_title=app_title,
+            client_id=client_id,
+        )
+        self._send_json(res)
+
+    def _post_dock_update(self) -> None:
+        body = self._read_json()
+        rect_css = body.get("rect_css") if "rect_css" in body else body.get("rect")
+        dpr = _dpr_field(body.get("dpr"))
+        default_aspect = str(self.server.config_store.get_config().get("dock_aspect") or "native")
+        aspect = str(body.get("aspect") or default_aspect)
+        res = self.server.docker.update(rect_css=rect_css, dpr=dpr, aspect=aspect)
+        self._send_json(res)
+
+    def _post_dock_disable(self) -> None:
+        body = self._read_json()
+        restore_game = _bool_field(body.get("restore_game"), True)
+        restore_app = _bool_field(body.get("restore_app"), True)
+        client_id = str(body.get("client_id") or "")
+        res = self.server.docker.disable(
+            restore_game=restore_game,
+            restore_app=restore_app,
+            client_id=client_id,
+        )
+        self._send_json(res)
+
+    def _post_window_theme(self) -> None:
+        body = self._read_json()
+        raw_theme = body.get("theme")
+        if raw_theme is None or not str(raw_theme).strip():
+            raw_theme = self.server.config_store.get_config().get("theme")
+        norm_theme = _normalize_theme_key(raw_theme)
+        app_title = str(body.get("app_title") or "투위치").strip()[:120] or "투위치"
+        pal = THEME_CHROME_PALETTE[norm_theme]
+        applied = bool(
+            self.server.docker.apply_window_theme(
+                norm_theme,
+                app_title=app_title,
+                dark=bool(pal["dark"]),
+                caption_hex=str(pal["caption"]),
+                text_hex=str(pal["text"]),
+                border_hex=str(pal.get("border") or ""),
+                icon_provider=lambda sz, _t=norm_theme: render_favicon_png(_t, sz),
+            )
+        )
+        with _LAUNCHED_THEME_LOCK:
+            launched_theme = _LAUNCHED_WINDOW_THEME or ""
+        self._send_json(
+            {
+                "ok": True,
+                "theme": norm_theme,
+                "applied": applied,
+                "launched_theme": launched_theme,
+                "titlebar_restart_required": bool(launched_theme and norm_theme != launched_theme),
+            }
+        )
+
+    def _post_pilot_step(self) -> None:
+        body = self._read_json()
+        raw_ut = body.get("user_text")
+        if raw_ut is None:
+            raw_ut = body.get("text")
+        user_text = str(raw_ut or "")
+        raw_hx = body.get("hint_x")
+        raw_hy = body.get("hint_y")
+        has_hx = raw_hx is not None
+        has_hy = raw_hy is not None
+        hint_x: float | None = None
+        hint_y: float | None = None
+        if has_hx != has_hy:
+            raise ValueError("hint_x와 hint_y는 함께 전달해야 합니다.")
+        if has_hx and has_hy:
+            if isinstance(raw_hx, bool) or isinstance(raw_hy, bool):
+                raise ValueError("hint_x/hint_y는 0..1 범위의 숫자여야 합니다.")
+            try:
+                hx_val = float(raw_hx)
+                hy_val = float(raw_hy)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("hint_x/hint_y는 0..1 범위의 숫자여야 합니다.") from exc
+            if not (math.isfinite(hx_val) and math.isfinite(hy_val) and 0.0 <= hx_val <= 1.0 and 0.0 <= hy_val <= 1.0):
+                raise ValueError("hint_x/hint_y는 0..1 범위의 유한한 숫자여야 합니다.")
+            hint_x = hx_val
+            hint_y = hy_val
+        res = self.server.engine.pilot_step(user_text=user_text, hwnd=_opt_hwnd_field(body.get("hwnd")), hint_x=hint_x, hint_y=hint_y)
+        self._send_json(res)
+
+    def _post_pilot_start(self) -> None:
+        body = self._read_json()
+        res = self.server.engine.pilot_start_auto(hwnd=_opt_hwnd_field(body.get("hwnd")))
+        self._send_json(res)
+
+    def _post_pilot_stop(self) -> None:
+        body = self._read_json()
+        reason = str(body.get("reason") or "")
+        res = self.server.engine.pilot_stop_auto(reason=reason)
+        self._send_json(res)
+
+    def _post_pilot_confirm(self) -> None:
+        body = self._read_json()
+        approve_raw = body.get("approve")
+        if not isinstance(approve_raw, bool):
+            raise ValueError("approve(true/false) 값이 필요합니다.")
+        res = self.server.engine.pilot_confirm_pending(approve=approve_raw)
+        self._send_json(res)
+
+    def _post_pilot_advance(self) -> None:
+        body = self._read_json()
+        method = body.get("method") if "method" in body else "click"
+        res = self.server.engine.pilot_advance_once(method=str(method) if method is not None else "", hwnd=_opt_hwnd_field(body.get("hwnd")))
+        self._send_json(res)
+
+    def _post_pilot_reset(self) -> None:
+        self._read_json()
+        res = self.server.engine.pilot_reset_count()
+        self._send_json(res)
+
+    def _post_pilot_client_state(self) -> None:
+        body = self._read_json()
+        tts_playing: bool | None = None
+        tts_pending: int | None = None
+        typing: bool | None = None
+        seq: int | None = None
+        turn_id: str | None = None
+        is_lead: bool | None = None
+        if "tts_playing" in body and body["tts_playing"] is not None:
+            if not isinstance(body["tts_playing"], bool):
+                raise ValueError("tts_playing 값은 불리언(true/false)이어야 합니다.")
+            tts_playing = body["tts_playing"]
+        if "tts_pending" in body and body["tts_pending"] is not None:
+            raw_tp = body["tts_pending"]
+            if isinstance(raw_tp, bool) or not isinstance(raw_tp, int):
+                raise ValueError("tts_pending 값은 정수여야 합니다.")
+            tts_pending = max(0, min(100, raw_tp))
+        if "typing" in body and body["typing"] is not None:
+            if not isinstance(body["typing"], bool):
+                raise ValueError("typing 값은 불리언(true/false)이어야 합니다.")
+            typing = body["typing"]
+        if "seq" in body and body["seq"] is not None:
+            raw_seq = body["seq"]
+            if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 0:
+                raise ValueError("seq 값은 0 이상의 정수여야 합니다.")
+            seq = raw_seq
+        if "turn_id" in body and body["turn_id"] is not None:
+            if not isinstance(body["turn_id"], str):
+                raise ValueError("turn_id 값은 문자열이어야 합니다.")
+            turn_id = body["turn_id"].strip()[:64]
+        if "is_lead" in body and body["is_lead"] is not None:
+            if not isinstance(body["is_lead"], bool):
+                raise ValueError("is_lead 값은 불리언(true/false)이어야 합니다.")
+            is_lead = body["is_lead"]
+        res = self.server.engine.update_pilot_client_state(
+            tts_playing=tts_playing,
+            tts_pending=tts_pending,
+            typing=typing,
+            seq=seq,
+            turn_id=turn_id,
+            is_lead=is_lead,
+        )
+        self._send_json({"ok": True, **res})
+
+    def _post_avatars_upload(self) -> None:
+        self._handle_avatar_upload()
+
+    def _post_avatars_delete(self) -> None:
+        body = self._read_json()
+        speaker = str(body.get("speaker") or "").strip()
+        if not speaker:
+            raise ValueError("화자 이름(speaker)이 필요합니다.")
+        avatars = self.server.config_store.delete_speaker_avatar(speaker)
+        self.server.engine.broadcast_state()
+        self._send_json({"ok": True, "speaker_avatars": avatars})
+
+    def _post_colors_set(self) -> None:
+        body = self._read_json()
+        speaker = str(body.get("speaker") or "").strip()
+        if not speaker:
+            raise ValueError("화자 이름(speaker)이 필요합니다.")
+        raw_color = body.get("color")
+        if not isinstance(raw_color, str):
+            raise ValueError("색상(color) 값이 필요합니다.")
+        colors = self.server.config_store.set_speaker_color(speaker, raw_color)
+        self.server.engine.broadcast_state()
+        self._send_json({"ok": True, "speaker_colors": colors})
+
+    def _post_colors_delete(self) -> None:
+        body = self._read_json()
+        speaker = str(body.get("speaker") or "").strip()
+        if not speaker:
+            raise ValueError("화자 이름(speaker)이 필요합니다.")
+        colors = self.server.config_store.delete_speaker_color(speaker)
+        self.server.engine.broadcast_state()
+        self._send_json({"ok": True, "speaker_colors": colors})
+
+    def _post_stickers_upload(self) -> None:
+        self._handle_stickers_upload()
+
+    def _post_stickers_update(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("id") or "").strip()
+        stickers = self.server.config_store.update_sticker(
+            sid,
+            name=body.get("name") if "name" in body else None,
+            speaker=body.get("speaker") if "speaker" in body else None,
+            hint=body.get("hint") if "hint" in body else None,
+        )
+        self.server.engine.broadcast_state()
+        self._send_json({"ok": True, "stickers": stickers})
+
+    def _post_stickers_delete(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("id") or "").strip()
+        stickers = self.server.config_store.delete_sticker(sid)
+        self.server.engine.broadcast_state()
+        self._send_json({"ok": True, "stickers": stickers})
+
+    def _post_sessions_create(self) -> None:
+        body = self._read_json()
+        title = str(body.get("title") or "새 대화")
+        sess = self.server.engine.create_session(title=title)
+        self._send_json(
+            {
+                "ok": True,
+                "session": sess,
+                "state": self.server.engine.get_state(),
+                "messages": self.server.engine.get_messages(),
+            }
+        )
+
+    def _post_sessions_switch(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("id") or "").strip()
+        res = self.server.engine.switch_session(sid)
+        self._send_json({"ok": True, "state": res["state"], "messages": res["messages"]})
+
+    def _post_sessions_rename(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("id") or "").strip()
+        title = str(body.get("title") or "")
+        summary = self.server.engine.rename_session(sid, title)
+        self._send_json({"ok": True, "session": summary, "state": self.server.engine.get_state()})
+
+    def _post_sessions_delete(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("id") or "").strip()
+        res = self.server.engine.delete_session(sid)
+        self._send_json({"ok": True, **res})
+
+    def _post_sessions_duplicate(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("id") or "").strip() or None
+        switch_val = _bool_field(body.get("switch"), True)
+        res = self.server.engine.duplicate_session(sid=sid, switch=switch_val)
+        if res is None:
+            self._send_json({"ok": False, "error": "해당 대화방을 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
+            return
+        self._send_json({"ok": True, "id": res["id"], "session": res["session"]})
+
+    def _post_sessions_author_note(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("id") or "").strip() or None
+        note = str(body.get("author_note") or "") if "author_note" in body else ""
+        try:
+            res = self.server.engine.update_session_author_note(sid, note)
+        except FileNotFoundError as exc:
+            self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets)}, status=HTTPStatus.NOT_FOUND)
+            return
+        self._send_json({"ok": True, "id": res["id"], "author_note": res["author_note"]})
+
+    def _post_memory_update(self) -> None:
+        body = self._read_json()
+        summary = str(body.get("summary") if "summary" in body else "")
+        updated = self.server.engine.update_memory(summary)
+        self._send_json({"ok": True, "memory_summary": updated, "state": self.server.engine.get_state()})
+
+    def _post_memory_summarize(self) -> None:
+        self._read_json()
+        res = self.server.engine.trigger_summarize(manual=True)
+        self._send_json(res)
+
+    def _post_tts_cache_clear(self) -> None:
+        self._read_body(MAX_JSON_BYTES)
+        cache_dir = self.server.config_store.path.parent / "tts-cache"
+        clr_fn = getattr(tts_mod, "clear_cache", None)
+        if callable(clr_fn):
+            res = clr_fn(cache_dir)
+        else:
+            res = {"removed_files": 0, "freed_bytes": 0}
+        self._send_json({"ok": True, **res})
+
+    def _post_tts_models(self) -> None:
+        body = self._read_json()
+        cfg, prov, base_url, raw_key = self._tts_request(body)
+        try:
+            res = tts_mod.list_tts_models(cfg, provider=prov, api_key=raw_key, base_url=base_url)
+        except TTSError as exc:
+            self._send_tts_error(exc, raw_key)
+            return
+        self._send_json(res)
+
+    def _post_tts_voices(self) -> None:
+        body = self._read_json()
+        cfg, prov, base_url, raw_key = self._tts_request(body)
+        try:
+            res = tts_mod.list_tts_voices(cfg, provider=prov, api_key=raw_key, base_url=base_url)
+        except TTSError as exc:
+            self._send_tts_error(exc, raw_key)
+            return
+        self._send_json(res)
+
+    def _post_tts_voice_map_set(self) -> None:
+        body = self._read_json()
+        speaker = str(body.get("speaker") or "").strip()
+        if not speaker:
+            raise ValueError("화자 이름(speaker)이 필요해요.")
+        if isinstance(body.get("entry"), dict):
+            entry = dict(body["entry"])
+        else:
+            entry = {
+                "voice_id": body.get("voice_id", ""),
+                "label": body.get("label", ""),
+                "lang": body.get("lang", ""),
+                "muted": body.get("muted", False),
+            }
+        vmap = self.server.config_store.set_tts_voice(speaker, entry)
+        self.server.engine.broadcast_state()
+        self._send_json({"ok": True, "tts_voice_map": vmap})
+
+    def _post_tts_voice_map_delete(self) -> None:
+        body = self._read_json()
+        speaker = str(body.get("speaker") or "").strip()
+        if not speaker:
+            raise ValueError("화자 이름(speaker)이 필요해요.")
+        vmap = self.server.config_store.delete_tts_voice(speaker)
+        self.server.engine.broadcast_state()
+        self._send_json({"ok": True, "tts_voice_map": vmap})
+
+    def _post_tts_speak(self) -> None:
+        body = self._read_json()
+        cfg, prov, base_url, raw_key = self._tts_request(body)
+        if base_url:
+            if prov == "openai_tts":
+                cfg["openai_tts_base_url"] = base_url
+            elif prov == "voicevox":
+                cfg["voicevox_base_url"] = base_url
+        if isinstance(body.get("model"), str) and body["model"].strip():
+            if prov == "elevenlabs":
+                cfg["elevenlabs_model"] = body["model"].strip()[:100]
+            elif prov == "openai_tts":
+                cfg["openai_tts_model"] = body["model"].strip()[:120]
+        req_speaker = str(body.get("speaker") or "").strip()
+        req_voice_id = str(body.get("voice_id") or "").strip()
+        req_lang = str(body.get("lang") or "").strip()
+        if req_speaker:
+            vmap = cfg.get("tts_voice_map") or {}
+            resolved_entry = (
+                vmap.get(req_speaker)
+                if (isinstance(vmap, dict) and req_speaker in vmap)
+                else self.server.config_store.get_tts_voice(req_speaker)
+            )
+            if isinstance(resolved_entry, dict):
+                if bool(resolved_entry.get("muted", False)):
+                    self._send_json(
+                        {"ok": False, "error": "음소거된 화자는 음성을 합성하지 않아요."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if not req_voice_id:
+                    req_voice_id = str(resolved_entry.get("voice_id") or "").strip()
+                if not req_lang:
+                    req_lang = str(resolved_entry.get("lang") or "").strip()
+        try:
+            synth_res = tts_mod.synthesize_speech(
+                cfg=cfg,
+                data_dir=self.server.config_store.path.parent,
+                text=str(body.get("text") or ""),
+                speaker=req_speaker,
+                voice_id=req_voice_id,
+                lang=req_lang,
+                provider=prov,
+                api_key=raw_key,
+            )
+            audio, ctype, hit = synth_res[:3]
+        except TTSError as exc:
+            self._send_tts_error(exc, raw_key)
+            return
+        resp_headers: dict[str, str] = {"X-TTS-Cache": "hit" if hit else "miss"}
+        try:
+            req_speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
+        except (TypeError, ValueError):
+            req_speed = 1.0
+        eff_speed = req_speed
+        if len(synth_res) >= 4 and synth_res[3] is not None:
+            try:
+                eff_speed = round(float(synth_res[3]), 2)
+            except (TypeError, ValueError):
+                eff_speed = req_speed
+        else:
+            eff_fn = getattr(tts_mod, "get_effective_tts_speed", None) or getattr(tts_mod, "get_effective_speed", None)
+            if callable(eff_fn):
+                try:
+                    eff_speed = round(float(eff_fn(prov, req_speed)), 2)
+                except Exception:
+                    eff_speed = req_speed
+            elif prov == "elevenlabs":
+                eff_speed = round(max(0.7, min(1.2, req_speed)), 2)
+        if eff_speed != req_speed or prov == "elevenlabs":
+            resp_headers["X-TTS-Effective-Speed"] = f"{eff_speed:g}"
+        self._send_bytes(
+            audio,
+            ctype,
+            status=HTTPStatus.OK,
+            cache_control="no-store",
+            extra_headers=resp_headers,
+        )
+
     def _handle_card_upload(self) -> None:
         ctype = self.headers.get("Content-Type", "")
         is_json = "application/json" in ctype.lower()
@@ -2036,14 +1839,20 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if "multipart/form-data" in ctype.lower():
             orig_name, file_bytes = _parse_multipart_file(ctype, raw_body)
         elif is_json:
-            obj = json.loads(raw_body.decode("utf-8"))
+            try:
+                obj = json.loads(raw_body.decode("utf-8"))
+            except ValueError as exc:
+                raise ValueError("요청 본문이 올바른 JSON이 아닙니다.") from exc
             if not isinstance(obj, dict):
                 raise ValueError("JSON 객체 형식이 필요합니다.")
             orig_name = str(obj.get("filename") or "card.png")
             b64 = str(obj.get("data_base64") or obj.get("data") or "")
             if not b64:
                 raise ValueError("파일 데이터가 비어 있습니다.")
-            file_bytes = base64.b64decode(b64)
+            try:
+                file_bytes = base64.b64decode(b64)
+            except ValueError as exc:
+                raise ValueError("파일 데이터(base64)가 손상됐어요. 다시 올려 주세요.") from exc
         else:
             orig_name = urllib.parse.unquote(self.headers.get("X-Filename", "card.png"))
             file_bytes = raw_body
@@ -2051,7 +1860,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if not file_bytes:
             raise ValueError("비어 있는 파일입니다.")
         if len(file_bytes) > MAX_UPLOAD_BYTES:
-            raise OverflowError("카드 파일 크기가 30MB 제한을 초과했습니다.")
+            raise PayloadTooLarge("카드 파일 크기가 30MB 제한을 초과했습니다.")
 
         safe_name = _sanitize_upload_filename(orig_name)
         dest_dir = self.server.cards_dir.resolve()
@@ -2059,10 +1868,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         dest = (dest_dir / safe_name).resolve()
         if dest_dir not in dest.parents:
             raise ValueError("잘못된 파일 이름입니다.")
-        tmp = _write_temp_file(dest_dir, file_bytes, suffix=f".tmp{dest.suffix.lower()}")
+        # 열리지 않는 카드로 같은 이름의 멀쩡한 카드를 덮어쓰지 않도록, 먼저 임시 이름으로 열어 봅니다.
+        tmp: Path | None = dest_dir / f".{secrets.token_hex(8)}.tmp{dest.suffix.lower()}"
         try:
+            atomic_write_bytes(tmp, file_bytes)
             card_loader.load_card(tmp, source="upload")
-            os.replace(tmp, dest)
+            replace_with_retry(tmp, dest)
             tmp = None
         finally:
             if tmp is not None:
@@ -2085,19 +1896,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         speaker = str(body.get("speaker") or "").strip()
         if not (1 <= len(speaker) <= 60):
             raise ValueError("화자 이름은 1~60자여야 합니다.")
-        raw_b64 = str(body.get("data_base64") or "").strip()
-        if not raw_b64:
-            raise ValueError("이미지 데이터가 비어 있습니다.")
-        if raw_b64.lower().startswith("data:") and "," in raw_b64:
-            raw_b64 = raw_b64.split(",", 1)[1].strip()
-        try:
-            img_bytes = base64.b64decode(raw_b64)
-        except Exception as exc:
-            raise ValueError("이미지 base64 형식이 올바르지 않습니다.") from exc
-        if not img_bytes:
-            raise ValueError("이미지 데이터가 비어 있습니다.")
+        img_bytes = _decode_image_base64(body.get("data_base64"))
         if len(img_bytes) > MAX_AVATAR_BYTES:
-            raise OverflowError("프로필 사진 크기는 10MB 이하만 가능해요.")
+            raise PayloadTooLarge("프로필 사진 크기는 10MB 이하만 가능해요.")
 
         try:
             with Image.open(io.BytesIO(img_bytes)) as opened:
@@ -2120,21 +1921,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             raise ValueError("손상되었거나 지원하지 않는 이미지 파일이에요.") from exc
 
-        fname = f"{hashlib.sha256(png_bytes).hexdigest()[:16]}.png"
-        avatars_dir = self.server.config_store.path.parent / "avatars"
-        avatars_dir.mkdir(parents=True, exist_ok=True)
-        dest = avatars_dir / fname
-        if not dest.is_file():
-            tmp = _write_temp_file(avatars_dir, png_bytes, suffix=".tmp")
-            try:
-                os.replace(tmp, dest)
-                tmp = None
-            finally:
-                if tmp is not None:
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        fname = _store_by_hash(self.server.config_store.path.parent / "avatars", png_bytes, ".png")
         avatars = self.server.config_store.set_speaker_avatar(speaker, fname)
         self.server.engine.broadcast_state()
         self._send_json(
@@ -2161,7 +1948,6 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             raise ValueError(f"한 번에 최대 {MAX_STICKER_BATCH}개까지 업로드할 수 있습니다.")
 
         stickers_dir = self.server.config_store.path.parent / "stickers"
-        stickers_dir.mkdir(parents=True, exist_ok=True)
         added: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         total_decoded = 0
@@ -2174,19 +1960,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             fallback_fn = str(item.get("filename") or "").strip()
             stem = Path(fallback_fn.replace("\\", "/")).stem.strip() if fallback_fn else ""
             name = (raw_name or stem or "스티커")[:32]
-            raw_b64 = str(item.get("data_base64") or "").strip()
-            if not raw_b64:
-                errors.append({"index": idx, "name": name, "error": "이미지 데이터가 비어 있습니다."})
-                continue
-            if raw_b64.lower().startswith("data:") and "," in raw_b64:
-                raw_b64 = raw_b64.split(",", 1)[1].strip()
             try:
-                img_bytes = base64.b64decode(raw_b64)
-            except Exception:
-                errors.append({"index": idx, "name": name, "error": "base64 형식이 올바르지 않습니다."})
-                continue
-            if not img_bytes:
-                errors.append({"index": idx, "name": name, "error": "이미지 데이터가 비어 있습니다."})
+                img_bytes = _decode_image_base64(item.get("data_base64"))
+            except ValueError as exc:
+                errors.append({"index": idx, "name": name, "error": str(exc)})
                 continue
             if len(img_bytes) > MAX_STICKER_FILE_BYTES:
                 errors.append({"index": idx, "name": name, "error": "파일 크기가 8MB를 초과합니다."})
@@ -2220,19 +1997,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 errors.append({"index": idx, "name": name, "error": "손상되었거나 지원하지 않는 이미지입니다."})
                 continue
 
-            fname = f"{hashlib.sha256(out_bytes).hexdigest()[:16]}{ext}"
-            dest = stickers_dir / fname
-            if not dest.is_file():
-                tmp = _write_temp_file(stickers_dir, out_bytes, suffix=".tmp")
-                try:
-                    os.replace(tmp, dest)
-                    tmp = None
-                finally:
-                    if tmp is not None:
-                        try:
-                            tmp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+            fname = _store_by_hash(stickers_dir, out_bytes, ext)
 
             try:
                 entry = self.server.config_store.add_sticker(

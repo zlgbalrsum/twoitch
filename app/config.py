@@ -7,6 +7,7 @@ import copy
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
+import functools
 import ipaddress
 import json
 import os
@@ -19,6 +20,9 @@ from typing import Any
 import urllib.parse
 import uuid
 
+from . import models
+from .storage import atomic_write_json
+
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_USER_NOTE = "공포게임이라 무서우니까 옆에서 재치 있게 같이 반응해 줘. 스포일러는 하지 마."
@@ -26,13 +30,13 @@ DEFAULT_USER_NOTE = "공포게임이라 무서우니까 옆에서 재치 있게 
 DEFAULT_CONFIG: dict[str, Any] = {
     "provider": "openai_compat",  # "openai_compat" | "gemini_native"
     "openai_base_url": "https://api.openai.com/v1",
-    "openai_model": "gpt-4o-mini",
+    "openai_model": models.OPENAI_CHAT,
     "openai_detail": "auto",  # "auto" | "low" | "high"
     "gemini_base_url": "https://generativelanguage.googleapis.com/v1beta",
-    "gemini_model": "gemini-2.5-flash",
+    "gemini_model": models.GEMINI_CHAT,
     "vertex_project_id": "",
     "vertex_region": "global",
-    "vertex_model": "gemini-2.5-flash",
+    "vertex_model": models.GEMINI_CHAT,
     "vertex_base_url": "",
     "cooldown_sec": 20,
     "threshold": 4.5,
@@ -103,7 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tts_speed": 1.0,
     "tts_default_voice": "",
     "tts_voice_map": {},
-    "elevenlabs_model": "eleven_v4",
+    "elevenlabs_model": models.ELEVENLABS_TTS,
     "elevenlabs_stability": 1.0,
     "elevenlabs_similarity": 1.0,
     "elevenlabs_style": 0.0,
@@ -111,7 +115,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "elevenlabs_text_norm": "auto",  # "auto" | "on" | "off"
     "openai_tts_base_url": "https://api.openai.com/v1",
     "openai_tts_reuse_key": True,
-    "openai_tts_model": "gpt-4o-mini-tts",
+    "openai_tts_model": models.OPENAI_TTS,
     "voicevox_base_url": "http://127.0.0.1:50021",
 }
 
@@ -638,7 +642,7 @@ def resolve_cards_dir(cfg: dict[str, Any] | None = None) -> tuple[Path | None, s
 def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
     try:
         n = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, n))
 
@@ -646,7 +650,7 @@ def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
 def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
     try:
         n = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if n != n:  # NaN
         return default
@@ -667,10 +671,35 @@ def _to_bool(val: Any, default: bool) -> bool:
     return default
 
 
+_BARE_HOST_RE = re.compile(r"^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d{1,5})?(?:/\S*)?$", re.IGNORECASE)
+
+
+def is_local_url(url: Any) -> bool:
+    """이 PC(루프백)나 사설망에서 도는 로컬 서버 주소인지 판별합니다."""
+    try:
+        host = (urllib.parse.urlsplit(str(url or "").strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
+def _with_url_scheme(raw: str) -> str:
+    """http(s):// 없이 붙여 넣은 주소를 보정합니다 (로컬은 http, 그 외는 https)."""
+    if not _BARE_HOST_RE.fullmatch(raw):
+        return raw
+    return f"http://{raw}" if is_local_url(f"http://{raw}") else f"https://{raw}"
+
+
 def _sanitize_url(val: Any, default: str) -> str:
     if not isinstance(val, str):
         return default
-    s = val.strip()
+    s = _with_url_scheme(val.strip())
     if not s:
         return default
     if not (s.startswith("http://") or s.startswith("https://")):
@@ -922,6 +951,73 @@ def export_safe_config(cfg: Any) -> dict[str, Any]:
     return filter_importable_config(cfg)
 
 
+def _copy_plain(val: Any) -> Any:
+    """JSON 값(dict·list·스칼라)만 담긴 설정을 빠르게 깊은 복사합니다."""
+    if isinstance(val, dict):
+        return {k: (_copy_plain(v) if isinstance(v, (dict, list)) else v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_copy_plain(v) if isinstance(v, (dict, list)) else v for v in val]
+    return val
+
+
+def _transactional(fn: Any) -> Any:
+    """저장에 실패하면 메모리 상태도 호출 전으로 되돌려 화면과 디스크가 어긋나지 않게 합니다."""
+
+    @functools.wraps(fn)
+    def wrapper(self: ConfigStore, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            snap_config = dict(self._config)
+            snap_secrets = dict(self._secrets_enc)
+            snap_hints = dict(self._key_hints)
+            snap_profiles = list(self._profiles)
+            snap_profile_hints = dict(self._profile_hints)
+            try:
+                return fn(self, *args, **kwargs)
+            except BaseException:
+                self._config = snap_config
+                self._secrets_enc = snap_secrets
+                self._key_hints = snap_hints
+                self._profiles = snap_profiles
+                self._profile_hints = snap_profile_hints
+                self._invalidate_secrets_cache_locked()
+                raise
+
+    return wrapper
+
+
+_URL_KEYS = ("openai_base_url", "gemini_base_url", "vertex_base_url", "openai_tts_base_url", "voicevox_base_url")
+_ADJUST_SKIP_KEYS = frozenset(
+    {"api_profiles", "active_profile_id", "active_session_id", "speaker_avatars", "speaker_colors", "stickers", "tts_voice_map"}
+)
+
+
+def describe_adjustments(patch: Any, applied: dict[str, Any]) -> list[dict[str, Any]]:
+    """요청한 값과 실제 저장된 값이 다른 설정 항목을 알려 줍니다 (비밀 항목은 제외)."""
+    if not isinstance(patch, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for key, sent in patch.items():
+        if key not in DEFAULT_CONFIG or key in _ADJUST_SKIP_KEYS or key not in applied:
+            continue
+        got = applied[key]
+        if isinstance(sent, (dict, list)) or isinstance(got, (dict, list)) or sent is None:
+            continue
+        if isinstance(got, bool):
+            same = _to_bool(sent, not got) == got
+        elif isinstance(got, (int, float)) and not isinstance(sent, bool):
+            try:
+                same = abs(float(sent) - float(got)) < 0.011
+            except (TypeError, ValueError, OverflowError):
+                same = False
+        else:
+            a = str(sent).replace("\r\n", "\n").replace("\r", "\n").strip()
+            b = str(got if got is not None else "").strip()
+            same = a == b or a.rstrip("/") == b or a.lower() == b.lower()
+        if not same:
+            out.append({"field": key, "requested": str(sent)[:120], "applied": got if not isinstance(got, str) else got[:120]})
+    return out
+
+
 class ConfigStore:
     """스레드 안전 설정 저장소 (API 키는 DPAPI 암호문으로만 저장)."""
 
@@ -941,11 +1037,28 @@ class ConfigStore:
             "openai_tts": "",
         }
         self._load_backup_failed = False
+        self._unread = False
         self._startup_warning: str = ""
         self._secrets_version: int = 0
         self._unprotect_cache: dict[tuple[int, int, str], str] = {}
         self._all_secrets_cache: tuple[int, int, list[str]] | None = None
-        self._load()
+        self._load((0.05, 0.15, 0.4, 0.8, 1.6))
+
+    @property
+    def unread(self) -> bool:
+        """설정 파일이 있는데 아직 못 읽은 상태인지. 이동안은 저장하지 않습니다."""
+        with self._lock:
+            return self._unread
+
+    def retry_unread(self) -> bool:
+        """못 읽었던 설정 파일을 다시 읽습니다. 이번에 읽었으면 True 입니다."""
+        with self._lock:
+            if not self._unread:
+                return False
+            self._unread = False
+            self._startup_warning = ""
+            self._load(())
+            return not self._unread
 
     def _invalidate_secrets_cache_locked(self) -> None:
         self._secrets_version += 1
@@ -990,13 +1103,29 @@ class ConfigStore:
         except OSError:
             return False
 
-    def _load(self) -> None:
+    def _load(self, retry_delays: tuple[float, ...]) -> None:
         with self._lock:
             self._invalidate_secrets_cache_locked()
-            if not self._path.is_file():
+            raw: Any = None
+            read_error: OSError | None = None
+            for delay in (*retry_delays, None):
+                try:
+                    raw_bytes = self._path.read_bytes()
+                    read_error = None
+                    break
+                except FileNotFoundError:
+                    return
+                except OSError as exc:
+                    read_error = exc
+                    if delay is not None:
+                        time.sleep(delay)
+            if read_error is not None:
+                # 잠금·권한 때문에 못 읽은 것은 손상이 아니에요. 다시 읽을 때까지 원본을 절대 덮어쓰지 않습니다.
+                self._unread = True
+                self._startup_warning = "설정 파일을 읽지 못해 잠시 기본값으로 보여 드려요. 저장된 설정은 그대로 있고, 읽히는 대로 다시 불러올게요. 다른 프로그램이 config.json을 열고 있는지 확인해 주세요."
                 return
             try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                raw = json.loads(raw_bytes.decode("utf-8-sig"))
             except Exception:
                 if not self._backup_corrupt_file_locked():
                     self._load_backup_failed = True
@@ -1130,14 +1259,15 @@ class ConfigStore:
         config: dict[str, Any] | None = None,
         secrets_enc: dict[str, str] | None = None,
     ) -> None:
+        if self._unread:
+            raise OSError("설정 파일을 아직 읽지 못해서 저장하지 않았어요. 저장된 설정을 다시 불러온 뒤에 바꿔 주세요.")
         if self._load_backup_failed:
             if not self._backup_corrupt_file_locked():
                 raise OSError("손상된 기존 config.json 백업에 실패해 덮어쓰기를 중단했습니다.")
             self._load_backup_failed = False
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         cfg_src = self._config if config is None else config
         enc_src = self._secrets_enc if secrets_enc is None else secrets_enc
-        payload = copy.deepcopy(cfg_src)
+        payload = _copy_plain(cfg_src)
         payload["api_profiles"] = [
             {
                 "id": p["id"],
@@ -1171,39 +1301,19 @@ class ConfigStore:
             "access_token",
         ):
             payload.pop(forbidden, None)
-        tmp = self._path.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")
-        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        replaced = False
-        try:
-            with tmp.open("w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            for attempt in range(4):
-                try:
-                    os.replace(tmp, self._path)
-                    replaced = True
-                    break
-                except OSError as exc:
-                    if getattr(exc, "winerror", None) != 5 or attempt >= 3:
-                        raise
-                    time.sleep(0.05)
-        finally:
-            if not replaced:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        atomic_write_json(self._path, payload)
 
     def get_config(self) -> dict[str, Any]:
         """내부용 설정 사본(시크릿 미포함)을 반환합니다."""
         with self._lock:
-            return copy.deepcopy(self._config)
+            return _copy_plain(self._config)
 
     def to_public_dict(self) -> dict[str, Any]:
         """UI/API 응답용 공개 설정 딕셔너리(평문·암호문 키 미포함)."""
         with self._lock:
-            out = copy.deepcopy(self._config)
+            out = _copy_plain(self._config)
+            out["ended_models"] = models.ended_choices(self._config)
+            out["openai_tts_models"] = [m["id"] for m in models.openai_tts_models()]
             out["has_openai_key"] = bool(self._secrets_enc["openai_api_key_enc"])
             out["openai_key_hint"] = self._key_hints["openai"]
             out["has_gemini_key"] = bool(self._secrets_enc["gemini_api_key_enc"])
@@ -1230,10 +1340,10 @@ class ConfigStore:
         with self._lock:
             prov = provider or self._config["provider"]
             if prov == "gemini_native":
-                return unprotect_secret(self._secrets_enc["gemini_api_key_enc"])
+                return self._unprotect_cached_locked(self._secrets_enc["gemini_api_key_enc"])
             if prov == "vertex_sa":
                 return ""
-            return unprotect_secret(self._secrets_enc["openai_api_key_enc"])
+            return self._unprotect_cached_locked(self._secrets_enc["openai_api_key_enc"])
 
     def get_vertex_sa(self) -> dict[str, str] | None:
         """복호화된 Vertex AI 서비스 계정 객체를 메모리로만 반환합니다."""
@@ -1241,7 +1351,7 @@ class ConfigStore:
             enc = self._secrets_enc.get("vertex_sa_enc", "")
             if not enc:
                 return None
-            plain = unprotect_secret(enc)
+            plain = self._unprotect_cached_locked(enc)
             if not plain:
                 return None
             try:
@@ -1252,18 +1362,18 @@ class ConfigStore:
     def get_vertex_proxy_key(self) -> str:
         """복호화된 Vertex 중계서버용 선택 키를 메모리로만 반환합니다."""
         with self._lock:
-            return unprotect_secret(self._secrets_enc.get("vertex_proxy_key_enc", ""))
+            return self._unprotect_cached_locked(self._secrets_enc.get("vertex_proxy_key_enc", ""))
 
     def get_tts_api_key(self, provider: str | None = None) -> str:
         """지정한 TTS 공급자의 복호화된 API 키를 메모리로만 반환합니다."""
         with self._lock:
             prov = str(provider or self._config.get("tts_provider") or "browser").strip().lower()
             if prov == "elevenlabs":
-                return unprotect_secret(self._secrets_enc.get("elevenlabs_api_key_enc", ""))
+                return self._unprotect_cached_locked(self._secrets_enc.get("elevenlabs_api_key_enc", ""))
             if prov == "openai_tts":
-                key = unprotect_secret(self._secrets_enc.get("openai_tts_api_key_enc", ""))
+                key = self._unprotect_cached_locked(self._secrets_enc.get("openai_tts_api_key_enc", ""))
                 if not key and self._config.get("openai_tts_reuse_key", True):
-                    key = unprotect_secret(self._secrets_enc.get("openai_api_key_enc", ""))
+                    key = self._unprotect_cached_locked(self._secrets_enc.get("openai_api_key_enc", ""))
                 return key
             return ""
 
@@ -1275,7 +1385,7 @@ class ConfigStore:
                 return bool(self._secrets_enc.get("vertex_sa_enc"))
             if prov == "gemini_native":
                 return bool(self._secrets_enc.get("gemini_api_key_enc"))
-            return bool(self._secrets_enc.get("openai_api_key_enc"))
+            return bool(self._secrets_enc.get("openai_api_key_enc")) or is_local_url(self._config.get("openai_base_url"))
 
     def get_all_secrets(self) -> list[str]:
         """로그 마스킹용으로 현재 등록된 시크릿 목록을 반환합니다."""
@@ -1331,11 +1441,14 @@ class ConfigStore:
         if not isinstance(patch, dict):
             raise ValueError("설정 데이터는 JSON 객체여야 합니다.")
         with self._lock:
-            merged = copy.deepcopy(self._config)
+            merged = _copy_plain(self._config)
             for k in DEFAULT_CONFIG:
                 if k in ("api_profiles", "active_profile_id", "speaker_avatars", "speaker_colors", "stickers", "active_session_id", "tts_voice_map"):
                     continue
                 if k in patch:
+                    if k in _URL_KEYS and isinstance(patch[k], str) and patch[k].strip() and not _sanitize_url(patch[k], ""):
+                        # 잘못 적은 주소를 기본 주소로 바꿔 버리면 키가 엉뚱한 서버로 가므로 이전 주소를 지킵니다.
+                        continue
                     merged[k] = patch[k]
             new_cfg = _sanitize_config(merged)
             new_cfg["active_profile_id"] = self._config.get("active_profile_id", "")
@@ -1454,6 +1567,7 @@ class ConfigStore:
                         sa_hint = ""
             self._key_hints["vertex_sa_email"] = sa_hint
 
+    @_transactional
     def save_profile(self, data: dict[str, Any]) -> dict[str, Any]:
         """API 연결 프로필을 생성하거나 갱신합니다 (비밀은 DPAPI 암호화)."""
         if not isinstance(data, dict):
@@ -1481,6 +1595,7 @@ class ConfigStore:
                     if prov_raw == "gemini_native"
                     else (self._config["vertex_base_url"] if prov_raw == "vertex_sa" else self._config["openai_base_url"])
                 )
+            bu_raw = _with_url_scheme(bu_raw)
             if bu_raw and not (bu_raw.startswith("http://") or bu_raw.startswith("https://")):
                 raise ValueError("base_url은 http:// 또는 https:// 주소여야 합니다.")
             base_url = bu_raw.rstrip("/") if bu_raw else ""
@@ -1578,6 +1693,7 @@ class ConfigStore:
             self._invalidate_secrets_cache_locked()
             return self._public_profile(prof)
 
+    @_transactional
     def activate_profile(self, profile_id: str) -> dict[str, Any]:
         """지정 프로필을 현재 활성 설정으로 전환합니다 (타 공급자 키 보존)."""
         pid = str(profile_id or "").strip()
@@ -1592,6 +1708,7 @@ class ConfigStore:
             self._invalidate_secrets_cache_locked()
             return self._public_profile(prof)
 
+    @_transactional
     def delete_profile(self, profile_id: str) -> bool:
         """지정 프로필을 목록에서 제거합니다 (현재 활성 설정은 유지)."""
         pid = str(profile_id or "").strip()
@@ -1609,6 +1726,7 @@ class ConfigStore:
             self._invalidate_secrets_cache_locked()
             return True
 
+    @_transactional
     def set_speaker_avatar(self, speaker: str, filename: str) -> dict[str, str]:
         """화자별 프로필 사진 매핑을 저장합니다."""
         spk = str(speaker or "").strip()
@@ -1626,6 +1744,7 @@ class ConfigStore:
             self._save_locked()
             return dict(avatars)
 
+    @_transactional
     def delete_speaker_avatar(self, speaker: str) -> dict[str, str]:
         """화자별 프로필 사진 매핑을 해제합니다."""
         spk = str(speaker or "").strip()
@@ -1637,6 +1756,7 @@ class ConfigStore:
                 self._save_locked()
             return dict(avatars)
 
+    @_transactional
     def set_speaker_color(self, speaker: str, color: str) -> dict[str, str]:
         """화자별 이름표 색상 매핑을 저장합니다 (최대 120명)."""
         spk = str(speaker or "").strip()
@@ -1654,6 +1774,7 @@ class ConfigStore:
             self._save_locked()
             return dict(colors)
 
+    @_transactional
     def delete_speaker_color(self, speaker: str) -> dict[str, str]:
         """화자별 이름표 색상 매핑을 해제합니다."""
         spk = str(speaker or "").strip()
@@ -1665,6 +1786,7 @@ class ConfigStore:
                 self._save_locked()
             return dict(colors)
 
+    @_transactional
     def add_sticker(self, item: dict[str, Any]) -> dict[str, Any]:
         """커스텀 스티커 메타데이터를 추가합니다 (최대 120개)."""
         if not isinstance(item, dict):
@@ -1697,6 +1819,7 @@ class ConfigStore:
             self._save_locked()
             return dict(entry)
 
+    @_transactional
     def update_sticker(
         self,
         sid: str,
@@ -1725,6 +1848,7 @@ class ConfigStore:
             self._save_locked()
             return copy.deepcopy(stickers)
 
+    @_transactional
     def delete_sticker(self, sid: str) -> list[dict[str, Any]]:
         """등록된 스티커를 목록에서 제거합니다."""
         target_id = str(sid or "").strip().lower()
@@ -1735,6 +1859,7 @@ class ConfigStore:
                 self._save_locked()
             return copy.deepcopy(self._config.get("stickers") or [])
 
+    @_transactional
     def set_active_session_id(self, session_id: str) -> str:
         """현재 활성 대화방 세션 ID를 저장합니다."""
         sid = str(session_id or "").strip().lower()
@@ -1746,6 +1871,7 @@ class ConfigStore:
                 self._save_locked()
             return sid
 
+    @_transactional
     def set_tts_voice(self, speaker: str, entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
         """화자별 TTS 보이스 매핑을 저장합니다 (최대 120명)."""
         spk = str(speaker or "").strip()
@@ -1763,6 +1889,7 @@ class ConfigStore:
             self._save_locked()
             return copy.deepcopy(vmap)
 
+    @_transactional
     def delete_tts_voice(self, speaker: str) -> dict[str, dict[str, Any]]:
         """화자별 TTS 보이스 매핑을 삭제합니다."""
         spk = str(speaker or "").strip()

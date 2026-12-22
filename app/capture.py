@@ -351,7 +351,8 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
 
             shot = sct.grab({"left": c_left, "top": c_top, "width": cw, "height": ch})
             if isinstance(getattr(shot, "bgra", None), (bytes, bytearray, memoryview)):
-                img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1).copy()
+                # BGRX→RGB 변환 자체가 새 메모리에 복사하므로 따로 copy()하지 않습니다.
+                img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
             else:
                 img = Image.frombytes("RGB", shot.size, shot.rgb)
         except Exception:
@@ -361,7 +362,7 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
         mw = max(64, int(max_width or 1280))
         if img.width > mw:
             nh = max(1, round(img.height * (mw / img.width)))
-            img = img.resize((mw, nh), Image.Resampling.LANCZOS)
+            img = img.resize((mw, nh), Image.Resampling.LANCZOS, reducing_gap=1.0)
         meta: dict[str, Any] = {
             "hwnd": h_int,
             "width": int(img.width),
@@ -407,6 +408,35 @@ def mean_diff(a: Any, b: Any) -> float:
     if len(seq_a) == 0 or len(seq_a) != len(seq_b):
         return 255.0
     return sum(abs(float(x) - float(y)) for x, y in zip(seq_a, seq_b)) / len(seq_a)
+
+
+_CELL = 8, 6  # 64x36 서명을 8x6 칸으로 나눌 때 한 칸의 가로·세로 점 수
+_MAX_BRIGHTNESS_SHIFT = 16.0  # 이보다 크게 밝아지거나 어두워지면 진짜 장면 전환으로 봅니다.
+_UPPER_CELL_WEIGHT = 0.5
+_DIALOGUE_CELL_WEIGHT = 2.0
+
+
+def scene_change(a: Any, b: Any) -> float:
+    """새로 말을 걸 만큼 화면이 달라졌는지 재는 값(민감도 설정과 같은 눈금)을 반환합니다.
+
+    화면 전체가 고르게 밝아진 만큼은 빼고, 평균과 함께 많이 바뀐 칸도 봅니다. 아래쪽 1/3 은 대사창일 때가 많아
+    더 크게 칩니다. 깜빡이는 커서 하나에 반응하지 않게 가장 많이 바뀐 칸이 아니라 두 번째 칸을 씁니다.
+    """
+    if a is None or b is None:
+        return 255.0
+    seq_a = a.ravel().tolist() if hasattr(a, "ravel") else a
+    seq_b = b.ravel().tolist() if hasattr(b, "ravel") else b
+    if len(seq_a) != 64 * 36 or len(seq_b) != 64 * 36:
+        return mean_diff(a, b)
+    diffs = [float(x) - float(y) for x, y in zip(seq_a, seq_b)]
+    shift = max(-_MAX_BRIGHTNESS_SHIFT, min(_MAX_BRIGHTNESS_SHIFT, sorted(diffs)[len(diffs) // 2]))
+    cell_w, cell_h = _CELL
+    cells: list[float] = [0.0] * 48
+    for i, value in enumerate(diffs):
+        cells[(i // 64 // cell_h) * 8 + (i % 64) // cell_w] += abs(value - shift)
+    cells = [total / (cell_w * cell_h) for total in cells]
+    upper, lower = sorted(cells[:32]), sorted(cells[32:])
+    return max(sum(cells) / len(cells), upper[-2] * _UPPER_CELL_WEIGHT, lower[-2] * _DIALOGUE_CELL_WEIGHT)
 
 
 def frame_std(a: Any) -> float:

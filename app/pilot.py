@@ -249,11 +249,16 @@ def _flatten_to_rgba(img: Image.Image) -> Image.Image:
 
 def draw_coord_grid_on_image(img: Image.Image) -> Image.Image:
     """PIL.Image 사본(원본 크기 유지) 위에 고가독성 4변 눈금·교차점 십자 격자를 그립니다."""
-    base = _flatten_to_rgba(img.copy())
+    base = _flatten_to_rgba(img)
     w, h = base.size
     if w < MIN_GRID_IMAGE_PX or h < MIN_GRID_IMAGE_PX:
         return base.convert("RGB")
+    return Image.alpha_composite(base, _grid_overlay(w, h)).convert("RGB")
 
+
+@functools.lru_cache(maxsize=4)
+def _grid_overlay(w: int, h: int) -> Image.Image:
+    """격자 그림은 크기만 같으면 똑같으므로 한 번 그려 다시 씁니다 (돌려받은 그림은 고치지 않습니다)."""
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     short_side = min(w, h)
@@ -349,7 +354,7 @@ def draw_coord_grid_on_image(img: Image.Image) -> Image.Image:
             _draw_chip(label, tick_len + 2 + sample_w // 2, gy, 1, w - 1, corner_y, h - corner_y)
             _draw_chip(label, w - tick_len - 2 - sample_w // 2, gy, 1, w - 1, corner_y, h - corner_y)
 
-    return Image.alpha_composite(base, overlay).convert("RGB")
+    return overlay
 
 
 def encode_pilot_jpeg(img: Image.Image, quality: int = 80) -> bytes:

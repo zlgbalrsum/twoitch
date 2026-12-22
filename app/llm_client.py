@@ -16,6 +16,20 @@ import urllib.parse
 
 import requests
 
+from . import models as models_table
+from .config import is_local_url
+from .netutil import (
+    CancelledCall,
+    call_cancellable,
+    describe_http_error,
+    describe_network_error,
+    is_stale_connection_error,
+    iter_cancellable,
+    mount_cancellable,
+    response_json,
+    response_text,
+)
+
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
 _GOOG_KEY_HDR_RE = re.compile(r"(x-goog-api-key\s*[:=]\s*)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
 _XI_KEY_HDR_RE = re.compile(r"(xi-api-key\s*[:=]\s*)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
@@ -240,15 +254,6 @@ _VISION_PREFIXES = (
     "grok-",
     "llama-4",
 )
-_VERTEX_PRESET_MODELS: tuple[dict[str, Any], ...] = (
-    {"id": "gemini-4-carbon", "label": "gemini-4-carbon", "vision": True},
-    {"id": "gemini-4-hydrogen", "label": "gemini-4-hydrogen", "vision": True},
-    {"id": "gemini-4-neon", "label": "gemini-4-neon", "vision": True},
-    {"id": "gemini-3.8-flash", "label": "gemini-3.8-flash", "vision": True},
-    {"id": "gemini-3.1-pro", "label": "gemini-3.1-pro", "vision": True},
-    {"id": "gemini-3.5-flash-lite", "label": "gemini-3.5-flash-lite", "vision": True},
-    {"id": "gemini-2.5-flash", "label": "gemini-2.5-flash", "vision": True},
-)
 
 
 def _uses_max_completion_tokens(model: str) -> bool:
@@ -304,7 +309,7 @@ _GEMINI_THINKING_BUDGETS: dict[str, int] = {
     "high": 8192,
 }
 _THINKING_ERROR_RE = re.compile(
-    r"thinking_?config|thinking_?budget|unknown\s+name\s+\"thinking|thinking\s+is\s+not\s+supported|"
+    r"thinking_?config|thinking_?budget|thinking_?level|unknown\s+name\s+\"thinking|thinking\s+is\s+not\s+supported|"
     r"invalid.*thinking|reasoning_effort",
     re.IGNORECASE,
 )
@@ -314,6 +319,15 @@ _ORIG_REQUESTS_SESSION = requests.Session
 _http_local = threading.local()
 _stream_cache_lock = threading.Lock()
 _stream_unsupported_cache: set[tuple[str, str, str]] = set()
+_openai_param_lock = threading.Lock()
+_openai_param_fixes: dict[tuple[str, str], frozenset[str]] = {}
+_PARAM_REJECT_RE = re.compile(
+    r"not\s+support|unsupported|deprecated|unknown|unrecognized|unexpected|extra\s+inputs|not\s+permitted|"
+    r"not\s+allowed|cannot\s+both|only\s+the\s+default|incompatible|instead",
+    re.IGNORECASE,
+)
+_RETRYABLE_STATUS = frozenset({429, 502, 503, 504, 529})
+_STALE_RETRY_SEC = 2.0
 _STREAM_ERROR_RE = re.compile(
     r"\bstream(?:ing)?\b.*(?:not\s+supported|unsupported|invalid|disabled|unknown|denied|not\s+allowed)|"
     r"(?:not\s+supported|unsupported|unknown\s+name|invalid).*\bstream(?:ing)?\b|"
@@ -377,6 +391,58 @@ def clear_thinking_cache() -> None:
         _thinking_unsupported_cache.clear()
 
 
+def clear_param_cache() -> None:
+    """모델별로 기억해 둔 OpenAI 매개변수 조정 결과를 비웁니다."""
+    with _openai_param_lock:
+        _openai_param_fixes.clear()
+
+
+def _openai_param_fix(detail: str, payload: dict[str, Any]) -> str:
+    """서버가 특정 매개변수를 거부한 오류면 어떤 조정이 필요한지 이름을 반환합니다."""
+    low = str(detail or "").lower()
+    if not _PARAM_REJECT_RE.search(low):
+        return ""
+    if "max_tokens" in payload and "max_completion_tokens" in low:
+        return "use_max_completion_tokens"
+    if "max_completion_tokens" in payload and "max_completion_tokens" in low:
+        return "use_max_tokens"
+    if "reasoning_effort" in payload and ("reasoning_effort" in low or "reasoning.effort" in low or "reasoning effort" in low):
+        return "drop_reasoning_effort"
+    if "top_p" in payload and "top_p" in low:
+        return "drop_top_p"
+    if "temperature" in payload and "temperature" in low:
+        return "drop_temperature"
+    return ""
+
+
+def _apply_openai_param_fixes(payload: dict[str, Any], fixes: Iterable[str]) -> dict[str, Any]:
+    out = dict(payload)
+    for fix in fixes:
+        if fix == "use_max_completion_tokens" and "max_tokens" in out:
+            out["max_completion_tokens"] = out.pop("max_tokens")
+        elif fix == "use_max_tokens" and "max_completion_tokens" in out:
+            out["max_tokens"] = out.pop("max_completion_tokens")
+        elif fix.startswith("drop_"):
+            out.pop(fix[len("drop_") :], None)
+    return out
+
+
+def _forget_access_token(token: str) -> None:
+    """서버가 거부한 액세스 토큰을 캐시에서 지워 새로 발급받게 합니다."""
+    with _token_cache_lock:
+        for cache_key in [k for k, (tok, _exp) in _token_cache.items() if tok == token]:
+            _token_cache.pop(cache_key, None)
+
+
+def _http_error_message(status: int, detail: str) -> str:
+    hint = describe_http_error(status, detail)
+    return f"{hint} (HTTP {status}: {detail})" if hint else f"HTTP {status}: {detail}"
+
+
+def _network_error_message(prefix: str, exc: BaseException) -> str:
+    return f"{prefix}: {describe_network_error(exc)} ({str(exc)[:200]})"
+
+
 def clear_stream_cache() -> None:
     """스트리밍 미지원 엔드포인트 캐시를 초기화합니다."""
     with _stream_cache_lock:
@@ -389,6 +455,7 @@ def _get_http_session() -> requests.Session:
     sess = getattr(_http_local, "session", None)
     if sess is None or not isinstance(sess, _ORIG_REQUESTS_SESSION):
         sess = requests.Session()
+        mount_cancellable(sess)
         _http_local.session = sess
     return sess
 
@@ -430,6 +497,70 @@ def _get_header_ci(resp: Any, name: str) -> str:
         val = hdrs.get(name) or hdrs.get(target) or ""
         return val.strip() if isinstance(val, str) else ""
     return ""
+
+
+def _loads(raw: str) -> Any:
+    """모델이 문자열 안에 줄바꿈·탭을 그대로 넣어도 읽을 수 있는 관대한 JSON 해석입니다."""
+    return json.loads(raw, strict=False)
+
+
+_THINK_OPEN_RE = re.compile(r"^\s*<(think|thinking|thought|reasoning)>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</(?:think|thinking|thought|reasoning)>\s*", re.IGNORECASE)
+_THINK_TAG_MAX = len("<reasoning>")
+_ANSWER_START_RE = re.compile(r"(?:```\w*\s*)?\{\s*\"")
+
+
+def strip_think_block(text: str) -> str:
+    """추론 모델이 본문 맨 앞에 붙인 <think>…</think> 생각 과정을 떼어 냅니다."""
+    raw = str(text or "")
+    closes = list(_THINK_CLOSE_RE.finditer(raw))
+    if _THINK_OPEN_RE.match(raw):
+        return raw[closes[0].end() :] if closes else ""
+    # 여는 태그를 빼고 닫는 태그만 보내는 서버도 있습니다. 생각 글에 JSON 초안이 섞여 있으면
+    # 태그 바로 뒤에서 진짜 답이 시작할 때만 뗍니다(답 글 속에 적힌 태그 글자는 건드리지 않아요).
+    if closes and '"messages"' not in raw[: closes[0].start()]:
+        return raw[closes[0].end() :]
+    for close in reversed(closes):
+        if _ANSWER_START_RE.match(raw, close.end()):
+            return raw[close.end() :]
+    return raw
+
+
+class _ThinkFilter:
+    """스트리밍 조각에서 맨 앞 생각 블록만 걸러 내고 나머지는 그대로 흘려보냅니다."""
+
+    def __init__(self) -> None:
+        self._state = "probe"
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if self._state == "pass":
+            return chunk
+        self._buf += chunk
+        if self._state == "probe":
+            head = self._buf.lstrip()
+            if not head:
+                return ""
+            if _THINK_OPEN_RE.match(head):
+                self._state = "think"
+            elif head.startswith("<") and ">" not in head and len(head) < _THINK_TAG_MAX:
+                return ""
+            elif head[0] in "{[`<":
+                self._state = "pass"
+                out, self._buf = self._buf, ""
+                return out
+            else:
+                # 답(JSON)이 아닌 글로 시작하면 여는 태그가 빠진 생각일 수 있어 닫는 태그가 올 때까지 내보내지 않아요.
+                # 태그가 끝내 없으면 완성된 답을 읽는 단계에서 그대로 처리돼요.
+                self._state = "think"
+        m = _THINK_CLOSE_RE.search(self._buf)
+        if m is None:
+            # 닫는 태그가 조각 사이에 걸칠 수 있어 끝부분만 남깁니다.
+            self._buf = self._buf[-(_THINK_TAG_MAX + 1) :]
+            return ""
+        self._state = "pass"
+        out, self._buf = self._buf[m.end() :], ""
+        return out
 
 
 def _is_stream_error(resp: requests.Response) -> bool:
@@ -672,7 +803,7 @@ class IncrementalMessageExtractor:
                             self._capturing_obj = False
                             self._reset_obj_field_state()
                             try:
-                                parsed = json.loads(raw_obj)
+                                parsed = _loads(raw_obj)
                             except Exception:
                                 parsed = None
                             if isinstance(parsed, dict):
@@ -878,7 +1009,7 @@ def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]
 
 def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[dict[str, str]]:
     """모델 응답에서 [{speaker, text}] 목록을 추출합니다."""
-    text = str(raw_text or "").strip()
+    text = strip_think_block(str(raw_text or "")).strip()
     if not text:
         return []
 
@@ -890,7 +1021,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
 
     for cand in candidates:
         try:
-            obj = json.loads(cand)
+            obj = _loads(cand)
             parsed = _coerce_message_list(obj, default_speaker)
             if parsed or (isinstance(obj, dict) and isinstance(obj.get("messages"), list)):
                 return parsed
@@ -901,7 +1032,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
         rb = cand.rfind("}")
         if lb != -1 and rb > lb:
             try:
-                obj = json.loads(cand[lb : rb + 1])
+                obj = _loads(cand[lb : rb + 1])
                 parsed = _coerce_message_list(obj, default_speaker)
                 if parsed or (isinstance(obj, dict) and isinstance(obj.get("messages"), list)):
                     return parsed
@@ -917,7 +1048,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
         re.search(r'"(?:messages|action)"\s*:', plain)
     )
     if looks_like_json:
-        decoder = json.JSONDecoder()
+        decoder = json.JSONDecoder(strict=False)
         salvaged: list[dict[str, str]] = []
         pos = 0
         while pos < len(plain):
@@ -929,7 +1060,9 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
             except Exception:
                 pos = brace + 1
                 continue
-            if isinstance(obj, dict) and isinstance(obj.get("text"), str) and obj.get("text", "").strip():
+            if isinstance(obj, dict) and isinstance(obj.get("messages"), list):
+                salvaged.extend(_coerce_message_list(obj, default_speaker))
+            elif isinstance(obj, dict) and isinstance(obj.get("text"), str) and obj.get("text", "").strip():
                 if not any(k in obj for k in ("direction", "amount", "needs_confirm")):
                     salvaged.extend(_coerce_message_list(obj, default_speaker))
             pos = max(brace + 1, end)
@@ -963,7 +1096,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
 
 def parse_llm_pilot_action(raw: str) -> dict[str, Any] | None:
     """모델 응답의 최상위 JSON 객체에서 action 딕셔너리를 추출합니다."""
-    text = str(raw or "").strip()
+    text = strip_think_block(str(raw or "")).strip()
     if not text:
         return None
     candidates: list[str] = [text]
@@ -979,11 +1112,23 @@ def parse_llm_pilot_action(raw: str) -> dict[str, Any] | None:
             snippets.append(cand[lb : rb + 1])
         for snip in snippets:
             try:
-                obj = json.loads(snip)
+                obj = _loads(snip)
             except Exception:
                 continue
             if isinstance(obj, dict) and isinstance(obj.get("action"), dict):
                 return dict(obj["action"])
+    # 앞뒤 잡설에 중괄호가 섞여 통째로 못 읽으면 온전한 객체만 골라 다시 찾습니다.
+    decoder = json.JSONDecoder(strict=False)
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except ValueError:
+            end = pos + 1
+        else:
+            if isinstance(obj, dict) and isinstance(obj.get("action"), dict):
+                return dict(obj["action"])
+        pos = text.find("{", end)
     return None
 
 
@@ -1003,7 +1148,7 @@ def _extract_error_from_dict(data: dict[str, Any]) -> str:
 
 def _extract_error_detail(resp: requests.Response) -> str:
     try:
-        data = resp.json()
+        data = response_json(resp)
         if isinstance(data, list) and data and isinstance(data[0], dict):
             data = data[0]
         if isinstance(data, dict):
@@ -1012,7 +1157,7 @@ def _extract_error_detail(resp: requests.Response) -> str:
                 return msg
     except Exception:
         pass
-    body = (resp.text or "").strip().replace("\r", " ").replace("\n", " ")
+    body = response_text(resp).strip().replace("\r", " ").replace("\n", " ")
     return body[:200] if body else (resp.reason or "요청 오류")
 
 
@@ -1287,7 +1432,7 @@ def get_vertex_access_token(sa: dict[str, Any], timeout: int = 15) -> str:
     except requests.Timeout as exc:
         raise LLMError(f"Vertex OAuth2 토큰 요청 시간이 초과되었습니다 ({timeout}초).") from exc
     except requests.RequestException as exc:
-        raise LLMError(redact(f"Vertex OAuth2 토큰 네트워크 오류: {exc}", secrets)) from exc
+        raise LLMError(redact(_network_error_message("Vertex OAuth2 토큰 네트워크 오류", exc), secrets)) from exc
 
     if 300 <= resp.status_code < 400:
         raise LLMError(f"Vertex OAuth2 토큰 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다.", status_code=resp.status_code)
@@ -1297,7 +1442,7 @@ def get_vertex_access_token(sa: dict[str, Any], timeout: int = 15) -> str:
         raise LLMError(f"Vertex OAuth2 토큰 오류 (HTTP {resp.status_code}): {detail_msg}", status_code=resp.status_code)
 
     try:
-        data = resp.json()
+        data = response_json(resp)
     except Exception as exc:
         raise LLMError("Vertex OAuth2 응답을 JSON으로 해석하지 못했습니다.") from exc
 
@@ -1316,7 +1461,7 @@ def get_vertex_access_token(sa: dict[str, Any], timeout: int = 15) -> str:
 
 def build_vertex_url(cfg: dict[str, Any], project_id: str = "") -> str:
     """Vertex AI 공식 엔드포인트 또는 커스텀 중계 URL을 생성합니다."""
-    model = str(cfg.get("vertex_model") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = str(cfg.get("vertex_model") or models_table.GEMINI_CHAT).strip() or models_table.GEMINI_CHAT
     region = str(cfg.get("vertex_region") or "global").strip() or "global"
     proj = (str(project_id or "").strip() or str(cfg.get("vertex_project_id") or "").strip())
     base = str(cfg.get("vertex_base_url") or "").strip()
@@ -1420,6 +1565,7 @@ def call_llm(
     on_message: Any = None,
     on_text_delta: Any = None,
     should_cancel: Any = None,
+    on_warning: Any = None,
 ) -> str:
     """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다."""
     provider = str(cfg.get("provider") or "openai_compat").strip()
@@ -1540,7 +1686,7 @@ def call_llm(
         if not key:
             raise LLMError("API 키가 설정되어 있지 않습니다.")
         base = str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
-        model = str(cfg.get("gemini_model") or "gemini-2.5-flash").strip()
+        model = str(cfg.get("gemini_model") or models_table.GEMINI_CHAT).strip()
         mod_q = urllib.parse.quote(model, safe="")
         url = base.replace("{model}", mod_q)
         if not url.endswith(":generateContent"):
@@ -1551,20 +1697,19 @@ def call_llm(
         }
         payload = _build_gemini_payload(system_prompt, hist, u_text, b64_img, temp, mtok, json_mode=json_mode, top_p=top_p)
     else:
-        if not key:
-            raise LLMError("API 키가 설정되어 있지 않습니다.")
         base = str(cfg.get("openai_base_url") or "https://api.openai.com/v1").strip().rstrip("/")
+        if not key and not is_local_url(base):
+            raise LLMError("API 키가 설정되어 있지 않습니다.")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-        model = str(cfg.get("openai_model") or "gpt-4o-mini").strip()
+        model = str(cfg.get("openai_model") or models_table.OPENAI_CHAT).strip()
         detail = str(cfg.get("openai_detail") or "auto").strip()
         if detail not in ("auto", "low", "high"):
             detail = "auto"
         if (pilot_enabled or norm_read_mode != "off") and detail in ("auto", "low"):
             detail = "high"
-        headers = {
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for h in hist:
             role_raw = h.get("role")
@@ -1598,12 +1743,17 @@ def call_llm(
                 payload["top_p"] = top_p
         if reasoning_effort and not _is_test:
             payload["reasoning_effort"] = reasoning_effort
+        param_cache_key = (_schema_cache_base(base), model.lower())
+        with _openai_param_lock:
+            known_fixes = _openai_param_fixes.get(param_cache_key, frozenset())
+        if known_fixes:
+            payload = _apply_openai_param_fixes(payload, sorted(known_fixes))
 
     payload_variants: list[tuple[str, dict[str, Any]]] = []
     schema_cache_key: tuple[str, str, str, str] | None = None
     think_cache_key: tuple[str, str, str] | None = None
     if provider in ("gemini_native", "vertex_sa"):
-        g_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or "gemini-2.5-flash").strip()
+        g_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or models_table.GEMINI_CHAT).strip()
         g_base = _schema_cache_base(
             str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
         )
@@ -1613,7 +1763,9 @@ def call_llm(
                 t_blocked = t_key in _thinking_unsupported_cache
             if not t_blocked:
                 payload["generationConfig"] = dict(payload["generationConfig"])
-                payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": _GEMINI_THINKING_BUDGETS[reasoning_effort]}
+                payload["generationConfig"]["thinkingConfig"] = models_table.gemini_thinking_config(
+                    g_model, reasoning_effort, _GEMINI_THINKING_BUDGETS
+                )
                 think_cache_key = t_key
         gem_schema = gemini_response_schema if gemini_response_schema is not None else (
             _build_gemini_companion_schema(tts_required, pilot_enabled)
@@ -1651,7 +1803,7 @@ def call_llm(
                 oa_tag = str(oa_fmt.get("type") or "custom")
                 payload_variants = [(oa_tag, p_schema), ("plain", dict(payload))]
             oa_base = _schema_cache_base(str(cfg.get("openai_base_url") or "https://api.openai.com/v1"))
-            oa_model = str(cfg.get("openai_model") or "gpt-4o-mini").strip().lower()
+            oa_model = str(cfg.get("openai_model") or models_table.OPENAI_CHAT).strip().lower()
             schema_cache_key = (provider, oa_base, oa_model, oa_tag)
         else:
             payload_variants = [("plain", payload)]
@@ -1669,12 +1821,12 @@ def call_llm(
     resp: requests.Response | None = None
     used_mode = payload_variants[0][0]
     if provider in ("gemini_native", "vertex_sa"):
-        s_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or "gemini-2.5-flash").strip().lower()
+        s_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or models_table.GEMINI_CHAT).strip().lower()
         s_base = _schema_cache_base(
             str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
         )
     else:
-        s_model = str(cfg.get("openai_model") or "gpt-4o-mini").strip().lower()
+        s_model = str(cfg.get("openai_model") or models_table.OPENAI_CHAT).strip().lower()
         s_base = _schema_cache_base(str(cfg.get("openai_base_url") or "https://api.openai.com/v1"))
     stream_cache_key: tuple[str, str, str] | None = (provider, s_base, s_model) if (stream and not _is_test) else None
     use_stream = False
@@ -1698,6 +1850,22 @@ def call_llm(
                 _schema_fallback_cache[schema_cache_key] = used_mode
 
     cancel_fn = should_cancel if callable(should_cancel) else None
+    token_refreshed = False
+    tried_param_fixes: set[str] = set()
+
+    def _finish(raw_text: str) -> str:
+        body = strip_think_block(raw_text)
+        if not body.strip():
+            raise LLMError(_THINKING_LIMIT_MSG)
+        return body
+
+    def _warn(message: str) -> None:
+        if callable(on_warning):
+            try:
+                on_warning(message)
+            except Exception:
+                pass
+
     stream_result_text: str | None = None
     for v_idx in range(len(payload_variants)):
         v_mode, active_payload = payload_variants[v_idx]
@@ -1731,15 +1899,23 @@ def call_llm(
             for attempt in range(retries + 1):
                 if cancel_fn is not None and cancel_fn():
                     return ""
+                sent_at = time.monotonic()
                 try:
-                    resp = _http_post(req_url, **post_kwargs)
+                    try:
+                        resp = call_cancellable(lambda: _http_post(req_url, **post_kwargs), cancel_fn)
+                    except requests.RequestException as exc:
+                        if not is_stale_connection_error(exc) or time.monotonic() - sent_at > _STALE_RETRY_SEC:
+                            raise
+                        # 쉬는 동안 서버가 닫아 둔 연결을 잡은 경우라 새 연결로 한 번만 다시 보냅니다.
+                        resp = call_cancellable(lambda: _http_post(req_url, **post_kwargs), cancel_fn)
+                except CancelledCall:
+                    return ""
                 except requests.Timeout as exc:
                     raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
                 except requests.RequestException as exc:
-                    raise LLMError(redact(f"API 네트워크 오류: {exc}", secrets)) from exc
-                if resp.status_code in (429, 503) and attempt < retries:
-                    if use_stream:
-                        _close_resp(resp)
+                    raise LLMError(redact(_network_error_message("API 네트워크 오류", exc), secrets)) from exc
+                if resp.status_code in _RETRYABLE_STATUS and attempt < retries:
+                    _close_resp(resp)
                     wait_sec = _parse_retry_after(resp, attempt)
                     if cancel_fn is not None and wait_sec > 0.0:
                         deadline_w = time.monotonic() + wait_sec
@@ -1759,6 +1935,29 @@ def call_llm(
                 if use_stream:
                     _close_resp(resp)
                 raise LLMError(f"API 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다.", status_code=resp.status_code)
+            if resp.status_code == 401 and provider == "vertex_sa" and not token_refreshed:
+                # 만료·폐기된 토큰이 캐시에 남은 경우: 한 번만 새로 발급받아 다시 보냅니다.
+                token_refreshed = True
+                _close_resp(resp)
+                _forget_access_token(access_token)
+                access_token = get_vertex_access_token(vertex_sa, timeout=min(20, timeout))
+                secrets.append(access_token)
+                headers["Authorization"] = f"Bearer {access_token}"
+                continue
+            if provider == "openai_compat" and resp.status_code in (400, 422):
+                fix = _openai_param_fix(_extract_error_detail(resp), active_payload)
+                if fix and fix not in tried_param_fixes:
+                    tried_param_fixes.add(fix)
+                    _close_resp(resp)
+                    for r_idx in range(v_idx, len(payload_variants)):
+                        rm, rp = payload_variants[r_idx]
+                        payload_variants[r_idx] = (rm, _apply_openai_param_fixes(rp, (fix,)))
+                    active_payload = payload_variants[v_idx][1]
+                    with _openai_param_lock:
+                        if len(_openai_param_fixes) >= _SCHEMA_CACHE_MAX:
+                            _openai_param_fixes.clear()
+                        _openai_param_fixes[param_cache_key] = _openai_param_fixes.get(param_cache_key, frozenset()) | {fix}
+                    continue
             gen_cfg_cur = active_payload.get("generationConfig")
             if (
                 resp.status_code in (400, 422)
@@ -1804,11 +2003,11 @@ def call_llm(
                             except Exception:
                                 pass
                     try:
-                        cands_obj.append(r_obj.json())
+                        cands_obj.append(response_json(r_obj))
                     except Exception:
                         pass
-                    raw_txt = getattr(r_obj, "text", None)
-                    if isinstance(raw_txt, str) and raw_txt.strip():
+                    raw_txt = response_text(r_obj)
+                    if raw_txt.strip():
                         try:
                             cands_obj.append(json.loads(raw_txt))
                         except Exception:
@@ -1836,13 +2035,24 @@ def call_llm(
                     _close_resp(resp)
                     if parsed_direct is not None:
                         _record_schema_mode()
-                        return parsed_direct
+                        return _finish(parsed_direct)
                     continue
                 extractor = (
                     IncrementalMessageExtractor(on_message=on_message, on_text_delta=on_text_delta)
                     if (callable(on_message) or callable(on_text_delta))
                     else None
                 )
+                think_filter = _ThinkFilter()
+
+                def _feed_extractor(piece: str) -> None:
+                    if extractor is None:
+                        return
+                    visible = think_filter.feed(piece)
+                    if visible:
+                        extractor.feed(visible)
+
+                handed_off = False
+                interrupted = ""
                 chunks: list[str] = []
                 raw_non_sse_lines: list[str] = []
                 raw_non_sse_chars = 0
@@ -1857,7 +2067,7 @@ def call_llm(
                 try:
                     try:
                         line_iter = resp.iter_lines(decode_unicode=False)
-                        for raw_line in line_iter:
+                        for raw_line in iter_cancellable(line_iter, resp, cancel_fn):
                             if cancel_fn is not None and cancel_fn():
                                 cancelled = True
                                 break
@@ -1913,8 +2123,7 @@ def call_llm(
                                             ptxt = pt.get("text")
                                             if isinstance(ptxt, str) and ptxt:
                                                 chunks.append(ptxt)
-                                                if extractor is not None:
-                                                    extractor.feed(ptxt)
+                                                _feed_extractor(ptxt)
                             else:
                                 choices = ev_obj.get("choices")
                                 if isinstance(choices, list) and choices and isinstance(choices[0], dict):
@@ -1930,8 +2139,7 @@ def call_llm(
                                             has_reasoning = True
                                         if ptxt:
                                             chunks.append(ptxt)
-                                            if extractor is not None:
-                                                extractor.feed(ptxt)
+                                            _feed_extractor(ptxt)
                             if cancel_fn is not None and cancel_fn():
                                 cancelled = True
                                 break
@@ -1942,21 +2150,37 @@ def call_llm(
                             raise
                     if not cancelled and not parsed_any and not chunks and (iter_not_iterable or not is_sse_ctype):
                         fallback_direct = _try_extract_nonstream_json(resp, raw_non_sse_lines)
-                except requests.Timeout as exc:
-                    raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
-                except requests.RequestException as exc:
-                    if not chunks:
-                        raise LLMError(redact(f"API 네트워크 오류: {exc}", secrets)) from exc
+                except CancelledCall:
+                    cancelled = True
+                    handed_off = True
+                except Exception as exc:
+                    if isinstance(exc, requests.Timeout) or "timed out" in str(exc).lower():
+                        if not chunks:
+                            raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
+                        interrupted = "답변이 오다가 멈춰서 받은 데까지만 보여 드려요."
+                    elif isinstance(exc, requests.RequestException):
+                        if not chunks:
+                            raise LLMError(redact(_network_error_message("API 네트워크 오류", exc), secrets)) from exc
+                        interrupted = "답변 도중 연결이 끊겨 받은 데까지만 보여 드려요."
+                    else:
+                        raise
                 finally:
-                    _close_resp(resp)
+                    if not handed_off:
+                        _close_resp(resp)
                 if cancelled:
                     return "".join(chunks)
                 if fallback_direct is not None:
                     _mark_stream_unsupported()
                     _record_schema_mode()
-                    return fallback_direct
+                    return _finish(fallback_direct)
                 joined = "".join(chunks)
                 if joined.strip():
+                    if stream_error_msg:
+                        interrupted = redact(f"답변 도중 서버 오류가 나서 받은 데까지만 보여 드려요: {stream_error_msg}", secrets)[:300]
+                    elif str(finish_reason or "") in ("length", "MAX_TOKENS"):
+                        interrupted = "답변이 최대 출력 토큰에 걸려 뒷부분이 잘렸어요. 설정에서 최대 토큰을 늘려 주세요."
+                    if interrupted:
+                        _warn(interrupted)
                     stream_result_text = joined
                     break
                 if iter_not_iterable or not parsed_any:
@@ -1971,13 +2195,11 @@ def call_llm(
                     if has_reasoning or str(finish_reason or "") == "MAX_TOKENS":
                         raise LLMError(_THINKING_LIMIT_MSG)
                     raise LLMError(f"AI 응답 본문이 비어 있습니다 ({finish_reason or 'unknown'}).")
-                if has_reasoning or finish_reason == "length":
-                    raise LLMError(_THINKING_LIMIT_MSG)
-                raise LLMError("AI 응답 본문이 비어 있습니다.")
+                _raise_empty_openai(finish_reason, has_reasoning)
             break
         if stream_result_text is not None:
             _record_schema_mode()
-            return stream_result_text
+            return _finish(stream_result_text)
         assert resp is not None
         if resp.status_code in (400, 422) and v_idx + 1 < len(payload_variants) and _is_schema_error(resp):
             if use_stream:
@@ -2001,22 +2223,22 @@ def call_llm(
                 f"AI 서버가 일시적으로 혼잡해요 (HTTP 503). 잠시 후 다시 시도해 주세요. ({detail_msg})",
                 status_code=503,
             )
-        raise LLMError(f"HTTP {resp.status_code}: {detail_msg}", status_code=resp.status_code)
+        raise LLMError(_http_error_message(resp.status_code, detail_msg), status_code=resp.status_code)
 
     try:
-        data = resp.json()
+        data = response_json(resp)
     except Exception as exc:
         hdrs = getattr(resp, "headers", None)
         raw_ct = hdrs.get("content-type", "") if hasattr(hdrs, "get") else ""
         ctype = raw_ct.strip() if isinstance(raw_ct, str) else ""
-        raw_body = resp.text if isinstance(getattr(resp, "text", None), str) else ""
+        raw_body = response_text(resp)
         if "text/event-stream" in ctype.lower() or raw_body.lstrip().startswith("data:"):
             try:
                 sse_text = _parse_sse_openai_text(raw_body)
             except LLMError as sse_exc:
                 raise LLMError(redact(str(sse_exc), secrets), status_code=resp.status_code) from sse_exc
             if sse_text is not None:
-                return sse_text
+                return _finish(sse_text)
         ct_note = f" (Content-Type: {ctype.split(';', 1)[0]})" if ctype else ""
         raise LLMError(f"API 응답을 JSON으로 해석하지 못했습니다{ct_note}.") from exc
 
@@ -2025,8 +2247,8 @@ def call_llm(
 
     try:
         if provider in ("gemini_native", "vertex_sa"):
-            return _extract_gemini_text(data)
-        return _extract_openai_text(data)
+            return _finish(_extract_gemini_text(data))
+        return _finish(_extract_openai_text(data))
     except LLMError as exc:
         raise LLMError(redact(str(exc), secrets), status_code=resp.status_code) from exc
 
@@ -2050,7 +2272,7 @@ def test_connection(
     if provider == "vertex_sa":
         if not isinstance(vertex_sa, dict) or not vertex_sa.get("private_key"):
             return {"ok": False, "latency_ms": 0, "reply": "", "error": "Vertex AI 서비스 계정 JSON이 등록되어 있지 않습니다."}
-    elif not key:
+    elif not key and not (provider == "openai_compat" and is_local_url(cfg.get("openai_base_url"))):
         return {"ok": False, "latency_ms": 0, "reply": "", "error": "API 키가 입력되어 있지 않습니다."}
 
     try:
@@ -2146,7 +2368,7 @@ def list_models(
     secrets = [s for s in (key, proxy_key) if s]
 
     if prov == "vertex_sa":
-        presets = [dict(m) for m in _VERTEX_PRESET_MODELS]
+        presets = models_table.gemini_suggestions()
         v_base = (str(base_url or "").strip() or str(cfg_d.get("vertex_base_url") or "").strip()).rstrip("/")
         if not v_base:
             return {"ok": True, "models": presets, "source": "preset", "warning": ""}
@@ -2162,7 +2384,7 @@ def list_models(
         try:
             resp = _http_get(m_url, headers=hdrs, timeout=timeout, allow_redirects=False)
             if 200 <= resp.status_code < 300:
-                data = resp.json()
+                data = response_json(resp)
                 remote = _parse_gemini_models_payload(data) or _parse_openai_models_payload(data)
                 if remote:
                     seen = {m["id"] for m in remote}
@@ -2177,7 +2399,8 @@ def list_models(
             "warning": redact("중계서버에서 모델 목록을 가져오지 못해 기본 추천 목록을 표시했어요.", secrets),
         }
 
-    if not key:
+    local_openai = prov == "openai_compat" and is_local_url(str(base_url or "").strip() or cfg_d.get("openai_base_url"))
+    if not key and not local_openai:
         return {"ok": False, "models": [], "source": "error", "error": "API 키를 먼저 입력하거나 저장해 주세요."}
 
     if prov == "gemini_native":
@@ -2207,7 +2430,7 @@ def list_models(
                 if page_idx > 0 and collected:
                     warning = "일부 모델 페이지 조회에 실패해 앞선 결과만 표시했어요."
                     break
-                return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 네트워크 오류: {exc}", secrets)}
+                return {"ok": False, "models": [], "source": "error", "error": redact(_network_error_message("모델 목록 네트워크 오류", exc), secrets)}
             if 300 <= resp.status_code < 400:
                 if page_idx > 0 and collected:
                     warning = "일부 모델 페이지 리디렉션 응답이 차단되어 앞선 결과만 표시했어요."
@@ -2218,9 +2441,9 @@ def list_models(
                     warning = "일부 모델 페이지 조회에 실패해 앞선 결과만 표시했어요."
                     break
                 detail_msg = redact(_extract_error_detail(resp), secrets)
-                return {"ok": False, "models": [], "source": "error", "error": f"HTTP {resp.status_code}: {detail_msg}"}
+                return {"ok": False, "models": [], "source": "error", "error": _http_error_message(resp.status_code, detail_msg)}
             try:
-                data = resp.json()
+                data = response_json(resp)
             except Exception:
                 if page_idx > 0 and collected:
                     warning = "일부 모델 페이지 응답 해석에 실패해 앞선 결과만 표시했어요."
@@ -2244,24 +2467,24 @@ def list_models(
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
     url = base if base.endswith("/models") else f"{base}/models"
-    headers = {"Authorization": f"Bearer {key}"}
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     try:
         resp = _http_get(url, headers=headers, timeout=timeout, allow_redirects=False)
     except requests.Timeout as exc:
         return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 요청 시간이 초과되었습니다 ({timeout}초).", secrets)}
     except requests.RequestException as exc:
-        return {"ok": False, "models": [], "source": "error", "error": redact(f"모델 목록 네트워크 오류: {exc}", secrets)}
+        return {"ok": False, "models": [], "source": "error", "error": redact(_network_error_message("모델 목록 네트워크 오류", exc), secrets)}
 
     if 300 <= resp.status_code < 400:
         return {"ok": False, "models": [], "source": "error", "error": f"모델 목록 리디렉션 응답(HTTP {resp.status_code})은 보안상 차단되었습니다."}
 
     if resp.status_code >= 400:
         detail_msg = redact(_extract_error_detail(resp), secrets)
-        return {"ok": False, "models": [], "source": "error", "error": f"HTTP {resp.status_code}: {detail_msg}"}
+        return {"ok": False, "models": [], "source": "error", "error": _http_error_message(resp.status_code, detail_msg)}
 
     try:
-        data = resp.json()
+        data = response_json(resp)
     except Exception:
         return {"ok": False, "models": [], "source": "error", "error": "모델 목록 응답을 JSON으로 해석하지 못했습니다."}
 

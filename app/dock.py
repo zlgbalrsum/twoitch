@@ -14,6 +14,8 @@ import time
 from typing import Any
 import weakref
 
+from .storage import atomic_write_text
+
 HWND_TOP = 0
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
@@ -485,9 +487,9 @@ def _parse_rect_css(rect_css: Any) -> tuple[float, float, float, float] | None:
         top = float(rect_css.get("top", 0.0))
         width = float(rect_css.get("width", 0.0))
         height = float(rect_css.get("height", 0.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if any(v != v for v in (left, top, width, height)):
+    if not all(math.isfinite(v) for v in (left, top, width, height)):
         return None
     if width < 64 or height < 64:
         return None
@@ -595,21 +597,7 @@ class WindowDocker:
             sf.parent.mkdir(parents=True, exist_ok=True)
             exe = self._safe_process_name(hwnd)
             payload = json.dumps({"hwnd": int(hwnd), "exe": exe}, ensure_ascii=False) + "\n"
-            tmp = sf.with_name(f"{sf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            replaced = False
-            try:
-                with tmp.open("w", encoding="utf-8", newline="\n") as f:
-                    f.write(payload)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, sf)
-                replaced = True
-            finally:
-                if not replaced:
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            atomic_write_text(sf, payload)
         except Exception:
             pass
 
