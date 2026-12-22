@@ -1201,6 +1201,37 @@ def _extract_openai_parts(content: Any) -> tuple[str, bool]:
     return "", False
 
 
+def read_usage(data: Any) -> dict[str, int] | None:
+    """응답에 적힌 토큰 수를 한 모양으로 읽습니다. think 는 output 에 들어 있는 몫이에요."""
+    if not isinstance(data, dict):
+        return None
+
+    def num(src: Any, key: str) -> int:
+        val = src.get(key) if isinstance(src, dict) else None
+        return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0 else 0
+
+    oa = data.get("usage")
+    if isinstance(oa, dict):
+        out = {
+            "input": num(oa, "prompt_tokens"),
+            "cached": num(oa.get("prompt_tokens_details"), "cached_tokens"),
+            "output": num(oa, "completion_tokens"),
+            "think": num(oa.get("completion_tokens_details"), "reasoning_tokens"),
+        }
+        return out if out["input"] or out["output"] else None
+    gem = data.get("usageMetadata")
+    if isinstance(gem, dict):
+        think = num(gem, "thoughtsTokenCount")
+        out = {
+            "input": num(gem, "promptTokenCount"),
+            "cached": num(gem, "cachedContentTokenCount"),
+            "output": num(gem, "candidatesTokenCount") + think,
+            "think": think,
+        }
+        return out if out["input"] or out["output"] else None
+    return None
+
+
 def _raise_empty_openai(finish_reason: Any, has_reasoning: bool) -> None:
     fr = str(finish_reason or "").strip()
     if fr == "content_filter":
@@ -1566,6 +1597,7 @@ def call_llm(
     on_text_delta: Any = None,
     should_cancel: Any = None,
     on_warning: Any = None,
+    on_usage: Any = None,
 ) -> str:
     """설정된 제공자로 LLM을 호출하고 원시 텍스트 응답을 반환합니다."""
     provider = str(cfg.get("provider") or "openai_compat").strip()
@@ -1866,6 +1898,14 @@ def call_llm(
             except Exception:
                 pass
 
+    def _note_usage(data_obj: Any) -> None:
+        found = read_usage(data_obj)
+        if found is not None and callable(on_usage):
+            try:
+                on_usage(found)
+            except Exception:
+                pass
+
     stream_result_text: str | None = None
     for v_idx in range(len(payload_variants)):
         v_mode, active_payload = payload_variants[v_idx]
@@ -1881,6 +1921,9 @@ def call_llm(
                     req_url = url
                     req_payload = dict(active_payload)
                     req_payload["stream"] = True
+                    if models_table.is_official_openai(base):
+                        # 중계 · 사설 서버는 모르는 칸이라며 거절할 수 있어 공식 주소에만 붙여요.
+                        req_payload["stream_options"] = {"include_usage": True}
                 post_kwargs: dict[str, Any] = {
                     "headers": headers,
                     "json": req_payload,
@@ -2018,13 +2061,15 @@ def call_llm(
                     for d_obj in cands_obj:
                         if isinstance(d_obj, dict):
                             try:
-                                return (
+                                direct_text = (
                                     _extract_gemini_text(d_obj)
                                     if provider in ("gemini_native", "vertex_sa")
                                     else _extract_openai_text(d_obj)
                                 )
                             except Exception:
                                 continue
+                            _note_usage(d_obj)
+                            return direct_text
                     return None
 
                 ctype_low = _get_header_ci(resp, "content-type").lower()
@@ -2065,6 +2110,7 @@ def call_llm(
                 has_reasoning = False
                 finish_reason: Any = None
                 block_reason: str = ""
+                usage_event: dict[str, Any] | None = None
                 stream_error_msg: str = ""
                 cancelled = False
                 try:
@@ -2099,6 +2145,8 @@ def call_llm(
                             if not isinstance(ev_obj, dict):
                                 continue
                             parsed_any = True
+                            if ev_obj.get("usage") or ev_obj.get("usageMetadata"):
+                                usage_event = ev_obj  # 조각마다 누계를 보내는 서버가 있어 마지막 것만 써요.
                             err_obj = ev_obj.get("error")
                             if err_obj:
                                 if isinstance(err_obj, dict):
@@ -2170,6 +2218,7 @@ def call_llm(
                 finally:
                     if not handed_off:
                         _close_resp(resp)
+                _note_usage(usage_event)
                 if cancelled:
                     return "".join(chunks)
                 if fallback_direct is not None:
@@ -2247,6 +2296,7 @@ def call_llm(
 
     if not isinstance(data, dict):
         raise LLMError("API 응답 형식이 올바르지 않습니다.")
+    _note_usage(data)
 
     try:
         if provider in ("gemini_native", "vertex_sa"):

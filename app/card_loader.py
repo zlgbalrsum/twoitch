@@ -432,6 +432,9 @@ def _build_persona_block(persona_name: str, persona_desc: str) -> str:
     return "\n".join(lines)
 
 
+_MEMORY_BUDGET_STEP = 1500
+
+
 def _build_memory_block(memory_summary: str = "") -> str:
     mem = str(memory_summary or "").strip()[:6000]
     if not mem:
@@ -726,9 +729,11 @@ def _build_system_prompt_with_stats(
     # 가변 블록(창 제목·파일럿 규칙·출력 스키마)은 정적 카드 본문 뒤로 배치해 프리픽스 캐시를 유지
     dynamic_parts: list[str] = []
     safe_game_title = re.sub(r"[\r\n]+", " ", str(game_title or "")).strip()[:200]
+    title_block = ""
     if safe_game_title:
         title_label = "Current game window title" if effective_watch_mode == "game" else "Current window title"
-        dynamic_parts.append(f"\n\n{title_label}: {safe_game_title}")
+        title_block = f"\n\n{title_label}: {safe_game_title}"
+        dynamic_parts.append(title_block)
 
     if pilot_enabled:
         pilot_lines = [
@@ -822,7 +827,8 @@ def _build_system_prompt_with_stats(
     memory_block = _build_memory_block(memory_summary)
     stickers_block = _build_stickers_block(stickers, sticker_mode)
 
-    fixed_tail_len = len(dynamic_tail) + len(footer_block)
+    # 창 제목 길이는 한도에서 빼지 않아요. 제목이 바뀔 때마다 카드가 다른 자리에서 잘리면 캐시가 깨져요.
+    fixed_tail_len = len(dynamic_tail) - len(title_block) + len(footer_block)
     base_body_cap = max(800, total_cap - fixed_tail_len)
     final_mem = ""
     if memory_block:
@@ -831,7 +837,9 @@ def _build_system_prompt_with_stats(
             final_mem = memory_block
         elif mem_budget >= 200:
             final_mem = memory_block[:mem_budget]
-    body_cap = max(800, total_cap - fixed_tail_len - len(final_mem))
+    # 기억도 요약할 때마다 길이가 조금씩 달라져서 단계로 끊어 뺍니다. 남는 몫만큼은 한도를 조금 넘을 수 있어요.
+    mem_over_step = max(0, len(final_mem) - len(_build_memory_block("x")) + 1) % _MEMORY_BUDGET_STEP
+    body_cap = max(800, total_cap - fixed_tail_len - len(final_mem) + mem_over_step)
 
     if not card:
         if effective_watch_mode == "video":

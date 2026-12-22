@@ -73,6 +73,7 @@ _PILOT_STALL_DIFF_LIMIT = 1.5
 _PILOT_STALL_WARN_STREAK = 2
 _PILOT_STALL_STOP_STREAK = 4
 _PILOT_MAX_CONSEC_ERRORS = 3
+_PILOT_WAIT_RECHECK_MAX_SEC = 30.0  # 대리 플레이 간격 설정의 최댓값과 같아요.
 _PILOT_CAPTURE_MIN_WIDTH = 1280
 _PILOT_CLICK_TYPES = frozenset({"click", "double_click", "right_click"})
 _STICKER_TOKEN_RE = re.compile(r"\[sticker:(st_[a-f0-9]{8})\]")
@@ -680,6 +681,8 @@ class WatcherEngine:
         self._pilot_last_wait_sig: Any = None
         self._pilot_wait_prev_sig: Any = None
         self._pilot_wait_settled_since: float | None = None
+        self._pilot_wait_streak: int = 0
+        self._pilot_wait_recheck_ts: float = 0.0
         self._pilot_settle_after_action: bool = False
         self._pilot_settle_start_ts: float = 0.0
         self._pilot_settle_stable_since: float | None = None
@@ -2333,6 +2336,7 @@ class WatcherEngine:
                 call_kwargs["vertex_sa"] = vertex_sa
                 call_kwargs["vertex_proxy_key"] = vertex_proxy_key
 
+            self._add_usage_log(call_kwargs, "memory")
             raw = self._llm.call_llm(**call_kwargs)
             summary = default_llm.redact(str(raw or "").replace("\r\n", "\n").strip(), secrets)[:MAX_MEMORY_CHARS]
             if not summary:
@@ -2718,11 +2722,29 @@ class WatcherEngine:
         self._pilot_last_wait_sig = None
         self._pilot_wait_prev_sig = None
         self._pilot_wait_settled_since = None
+        self._pilot_wait_streak = 0
+        self._pilot_wait_recheck_ts = 0.0
         self._pilot_settle_after_action = False
         self._pilot_settle_start_ts = 0.0
         self._pilot_settle_stable_since = None
         self._pilot_settle_prev_sig = None
         self._pilot_settle_saw_motion = False
+
+    def _note_pilot_wait_locked(self, sig: Any, cfg: dict[str, Any]) -> None:
+        """「기다림」을 고른 화면을 기억하고, 화면이 그대로일 때 언제 다시 물을지 정합니다(이어질수록 두 배)."""
+        same = self._pilot_wait_streak > 0 and not self._pilot_screen_changed(sig, self._pilot_last_wait_sig, cfg)
+        self._pilot_wait_streak = self._pilot_wait_streak + 1 if same else 1
+        gap = int(cfg.get("pilot_interval_sec", 5)) * 2.0 ** min(self._pilot_wait_streak, 5)
+        self._pilot_wait_recheck_ts = time.monotonic() + min(gap, _PILOT_WAIT_RECHECK_MAX_SEC)
+
+    def _pilot_screen_changed(self, sig: Any, old: Any, cfg: dict[str, Any]) -> bool:
+        """감시와 같은 민감도로 두 화면이 다른지 봅니다. 견줄 수 없으면 달라진 것으로 칩니다."""
+        if sig is None or old is None:
+            return True
+        try:
+            return float(self._capture.scene_change(sig, old)) >= float(cfg.get("threshold", 4.5))
+        except Exception:
+            return True
 
     def _clear_pilot_pending_and_deferred_locked(self) -> None:
         self._pilot_pending_action = None
@@ -3074,6 +3096,41 @@ class WatcherEngine:
             }
         )
 
+    def _append_log_line(self, name: str, rec: dict[str, Any]) -> None:
+        """사용자 자료 폴더의 logs 에 한 줄을 덧붙입니다(1MB 가 넘으면 앞 파일 하나만 남겨요)."""
+        log_path = self._store.path.parent / "logs" / name
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        with self._pilot_log_lock:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                if log_path.exists() and log_path.stat().st_size >= _PILOT_LOG_MAX_BYTES:
+                    os.replace(log_path, log_path.with_name(f"{name}.1"))
+                with open(log_path, "a", encoding="utf-8", newline="\n") as fp:
+                    fp.write(line)
+            except OSError:
+                pass
+
+    def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> None:
+        """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요."""
+        if not _accepts_param(self._llm.call_llm, "on_usage"):
+            return
+        cfg = call_kwargs["cfg"]
+        field = {"gemini_native": "gemini_model", "vertex_sa": "vertex_model"}.get(str(cfg.get("provider") or ""), "openai_model")
+
+        def _on_usage(usage: dict[str, int]) -> None:
+            self._append_log_line(
+                "usage.jsonl",
+                {
+                    "ts": datetime.now().isoformat(timespec="seconds"),
+                    "kind": kind,
+                    "model": str(cfg.get(field) or ""),
+                    "image_bytes": len(call_kwargs.get("image_jpeg") or b""),
+                    **usage,
+                },
+            )
+
+        call_kwargs["on_usage"] = _on_usage
+
     def _write_pilot_log(
         self,
         action: dict[str, Any],
@@ -3125,18 +3182,7 @@ class WatcherEngine:
             rec["settle_ms"] = max(0, int(settle_ms))
         if deferred_ts:
             rec["deferred_ts"] = str(deferred_ts)[:32]
-        line = json.dumps(rec, ensure_ascii=False) + "\n"
-        log_path = self._store.path.parent / "logs" / "pilot.jsonl"
-        with self._pilot_log_lock:
-            try:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                if log_path.exists() and log_path.stat().st_size >= _PILOT_LOG_MAX_BYTES:
-                    rot_path = log_path.with_name("pilot.jsonl.1")
-                    os.replace(log_path, rot_path)
-                with open(log_path, "a", encoding="utf-8", newline="\n") as fp:
-                    fp.write(line)
-            except OSError:
-                pass
+        self._append_log_line("pilot.jsonl", rec)
 
     def _count_click_stall_locked(self) -> int:
         done_items = [e for e in self._pilot_history if e.get("status") == "done"]
@@ -3983,6 +4029,25 @@ class WatcherEngine:
             if phase_changed_pre:
                 self.broadcast_state()
             return
+        # 「기다림」 뒤 화면이 그대로면 같은 그림을 또 보내지 않고, 늘어난 간격이 지났을 때만 다시 묻습니다.
+        with self._lock:
+            still_waiting = self._pilot_last_wait_active and now < self._pilot_wait_recheck_ts
+            wait_sig = self._pilot_last_wait_sig
+        if still_waiting:
+            cur_sig = self._capture_small_sig(h)
+            if not self._pilot_screen_changed(cur_sig, wait_sig, cfg):
+                if phase_changed_pre:
+                    self.broadcast_state()
+                return
+            with self._lock:
+                # 넘어가는 중간 장면을 보내지 않게, 행동 뒤와 똑같이 화면이 멎기를 기다립니다.
+                self._pilot_wait_recheck_ts = 0.0
+                self._pilot_settle_after_action = True
+                self._pilot_settle_start_ts = 0.0
+                self._pilot_settle_stable_since = None
+                self._pilot_settle_prev_sig = cur_sig
+                self._pilot_settle_saw_motion = True
+            need_settle = True
         # 클릭/키/스크롤 실행 후 다음 자동 LLM 캡처 전 화면 전환 안정화 대기 (diff >= 1.5이면 0.8초 안정 또는 최대 6.0초)
         if need_settle:
             cur_s_sig = self._capture_small_sig(h)
@@ -4192,6 +4257,8 @@ class WatcherEngine:
             self._pilot_last_wait_active = False
             self._pilot_last_wait_sig = None
             self._pilot_wait_settled_since = None
+            self._pilot_wait_streak = 0
+            self._pilot_wait_recheck_ts = 0.0
             if executed:
                 self._pilot_last_action_exec_ts = time.monotonic()
             eff_llm_ms = llm_ms if llm_ms is not None else latency_ms
@@ -4300,6 +4367,7 @@ class WatcherEngine:
                 self._pilot_last_action = {**action, "speaker": spk, "status": "wait", "ts": ts, "ts_ms": ts_ms}
                 self._record_pilot_history_locked(action, "wait")
                 w_sig = job.get("pilot_before_sig")
+                self._note_pilot_wait_locked(w_sig, cur_cfg)
                 self._pilot_last_wait_active = w_sig is not None
                 self._pilot_last_wait_sig = w_sig
                 self._pilot_wait_prev_sig = w_sig
@@ -4762,6 +4830,7 @@ class WatcherEngine:
             kwargs["vertex_proxy_key"] = vertex_proxy_key
         if callable(should_cancel) and _accepts_param(self._llm.call_llm, "should_cancel"):
             kwargs["should_cancel"] = should_cancel
+        self._add_usage_log(kwargs, "tts_repair")
         try:
             raw = self._llm.call_llm(**kwargs)
         except Exception:
@@ -5168,6 +5237,7 @@ class WatcherEngine:
 
             if _accepts_param(self._llm.call_llm, "on_warning"):
                 call_kwargs["on_warning"] = self._emit_repeating_notice
+            self._add_usage_log(call_kwargs, str(job.get("trigger") or ""))
 
             t_llm_start = time.monotonic()
             raw = self._llm.call_llm(**call_kwargs)
