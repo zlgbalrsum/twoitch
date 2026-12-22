@@ -540,6 +540,13 @@ def _format_pilot_action_summary(action: dict[str, Any] | None) -> str:
     return (out + st_tag).strip()
 
 
+# (화면을 붙였을 때, 안 붙였을 때) 채팅 지시문
+_SCREEN_NOTES = (
+    ("The latest screenshot is attached.", "No screenshot is attached; reply to the user directly."),
+    ("The latest game screenshot is attached.", "No screenshot is attached; reply to the player directly."),
+)
+
+
 @functools.lru_cache(maxsize=1)
 def _dpi_for_window_fn() -> Any:
     fn = getattr(ctypes.WinDLL("user32", use_last_error=True), "GetDpiForWindow", None)
@@ -1469,6 +1476,11 @@ class WatcherEngine:
         self._paused = True
         self._pending = False
         self._pause_label = "연결 오류로 일시정지"
+        # 자동 진행 표시가 남으면 첫 누름이 「멈추기」로 먹혀 감시가 안 풀려요.
+        self._pilot_epoch += 1
+        self._pilot_auto_running = False
+        self._pilot_next_ts = 0.0
+        self._clear_pilot_pending_and_deferred_locked()
         why = "키 · 잔액 · 권한 문제로 거절돼" if fatal else f"AI 호출이 {self._consec_failures}번 이어서 실패해"
         return f"{why} 감시를 일시정지했어요. 연결 설정을 확인한 뒤 다시 시작해 주세요."
 
@@ -1614,6 +1626,8 @@ class WatcherEngine:
     def clear_messages(self) -> None:
         """대화를 비웁니다. 비우기 전 내용은 휴지 폴더에 두고 undo_clear 로 되돌릴 수 있습니다."""
         with self._lock:
+            if self._regen_job is not None:
+                self._drop_partial_answer_locked(self._regen_job)
             kept = self._messages_with_old_answer_locked()
             if kept:
                 self._clear_undo = self._sessions.trash_cleared(self._active_session_id, kept, self._summarized_count)
@@ -1647,7 +1661,8 @@ class WatcherEngine:
             if len({m.get("id") for m in merged}) != len(merged):
                 for i, m in enumerate(merged, 1):
                     m["id"] = i
-                self._next_msg_id = len(merged) + 1
+            ids = [m["id"] for m in merged if isinstance(m.get("id"), int)]
+            self._next_msg_id = max([self._next_msg_id - 1, *ids]) + 1
             # 요약을 어디까지 했는지는 방에 담겨 있던 부분을 기준으로 세요.
             in_room = old[-_MAX_STORED_MESSAGES:]
             archived_ua = sum(1 for m in old[: len(old) - len(in_room)] if m.get("role") in ("user", "assistant"))
@@ -1810,6 +1825,7 @@ class WatcherEngine:
                 return {"ok": False, "status": 400, "error": "다시 생성할 마지막 AI 응답이 없어요."}
             # 이미 보냈던 그림만 다시 써요. 그 뒤에 찍힌 미리보기는 감시가 켜져 있을 때만 대신 쓸 수 있어요.
             last_img = self._latest_send_jpeg
+            resent = last_img is not None
             if last_img is None and not self._screen_off_reason_locked():
                 last_img = self._latest_preview
             if last_user is None and last_img is None:
@@ -1864,6 +1880,7 @@ class WatcherEngine:
                     "session_id": self._active_session_id,
                     "session_epoch": self._session_epoch,
                 }
+            job["image_resent"] = resent
             job["restore_msgs"] = removed_msgs
             job["restore_from_id"] = self._next_msg_id
             job["restore_summarized"] = (prev_summarized, self._memory_summarize_epoch)
@@ -1903,6 +1920,15 @@ class WatcherEngine:
         at = sum(1 for m in self._messages if int(m.get("id") or 0) < int(old[0].get("id") or 0))
         return [*self._messages[:at], *old, *self._messages[at:]]
 
+    def _drop_partial_answer_locked(self, job: dict[str, Any]) -> None:
+        """다시 말하기로 오다 만 새 답을 뺍니다."""
+        if job.get("restore_msgs"):
+            self._messages = [
+                m
+                for m in self._messages
+                if not (m.get("trigger") == "regenerate" and int(m.get("id") or 0) >= job["restore_from_id"])
+            ]
+
     def _finish_regenerated(self, job: dict[str, Any]) -> bool:
         """새 답이 끝까지 왔으면 옛 답을 놓아주고, 실패·취소면 되돌립니다. 되돌렸으면 True 입니다."""
         with self._lock:
@@ -1910,11 +1936,7 @@ class WatcherEngine:
                 return False
             restore = not job.get("regen_done")
             if restore:
-                self._messages = [
-                    m
-                    for m in self._messages
-                    if not (m.get("trigger") == "regenerate" and int(m.get("id") or 0) >= job["restore_from_id"])
-                ]
+                self._drop_partial_answer_locked(job)
                 self._messages = self._messages_with_old_answer_locked()
                 count, epoch = job["restore_summarized"]
                 if epoch == self._memory_summarize_epoch:
@@ -2520,7 +2542,7 @@ class WatcherEngine:
                     pilot_before_sig = p_sig
                     jpeg = p_prev_jpeg or p_send_jpeg
                     with self._lock:
-                        if not self._target_hwnd or self._target_hwnd == pilot_hwnd:
+                        if (not self._target_hwnd or self._target_hwnd == pilot_hwnd) and not self._screen_off_reason_locked():
                             if cfg.get("preview_enabled", True) and p_prev_jpeg:
                                 self._latest_preview = p_prev_jpeg
                             self._last_sent_sig = p_sig
@@ -2534,7 +2556,7 @@ class WatcherEngine:
                     sig = self._capture.frame_signature(img)
                     jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
                     with self._lock:
-                        if self._target_hwnd == hwnd:
+                        if self._target_hwnd == hwnd and not self._screen_off_reason_locked():
                             if cfg.get("preview_enabled", True):
                                 self._latest_preview = jpeg
                             self._last_sent_sig = sig
@@ -2628,10 +2650,10 @@ class WatcherEngine:
                 else:
                     _, wm_chat = self._resolve_watch_mode_locked(cur_cfg, pilot_active=False)
                     if wm_chat in ("video", "general"):
-                        screen_desc = "The latest screenshot is attached." if jpeg is not None else "No screenshot is attached; reply to the user directly."
+                        screen_desc = _SCREEN_NOTES[0][jpeg is None]
                         prompt_text = f"The user says to you: {llm_text}\n{screen_desc}"
                     else:
-                        screen_desc = "The latest game screenshot is attached." if jpeg is not None else "No screenshot is attached; reply to the player directly."
+                        screen_desc = _SCREEN_NOTES[1][jpeg is None]
                         prompt_text = f"The player says to you: {llm_text}\n{screen_desc}"
                     self._busy = True
                     self._refresh_status_locked(cur_cfg)
@@ -4575,8 +4597,8 @@ class WatcherEngine:
         notice_to_emit: tuple[str, str] | None = None
 
         with self._lock:
-            if not self._running or self._target_hwnd != hwnd:
-                return
+            if not self._running or self._paused or self._target_hwnd != hwnd:
+                return  # 찍는 사이에 멈췄으면 그 화면은 남기지도 보내지도 않아요.
             if new_title:
                 self._target_title = new_title
             self._sync_watch_mode_locked(cfg, proc=proc_name)
@@ -4752,6 +4774,19 @@ class WatcherEngine:
             out[orig_idx] = default_llm.redact(val, secrets).strip()[:600]
         return out
 
+    def _detach_screen_locked(self, job: dict[str, Any]) -> None:
+        """줄 서 있던 요청에서 화면을 떼고 글만 남깁니다."""
+        job["image_jpeg"] = None
+        for attached, none in _SCREEN_NOTES:
+            job["user_text"] = str(job.get("user_text") or "").replace(attached, none)
+        if job.get("trigger") != "user":
+            return
+        for m in self._messages:
+            if m.get("id") == job.get("exclude_msg_id") and m.get("has_image"):
+                m["has_image"] = False
+                self._save_active_session_locked()
+        self._emit_repeating_notice("감시가 꺼져 있거나 일시정지라 화면 없이 글만 보냈어요.", "info")
+
     def _process_job(self, job: dict[str, Any]) -> None:
         cfg: dict[str, Any] = {}
         secrets: list[str] = []
@@ -4792,12 +4827,20 @@ class WatcherEngine:
                     or (job_cancel_epoch is not None and job_cancel_epoch != self._gen_cancel_epoch)
                 ):
                     return
+                if is_pilot and (self._paused or job.get("pilot_epoch") != self._pilot_epoch):
+                    return
                 if job.get("image_jpeg") and not is_pilot and self._screen_off_reason_locked():
-                    # 줄 서 있는 사이 감시를 껐어요. 화면이 목적이던 요청은 그만두고, 채팅은 글만 보냅니다.
-                    if str(job.get("trigger") or "") in ("auto", "manual"):
-                        return
-                    if not self._running:
-                        job["image_jpeg"] = None
+                    # 줄 서 있는 사이 감시를 끄거나 일시정지했어요. 화면이 목적이던 요청은 그만두고, 채팅은 글만 보냅니다.
+                    trigger = str(job.get("trigger") or "")
+                    # 일시정지 중의 다시 말하기는 이미 보냈던 그림을 다시 쓰는 것이라 그대로 둬요.
+                    if not (self._running and job.get("image_resent")):
+                        if trigger in ("auto", "manual") or (trigger == "regenerate" and exclude_id is None):
+                            return
+                        self._detach_screen_locked(job)
+                if self._sent_count >= int(cfg.get("max_calls", 60)):
+                    # 한도가 하나 남았을 때 거의 동시에 들어온 요청은 앞의 것만 보내요.
+                    self.emit_notice(_LIMIT_MESSAGE, "warn")
+                    return
                 self._busy = True
                 self._in_job = True
                 self._job_idle_event.clear()

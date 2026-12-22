@@ -1272,7 +1272,7 @@ def _parse_sse_openai_text(raw_text: str) -> str | None:
     parsed_any = False
     finish_reason: Any = None
     has_reasoning = False
-    for raw_line in raw_text.splitlines():
+    for raw_line in re.split(r"\r\n|\r|\n", raw_text):  # splitlines 는 답 속의 U+2028 에서도 줄을 끊어요.
         line = raw_line.strip()
         if not line.startswith("data:"):
             continue
@@ -2006,7 +2006,10 @@ def call_llm(
                         cands_obj.append(response_json(r_obj))
                     except Exception:
                         pass
-                    raw_txt = response_text(r_obj)
+                    try:
+                        raw_txt = response_text(r_obj)
+                    except Exception:
+                        raw_txt = ""  # 줄로 이미 읽은 본문은 다시 못 읽어요. 모아 둔 줄을 씁니다.
                     if raw_txt.strip():
                         try:
                             cands_obj.append(json.loads(raw_txt))

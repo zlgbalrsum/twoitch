@@ -188,6 +188,8 @@ def _extract_http_error(resp: requests.Response, secrets: list[str]) -> str:
 def _is_audio(data: bytes, content_type: str = "") -> bool:
     """앞부분을 보고 음성인지 가립니다. 서버가 붙인 형식 이름보다 실제 내용을 먼저 믿습니다."""
     head = data[:512]
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False  # UTF-16 글 표식이에요. MP3 시작 표식과 비슷해서 먼저 걸러요.
     if head.startswith((b"RIFF", b"ID3", b"OggS", b"fLaC", b"\x1aE\xdf\xa3")) or head[4:8] == b"ftyp":
         return True
     if len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
@@ -198,7 +200,10 @@ def _is_audio(data: bytes, content_type: str = "") -> bool:
     try:
         text = head.decode("utf-8", errors="strict" if len(data) <= 512 else "ignore")
     except UnicodeDecodeError:
-        return True
+        try:
+            text = head.decode("cp949")
+        except UnicodeDecodeError:
+            return True
     return any(ch < " " and ch not in "\t\r\n" for ch in text)
 
 

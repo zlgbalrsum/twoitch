@@ -954,7 +954,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         with (log_lock if log_lock is not None else contextlib.nullcontext()):
             if log_path.is_file() and not log_path.is_symlink():
                 try:
-                    lines = [ln for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                    lines = [ln for ln in log_path.read_text(encoding="utf-8", errors="replace").split("\n") if ln.strip()]
                 except OSError:
                     lines = []
                 total = len(lines)
@@ -1201,7 +1201,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
     def _post_chat_clear(self) -> None:
         self._read_body(MAX_JSON_BYTES)
         self.server.engine.clear_messages()
-        self._send_json({"ok": True})
+        self._send_json({"ok": True, "can_undo_clear": self.server.engine.get_state()["can_undo_clear"]})
 
     def _post_chat_undo_clear(self) -> None:
         self._read_body(MAX_JSON_BYTES)

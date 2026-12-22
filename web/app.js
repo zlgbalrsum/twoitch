@@ -3009,12 +3009,13 @@
   }
 
   // 끝난 모델을 골라 둔 채면 알려요. 요금이 달라질 수 있어 대신 바꾸지는 않아요.
+  const endedModelsShown = new Set();
   function showEndedModels(list) {
     const inputs = { openai_model: el.openaiModel, gemini_model: el.geminiModel, vertex_model: el.vertexModel, openai_tts_model: el.openaiTtsModel };
     for (const item of Array.isArray(list) ? list : []) {
       const key = `${item.field}:${item.model}`;
-      if (!inputs[item.field] || state.endedModelShown === key) continue;
-      state.endedModelShown = key;
+      if (!inputs[item.field] || endedModelsShown.has(key)) continue;
+      endedModelsShown.add(key);
       const next = item.suggest ? `「${item.suggest}」 같은 새 모델로 바꿔 주세요.` : "다른 음성 서비스를 골라 주세요.";
       showToast(`고른 모델 「${item.model}」은 서비스가 끝났어요. 설정에서 ${next}`, "warn");
     }
@@ -8209,6 +8210,8 @@
       return;
     }
     state.quitting = true;
+    window.clearTimeout(state.sseRetryTimer);
+    state.sseRetryTimer = null;
     if (state.sse) state.sse.close();
     stopTts();
     syncTopStatusPill();
@@ -9437,19 +9440,25 @@
   async function clearChat() {
     const undo = el.btnClearChat.dataset.undo === "1";
     if (!undo && !confirmTwice(el.btnClearChat, "이 방 대화를 비울까요?")) return;
+    el.btnClearChat.disabled = true;
     try {
       if (undo) {
         const res = await apiFetch("/api/chat/undo-clear", { method: "POST" });
+        state.canUndoClear = false;
         await loadMessages();
         showToast(`대화 ${res.restored}개를 되돌렸어요.`, "ok");
         return;
       }
-      await apiFetch("/api/chat/clear", { method: "POST" });
+      const cleared = await apiFetch("/api/chat/clear", { method: "POST" });
+      state.canUndoClear = Boolean(cleared && cleared.can_undo_clear);
       stopTts();
       clearMessageList();
       showToast("대화를 비웠어요. 같은 단추를 누르면 되돌릴 수 있어요.");
     } catch (err) {
-      showToast(`대화 비우기 실패: ${formatError(err)}`, "err");
+      showToast(`${undo ? "대화 되돌리기" : "대화 비우기"} 실패: ${formatError(err)}`, "err");
+    } finally {
+      el.btnClearChat.disabled = false;
+      syncClearButton();
     }
   }
 

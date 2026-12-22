@@ -524,24 +524,31 @@ class SessionStore:
         if not SESSION_ID_RE.fullmatch(norm):
             raise ValueError("올바르지 않은 세션 ID입니다.")
         with self._lock:
-            entries = self._read_index_locked()
-            kept = [e for e in entries if e["id"] != norm]
-            removed_index = len(kept) != len(entries)
-            if removed_index:
-                self._write_index_locked(kept)
             base = self._dir.resolve()
             raw_path = base / f"{norm}.json"
             removed_file = False
             if not _is_link_or_junction(raw_path):
                 path = raw_path.resolve()
                 if path.parent == base and path.is_file():
-                    archived = self.load_archived(norm)
+                    # 파일을 다 옮긴 뒤에만 목록에서 뺍니다. 중간에 실패하면 방이 그대로 남아 다시 지울 수 있어요.
                     trash = self._trash_path(norm, "deleted")
-                    replace_with_retry(path, trash)
-                    if archived:
-                        self._drop_archive(norm, trash.with_suffix(".jsonl"))
+                    archive, archive_trash = self._archive_path(norm), trash.with_suffix(".jsonl")
+                    has_archive = archive.exists()
+                    if has_archive:
+                        replace_with_retry(archive, archive_trash)
+                    try:
+                        replace_with_retry(path, trash)
+                    except OSError:
+                        if has_archive:
+                            replace_with_retry(archive_trash, archive)
+                        raise
                     self._prune_trash()
                     removed_file = True
+            entries = self._read_index_locked()
+            kept = [e for e in entries if e["id"] != norm]
+            removed_index = len(kept) != len(entries)
+            if removed_index:
+                self._write_index_locked(kept)
             return removed_index or removed_file
 
     # --- 넘친 대화 보관 / 휴지 폴더 ---
@@ -554,25 +561,39 @@ class SessionStore:
             path = self._archive_path(sid)
             first = not path.exists()
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8", newline="\n") as fp:
-                fp.write("".join(json.dumps(m, ensure_ascii=False) + "\n" for m in msgs))
+            data = "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in msgs).encode("utf-8")
+            with path.open("a+b") as fp:
+                if fp.seek(0, os.SEEK_END) > 0:
+                    fp.seek(-1, os.SEEK_END)
+                    if fp.read(1) != b"\n":
+                        data = b"\n" + data  # 쓰다가 꺼진 반쪽 줄에 이어 붙지 않게 새 줄에서 시작해요.
+                fp.write(data)
             return first
 
     def load_archived(self, sid: str) -> list[dict[str, Any]]:
+        return self._read_archive(sid)[0]
+
+    def _read_archive(self, sid: str) -> tuple[list[dict[str, Any]], bool]:
+        """(보관한 대화, 못 읽은 줄이 있는지)를 돌려줍니다. 깨진 줄은 그 줄만 건너뜁니다."""
         out: list[dict[str, Any]] = []
+        broken = False
         with self._lock:
             try:
-                lines = self._archive_path(sid).read_text(encoding="utf-8").splitlines()
+                raw = self._archive_path(sid).read_bytes()
             except FileNotFoundError:
-                return out
-        for line in lines:
+                return out, broken
+        # str.splitlines 는 U+2028 · U+0085 같은 글자에서도 줄을 나눠 대화가 빠지므로 쓰지 않아요.
+        for line in raw.split(b"\n"):
+            if not line.strip():
+                continue
             try:
-                item = json.loads(line)
+                item = json.loads(line.decode("utf-8"))
             except ValueError:
-                continue  # 쓰다가 꺼진 마지막 줄만 건너뜁니다.
+                broken = True
+                continue
             if isinstance(item, dict):
                 out.append(item)
-        return out
+        return out, broken
 
     def _drop_archive(self, sid: str, move_to: Path | None = None) -> None:
         path = self._archive_path(sid)
@@ -601,10 +622,11 @@ class SessionStore:
     def trash_cleared(self, sid: str, messages: list[dict[str, Any]], summarized_count: int) -> str:
         """비우기 직전의 대화(보관분 포함)를 휴지 폴더에 적고 파일 이름을 돌려줍니다."""
         with self._lock:
-            archived = self.load_archived(sid)
+            archived, broken = self._read_archive(sid)
             path = self._trash_path(sid, "cleared")
             _atomic_write_json(path, {"messages": [*archived, *messages], "summarized_count": summarized_count})
-            self._drop_archive(sid)
+            # 못 읽은 줄이 있으면 보관 원본도 버리지 않고 휴지 폴더에 같이 둡니다.
+            self._drop_archive(sid, path.with_suffix(".jsonl") if broken else None)
             self._prune_trash()
             return path.name
 

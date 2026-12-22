@@ -35,6 +35,15 @@ def is_official_openai(base_url: Any) -> bool:
     return urllib.parse.urlsplit(str(base_url or "https://api.openai.com")).hostname == "api.openai.com"
 
 
+def _is_official_chat(provider: str, cfg: dict[str, Any]) -> bool:
+    """공식 주소인지. 중계 · 사설 서버는 같은 이름으로 다른 모델을 줄 수 있어 종료일을 견주지 않아요."""
+    if provider == "openai_compat":
+        return is_official_openai(cfg.get("openai_base_url"))
+    base = str(cfg.get("gemini_base_url" if provider == "gemini_native" else "vertex_base_url") or "").strip()
+    host = urllib.parse.urlsplit(base).hostname or ""
+    return not base or host == "googleapis.com" or host.endswith(".googleapis.com")
+
+
 def gemini_thinking_config(model: str, effort: str, budgets: dict[str, int]) -> dict[str, Any]:
     """3세대부터는 생각 단계(thinkingLevel), 그 전은 토큰 수(thinkingBudget)로 보냅니다."""
     levels = ((model_info(model) or {}).get("think") or {}).get("levels")
@@ -50,7 +59,7 @@ def ended_choices(cfg: dict[str, Any], day: str | None = None) -> list[dict[str,
     """지금 고른 모델 가운데 끝난 것. 요금이 달라질 수 있어 말없이 바꾸지 않고 알리기만 합니다."""
     provider = str(cfg.get("provider") or "")
     fields = {"openai_compat": "openai_model", "gemini_native": "gemini_model", "vertex_sa": "vertex_model"}
-    picked = [fields[provider]] if provider in fields else []
+    picked = [fields[provider]] if provider in fields and _is_official_chat(provider, cfg) else []
     if cfg.get("tts_provider") == "openai_tts" and is_official_openai(cfg.get("openai_tts_base_url")):
         picked.append("openai_tts_model")
     out: list[dict[str, str]] = []

@@ -1063,7 +1063,7 @@ class ConfigStore:
                 return False
             self._unread = False
             self._startup_warning = ""
-            self._load(())
+            self._load((), known=True)
             return not self._unread
 
     def _invalidate_secrets_cache_locked(self) -> None:
@@ -1109,7 +1109,8 @@ class ConfigStore:
         except OSError:
             return False
 
-    def _load(self, retry_delays: tuple[float, ...]) -> None:
+    def _load(self, retry_delays: tuple[float, ...], *, known: bool = False) -> None:
+        """known=True 는 설정 파일이 있는 것을 이미 아는 경우입니다. 그때는 파일이 안 보여도 첫 실행으로 치지 않습니다."""
         with self._lock:
             self._invalidate_secrets_cache_locked()
             raw: Any = None
@@ -1119,15 +1120,19 @@ class ConfigStore:
                     raw_bytes = self._path.read_bytes()
                     read_error = None
                     break
-                except FileNotFoundError:
-                    return
                 except OSError as exc:
+                    if isinstance(exc, FileNotFoundError) and not known:
+                        return
+                    known = True
                     read_error = exc
                     if delay is not None:
                         time.sleep(delay)
             if read_error is not None:
                 # 잠금·권한 때문에 못 읽은 것은 손상이 아니에요. 다시 읽을 때까지 원본을 절대 덮어쓰지 않습니다.
                 self._unread = True
+                if isinstance(read_error, FileNotFoundError):
+                    self._startup_warning = "설정 파일이 잠깐 보이지 않아 기본값으로 보여 드려요. 다시 나타나면 불러올게요. 파일을 일부러 지웠다면 투위치를 껐다 켜 주세요."
+                    return
                 self._startup_warning = "설정 파일을 읽지 못해 잠시 기본값으로 보여 드려요. 저장된 설정은 그대로 있고, 읽히는 대로 다시 불러올게요. 다른 프로그램이 config.json을 열고 있는지 확인해 주세요."
                 return
             try:
