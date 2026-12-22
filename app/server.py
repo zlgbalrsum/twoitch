@@ -1225,8 +1225,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._send_json(res)
 
     def _post_chat_regenerate(self) -> None:
-        self._read_body(MAX_JSON_BYTES)
-        res = self.server.engine.regenerate_last_turn()
+        body = self._read_json()
+        res = self.server.engine.regenerate_last_turn(way=str(body.get("way") or ""))
         if not res.get("ok"):
             st = int(res.get("status") or HTTPStatus.BAD_REQUEST)
             self._send_json({"ok": False, "error": str(res.get("error") or "재생성에 실패했어요.")}, status=st)

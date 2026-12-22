@@ -465,10 +465,14 @@ def _get_http_session() -> requests.Session:
     return sess
 
 
-def _http_post(url: str, **kwargs: Any) -> requests.Response:
+def _http_post(url: str, *, fresh: bool = False, **kwargs: Any) -> requests.Response:
+    """fresh 면 쉬던 연결을 버리고 새 연결로 보냅니다(서버가 이미 닫은 연결을 잡을 일이 없어요)."""
     if requests.post is not _ORIG_REQUESTS_POST:
         return requests.post(url, **kwargs)
-    return _get_http_session().post(url, **kwargs)
+    sess = _get_http_session()
+    if fresh:
+        sess.close()
+    return sess.post(url, **kwargs)
 
 
 def _http_get(url: str, **kwargs: Any) -> requests.Response:
@@ -1814,14 +1818,16 @@ def call_llm(
             payload = _apply_openai_param_fixes(payload, sorted(known_fixes))
 
     way_conn = speed.connection(cfg)
+    way_headers: dict[str, str] = {}
     if not _is_test:
         way_body, way_headers = speed.request_extras(cfg, way)
         payload.update(way_body)
         headers.update(way_headers)
         if way_headers:
+            # Vertex 는 정한 시간에 서버가 스스로 거절하게 하고(글이 나오기 전 거절은 값이 안 나가요) 우리는 1분 더 기다려요.
             headers["X-Server-Timeout"] = str(int(timeout))
     # 반값 길은 첫 글자까지 몇 분이 걸려요. 연결 자체가 안 되는 것은 빨리 알아차립니다.
-    http_timeout: Any = timeout if way == "standard" else (min(20, timeout), timeout)
+    http_timeout: Any = timeout if way == "standard" else (min(20, timeout), timeout + (60 if way_headers else 0))
 
     payload_variants: list[tuple[str, dict[str, Any]]] = []
     schema_cache_key: tuple[str, str, str, str] | None = None
@@ -1990,9 +1996,10 @@ def call_llm(
                 sent_at = time.monotonic()
                 try:
                     try:
-                        resp = call_cancellable(lambda: _http_post(req_url, **post_kwargs), cancel_fn)
+                        resp = call_cancellable(lambda: _http_post(req_url, fresh=way != "standard", **post_kwargs), cancel_fn)
                     except requests.RequestException as exc:
-                        if not is_stale_connection_error(exc) or time.monotonic() - sent_at > _STALE_RETRY_SEC:
+                        # 반값 길은 늘 새 연결이라, 끊겼으면 서버가 요청을 받은 뒤예요. 다시 보내면 값이 두 번 나갈 수 있어요.
+                        if way != "standard" or not is_stale_connection_error(exc) or time.monotonic() - sent_at > _STALE_RETRY_SEC:
                             raise
                         # 쉬는 동안 서버가 닫아 둔 연결을 잡은 경우라 새 연결로 한 번만 다시 보냅니다.
                         resp = call_cancellable(lambda: _http_post(req_url, **post_kwargs), cancel_fn)
@@ -2170,6 +2177,7 @@ def call_llm(
                 chunks: list[str] = []
                 raw_non_sse_lines: list[str] = []
                 raw_non_sse_chars = 0
+                tail_lines: list[str] = []
                 parsed_any = False
                 iter_not_iterable = False
                 fallback_direct: str | None = None
@@ -2197,6 +2205,8 @@ def call_llm(
                                 if not parsed_any and raw_non_sse_chars < 2_000_000:
                                     raw_non_sse_lines.append(line)
                                     raw_non_sse_chars += len(line) + 1
+                                elif parsed_any and len(tail_lines) < 50 and (tail_lines or line.startswith("{")):
+                                    tail_lines.append(line)
                                 continue
                             data_str = line[5:].strip()
                             if not data_str:
@@ -2266,6 +2276,13 @@ def call_llm(
                             iter_not_iterable = True
                         else:
                             raise
+                    if tail_lines and not stream_error_msg:
+                        # 답을 쓰다가 서버 제한 시간이 넘으면 오류가 data: 없이 맨 끝에 붙어 와요.
+                        try:
+                            tail_err = json.loads("\n".join(tail_lines)).get("error")
+                            stream_error_msg = str(tail_err.get("message") or tail_err.get("status") or tail_err)[:400]
+                        except (ValueError, AttributeError):
+                            pass
                     if not cancelled and not parsed_any and not chunks and (iter_not_iterable or not is_sse_ctype):
                         fallback_direct = _try_extract_nonstream_json(resp, raw_non_sse_lines)
                 except CancelledCall:

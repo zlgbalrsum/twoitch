@@ -509,6 +509,7 @@
     speedMemorySay: $("speedMemorySay"),
     speedWait: $("speedWait"),
     speedOver: $("speedOver"),
+    speedOverNote: $("speedOverNote"),
     memoryWait: $("memoryWait"),
     memoryWaitText: $("memoryWaitText"),
     btnMemoryNow: $("btnMemoryNow"),
@@ -2245,6 +2246,10 @@
     }
     if (data.speed_options) state.speedOptions = data.speed_options;
     state.speedWaiting = data.speed_waiting || {};
+    if (el.speedOverNote) {
+      el.speedOverNote.textContent = data.speed_over_note || "";
+      el.speedOverNote.hidden = !data.speed_over_note;
+    }
     renderSpeed();
     if (!state.busy) {
       state.cancellingGen = false;
@@ -9055,10 +9060,12 @@
     state.regeneratingChat = true;
     syncRegenerateButtons();
     try {
-      const res = await apiFetch("/api/chat/regenerate", { method: "POST", body: {} });
+      const res = await apiFetch("/api/chat/regenerate", { method: "POST", body: { way: state.flexOnce || "" } });
       if (res && res.ok === false) {
         throw new Error(res.error || "다시 말하기에 실패했어요.");
       }
+      state.flexOnce = null;
+      renderSpeed();
       if (res && Array.isArray(res.removed_ids)) {
         for (const rid of res.removed_ids) removeMessageNodeById(rid);
       }

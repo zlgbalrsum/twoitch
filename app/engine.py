@@ -645,6 +645,7 @@ class WatcherEngine:
         self._dropped_ua_total: int = 0
         self._memory_summarizing: bool = False
         self._speed_waiting: dict[str, speed.Waiting] = {}  # 반값 길로 기다리는 답 (chat · memory)
+        self._last_way: tuple[Any, Any, str] = (None, None, "")  # 마지막 말의 (방, 번호, 이번 답만 고른 속도) — 다시 말하기가 이어 써요
         self._memory_summarize_epoch: int = 0
         self._gen_cancel_epoch: int = 0
         self._in_job: bool = False
@@ -1233,6 +1234,7 @@ class WatcherEngine:
                 "busy": self._busy,
                 "busy_screen": self._busy and self._job_screen,
                 "speed_options": speed.options(cfg),
+                "speed_over_note": speed.over_note(cfg),
                 "speed_waiting": {k: w.public() for k, w in self._speed_waiting.items() if not w.opened},
                 "status": self._status,
                 "status_text": self._status_text,
@@ -1877,8 +1879,8 @@ class WatcherEngine:
         self.broadcast_state()
         return True
 
-    def regenerate_last_turn(self) -> dict[str, Any]:
-        """마지막 연속 assistant 턴을 삭제하고 안전하게(is_pilot=False) 재실행합니다."""
+    def regenerate_last_turn(self, way: str = "") -> dict[str, Any]:
+        """마지막 연속 assistant 턴을 삭제하고 안전하게(is_pilot=False) 재실행합니다. way 가 비면 그 말에 골랐던 속도를 이어 써요."""
         cfg = self._store.get_config()
         if not self._store.has_credentials(cfg["provider"]):
             msg = "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요." if cfg["provider"] == "vertex_sa" else "설정에서 API 키를 먼저 저장해 주세요."
@@ -1939,8 +1941,11 @@ class WatcherEngine:
                 llm_u = render_stickers_for_llm(raw_u, _sticker_name_map(cfg)) if raw_u else ""
                 prompt_text = llm_u or "React to the current game screen."
                 img_to_send = last_img if bool(last_user.get("has_image", False)) else None
+                if way not in speed.WAYS:
+                    way = self._last_way[2] if self._last_way[:2] == (self._active_session_id, last_user.get("id")) else ""
                 job: dict[str, Any] = {
                     "trigger": "regenerate",
+                    "way": way,
                     "pilot": False,
                     "user_text": prompt_text,
                     "image_jpeg": img_to_send,
@@ -2767,6 +2772,7 @@ class WatcherEngine:
                         prompt_text = f"The player says to you: {llm_text}\n{screen_desc}"
                     self._busy = True
                     self._refresh_status_locked(cur_cfg)
+                    self._last_way = (job_sid, user_msg["id"], way if way in speed.WAYS else "")
                     job = {
                         "trigger": "user",
                         "way": way if way in speed.WAYS else "",  # 이번 답만 고른 속도 (비면 설정대로)
@@ -2805,6 +2811,9 @@ class WatcherEngine:
                 self._refresh_status_locked(cfg)
             self.emit_notice("요청 대기열이 가득 차 잠시 후 다시 시도해 주세요.", "warn")
             return {"ok": True, "accepted": False, "reason": "대기열 가득 참", "message": user_msg}
+
+        if (way if way in speed.WAYS else str(cfg.get("speed_chat") or "")) != "flex" or speed.why_not(cfg, "flex"):
+            self._hurry_answer_ahead()
 
         if integrate_pilot and (cancelled_deferred is not None or cancelled_pending is not None):
             with self._lock:
@@ -3242,6 +3251,17 @@ class WatcherEngine:
         if waiting is None:
             return {"accepted": False, "reason": "기다리는 답이 없어요."}
         return waiting.press_now(force=force)
+
+    def _hurry_answer_ahead(self) -> None:
+        """빠르게 받을 말이 반값으로 기다리는 앞 답 뒤에 줄을 섰을 때. 값 없이 바꿀 수 있으면 앞 답도 보통 값으로 바로 받아요."""
+        with self._lock:
+            waiting = self._speed_waiting.get("chat")
+        if waiting is None or waiting.opened:
+            return
+        if waiting.press_now().get("accepted"):
+            self.emit_notice("이번 말을 빠르게 받으려고, 기다리던 앞 답도 보통 값으로 바로 받아요.", "info")
+        elif not waiting.opened:
+            self.emit_notice("앞 답을 반값으로 기다리는 중이라 이번 답은 그다음에 와요. 빨리 받으려면 「지금 바로 받기」를 눌러 주세요.", "info")
 
     def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> None:
         """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요."""

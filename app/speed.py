@@ -34,6 +34,7 @@ _OPENAI_HOST = "api.openai.com"
 _GEMINI_HOST = "generativelanguage.googleapis.com"
 _VERTEX_HOST = "aiplatform.googleapis.com"
 _NEVER_SENT_RE = re.compile(r"NewConnectionError|NameResolutionError|SSLError|ProxyError")
+_VERTEX_MAX_SEC = 1800  # Vertex 플렉스가 한 요청을 붙들어 주는 가장 긴 시간 (공식 문서)
 _UNSURE = "앞 요청의 값이 나갔을 수 있어 자동으로 다시 보내지 않았어요. 필요하면 다시 보내 주세요."
 
 
@@ -72,6 +73,16 @@ def why_not(cfg: dict[str, Any], way: str) -> str:
 
 def options(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"id": w, **_SPEED["labels"][w], "why": why_not(cfg, w)} for w in WAYS]
+
+
+def over_note(cfg: dict[str, Any]) -> str:
+    """「그 시간이 넘으면」이 그대로 안 되는 연결이면 고르는 자리에 적을 말."""
+    if why_not(cfg, "flex") or connection(cfg) != "openai":
+        return ""
+    return (
+        "OpenAI 는 이미 보낸 요청을 끊어도 값이 나갈 수 있어서, 이 시간이 넘어도 자동으로 바꾸지 않고 기다려요. "
+        "기다리는 중에 「지금 바로 받기」를 누르면 물어본 뒤 바꿔요."
+    )
 
 
 def request_extras(cfg: dict[str, Any], way: str) -> tuple[dict[str, Any], dict[str, str]]:
@@ -179,6 +190,15 @@ class Waiting:
             self._changed()
         return False
 
+    def _try_sec(self) -> int:
+        """이번 요청 하나를 얼마나 붙들지."""
+        one, left = int(_WAIT["oneTryMin"]) * 60, int(self.wait_sec - (time.monotonic() - self.started)) + 60
+        if self.conn == "vertex":
+            return min(_VERTEX_MAX_SEC, max(60, left)) if self.over == "standard" else _VERTEX_MAX_SEC
+        if self.conn == "openai":  # 중간에 끊지 못하니 고른 시간만큼은 붙들어요.
+            return max(one, left if self.over != "keep" else max(WAIT_CHOICES) * 60)
+        return one
+
     def _begin(self) -> bool:
         with self._lock:
             if self._now.is_set():
@@ -207,8 +227,11 @@ class Waiting:
         cancelled = base_cancel if callable(base_cancel) else (lambda: False)
         on_usage = kwargs.get("on_usage")
         why = ""
+        proved = False  # 답에 처리 등급이 적혀 있었는지
 
         def noted(usage: dict[str, Any]) -> None:
+            nonlocal proved
+            proved = proved or bool(usage.get("served"))
             if usage.get("served") == "standard" and not why:
                 notify("플렉스로 부탁했지만 AI 서버가 보통 값으로 처리했어요.", "warn")
             if callable(on_usage):
@@ -216,6 +239,7 @@ class Waiting:
                     {
                         **usage,
                         "asked": "flex",
+                        "served": usage.get("served") or "unknown",
                         "tries": self.tries + (1 if why else 0),
                         "waited": round(time.monotonic() - self.started, 1),
                         **({"why": why} if why else {}),
@@ -247,7 +271,7 @@ class Waiting:
                         "way": "flex",
                         "stream": True,
                         "max_retries": 0,
-                        "timeout": int(_WAIT["oneTryMin"]) * 60,
+                        "timeout": self._try_sec(),
                         "should_cancel": cancel,
                         "on_open": self._open,
                         "on_usage": noted,
@@ -267,6 +291,8 @@ class Waiting:
                 self._changed()
                 self._rest(exc, cancelled)
                 continue
+            if raw and not proved and not cancelled():
+                notify("플렉스로 받았지만 답에 처리 등급이 없어 반값인지 확인하지 못했어요.", "info")
             if raw or not self._cut or self.opened or cancelled():
                 return raw
             why = "now" if self._now.is_set() else "late"
