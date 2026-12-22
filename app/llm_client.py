@@ -607,6 +607,10 @@ def _to_gemini_stream_url(url: str) -> str:
     return out
 
 
+_NOT_KEY_RE = re.compile(r"[^\w-]")
+_MAX_KEY_LEN = 16
+
+
 class IncrementalMessageExtractor:
     """스트리밍 JSON 청크에서 루트 "messages" 배열의 완성 객체와 부분 "text" 드래프트를 추출합니다."""
 
@@ -659,6 +663,7 @@ class IncrementalMessageExtractor:
         self._obj_text_dirty = False
         self._obj_last_emitted_text = ""
         self._obj_last_emitted_speaker = ""
+        self._obj_key_may_be_text = False  # speaker 바로 뒤 이름표 자리 — "text" 가 빠지면 대사가 여기 와요
 
     def _flush_text_delta(self) -> None:
         if self._on_text_delta is None or not self._obj_text_dirty:
@@ -674,6 +679,27 @@ class IncrementalMessageExtractor:
             self._on_text_delta(self.count, cur_speaker, cur_text)
         except Exception:
             pass
+
+    def _start_text(self, decoded: str) -> None:
+        """"text" 이름표가 빠져 이름표 자리에 온 글을 대사로 돌립니다."""
+        self._obj_key_may_be_text = False
+        self._obj_text_decoded = [c for c in decoded if not "\ud800" <= c <= "\udfff"]
+        self._obj_u_buf = None
+        self._obj_high_surrogate = None
+        self._obj_text_dirty = True
+
+    def _promote_key_to_text(self) -> None:
+        """이름표 자리의 글이 이름표일 수 없으면(띄어쓰기 · 문장 부호 · 긴 글) 다 오기 전에 대사로 흘려보냅니다."""
+        try:
+            decoded = json.loads(f'"{"".join(self._obj_key_buf)}"', strict=False)
+        except ValueError:
+            return  # \uXXXX 가 아직 덜 왔어요
+        if "\ud800" <= decoded[-1:] <= "\udbff" or not (len(decoded) > _MAX_KEY_LEN or _NOT_KEY_RE.search(decoded)):
+            return
+        self._obj_key_buf.clear()
+        self._obj_capturing_key = False
+        self._obj_capturing_field = "text"
+        self._start_text(decoded)
 
     def _append_text_decoded_char(self, ch: str) -> None:
         if self._obj_u_buf is not None:
@@ -726,6 +752,8 @@ class IncrementalMessageExtractor:
                         if track_delta:
                             if self._obj_capturing_key:
                                 self._obj_key_buf.append(ch)
+                                if self._obj_key_may_be_text:
+                                    self._promote_key_to_text()
                             elif self._obj_capturing_field == "speaker":
                                 self._obj_speaker_raw.append(ch)
                             elif self._obj_capturing_field == "text":
@@ -791,6 +819,8 @@ class IncrementalMessageExtractor:
                     elif track_delta:
                         if self._obj_capturing_key:
                             self._obj_key_buf.append(ch)
+                            if self._obj_key_may_be_text:
+                                self._promote_key_to_text()
                         elif self._obj_capturing_field == "speaker":
                             self._obj_speaker_raw.append(ch)
                         elif self._obj_capturing_field == "text":
@@ -824,6 +854,8 @@ class IncrementalMessageExtractor:
                         self._obj_depth -= 1
                         if self._obj_depth == 0:
                             if track_delta:
+                                if self._obj_key_may_be_text and self._obj_last_key:
+                                    self._start_text(self._obj_last_key)
                                 self._flush_text_delta()
                             raw_obj = "".join(self._obj_buf)
                             self._obj_buf.clear()
@@ -844,12 +876,17 @@ class IncrementalMessageExtractor:
                     elif track_delta and self._obj_depth == 1:
                         if ch == ":" and self._obj_arr_depth == 0:
                             self._obj_after_colon = True
+                            self._obj_key_may_be_text = False
                         elif ch == "[":
                             self._obj_arr_depth += 1
                             self._obj_after_colon = False
                         elif ch == "]" and self._obj_arr_depth > 0:
                             self._obj_arr_depth -= 1
                         elif ch == "," and self._obj_arr_depth == 0:
+                            if self._obj_key_may_be_text and self._obj_last_key:
+                                self._start_text(self._obj_last_key)
+                                self._flush_text_delta()
+                            self._obj_key_may_be_text = self._obj_last_key == "speaker"
                             self._obj_expect_key = True
                             self._obj_after_colon = False
                             self._obj_last_key = ""
