@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
 import contextlib
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -170,6 +171,21 @@ def _store_by_hash(dest_dir: Path, data: bytes, ext: str) -> str:
     if not dest.is_file():
         atomic_write_bytes(dest, data)
     return fname
+
+
+_PICTURE_LOCK = threading.Lock()  # 올리기와 지우기가 엇갈려, 막 쓰기 시작한 파일을 지우지 않게 해요.
+
+
+def _remove_unused_picture(folder: Path, filename: str, used: Iterable[str]) -> None:
+    """설정에서 빠진 사진 · 스티커 파일을 지웁니다. 다른 곳에서 같은 그림을 쓰고 있으면 두어요."""
+    name = str(filename or "")
+    if name in set(used) or not (_AVATAR_FILENAME_RE.fullmatch(name) or _STICKER_FILENAME_RE.fullmatch(name)):
+        return
+    try:
+        if not folder.is_symlink():
+            (folder / name).unlink(missing_ok=True)
+    except OSError:
+        pass  # 파일이 하나 남을 뿐이에요.
 
 
 def _sanitize_upload_filename(raw_name: str) -> str:
@@ -1588,7 +1604,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         speaker = str(body.get("speaker") or "").strip()
         if not speaker:
             raise ValueError("화자 이름(speaker)이 필요합니다.")
-        avatars = self.server.config_store.delete_speaker_avatar(speaker)
+        store = self.server.config_store
+        with _PICTURE_LOCK:
+            old = (store.get_config().get("speaker_avatars") or {}).get(speaker, "")
+            avatars = store.delete_speaker_avatar(speaker)
+            _remove_unused_picture(store.path.parent / "avatars", old, avatars.values())
         self.server.engine.broadcast_state()
         self._send_json({"ok": True, "speaker_avatars": avatars})
 
@@ -1631,7 +1651,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
     def _post_stickers_delete(self) -> None:
         body = self._read_json()
         sid = str(body.get("id") or "").strip()
-        stickers = self.server.config_store.delete_sticker(sid)
+        store = self.server.config_store
+        with _PICTURE_LOCK:
+            before = store.get_config().get("stickers") or []
+            stickers = store.delete_sticker(sid)
+            used = [s["filename"] for s in stickers]
+            for gone in before:
+                _remove_unused_picture(store.path.parent / "stickers", gone["filename"], used)
         self.server.engine.broadcast_state()
         self._send_json({"ok": True, "stickers": stickers})
 
@@ -1930,8 +1956,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             raise ValueError("손상되었거나 지원하지 않는 이미지 파일이에요.") from exc
 
-        fname = _store_by_hash(self.server.config_store.path.parent / "avatars", png_bytes, ".png")
-        avatars = self.server.config_store.set_speaker_avatar(speaker, fname)
+        store = self.server.config_store
+        folder = store.path.parent / "avatars"
+        with _PICTURE_LOCK:
+            old = (store.get_config().get("speaker_avatars") or {}).get(speaker, "")
+            fname = _store_by_hash(folder, png_bytes, ".png")
+            avatars = store.set_speaker_avatar(speaker, fname)
+            _remove_unused_picture(folder, old, avatars.values())
         self.server.engine.broadcast_state()
         self._send_json(
             {
@@ -2006,18 +2037,18 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 errors.append({"index": idx, "name": name, "error": "손상되었거나 지원하지 않는 이미지입니다."})
                 continue
 
-            fname = _store_by_hash(stickers_dir, out_bytes, ext)
-
             try:
-                entry = self.server.config_store.add_sticker(
-                    {
-                        "name": name,
-                        "speaker": item.get("speaker", ""),
-                        "hint": item.get("hint", ""),
-                        "filename": fname,
-                        "animated": animated_flag,
-                    }
-                )
+                with _PICTURE_LOCK:
+                    fname = _store_by_hash(stickers_dir, out_bytes, ext)
+                    entry = self.server.config_store.add_sticker(
+                        {
+                            "name": name,
+                            "speaker": item.get("speaker", ""),
+                            "hint": item.get("hint", ""),
+                            "filename": fname,
+                            "animated": animated_flag,
+                        }
+                    )
                 added.append(entry)
             except ValueError as exc:
                 errors.append({"index": idx, "name": name, "error": str(exc)})

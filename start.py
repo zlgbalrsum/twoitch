@@ -80,6 +80,28 @@ def _get_work_area() -> tuple[int, int, int, int] | None:
         return None
 
 
+def _get_monitor_rects() -> list[tuple[int, int, int, int]]:
+    """켜져 있는 모니터마다 (left, top, right, bottom). 못 읽으면 빈 목록."""
+    if os.name != "nt":
+        return []
+    found: list[tuple[int, int, int, int]] = []
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(_RECT), wintypes.LPARAM)
+
+        def _cb(_mon: int, _dc: int, rect: "ctypes._Pointer[_RECT]", _lparam: int) -> bool:
+            r = rect.contents
+            found.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+            return True
+
+        user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(_RECT), cb_type, wintypes.LPARAM]
+        user32.EnumDisplayMonitors.restype = wintypes.BOOL
+        user32.EnumDisplayMonitors(None, None, cb_type(_cb), 0)
+    except Exception:
+        return []
+    return found
+
+
 def _get_primary_dpi_scale() -> float:
     """DPI 인식 프로세스에서 기본 모니터 배율(1.0~4.0)을 반환합니다."""
     if os.name != "nt" or not _DPI_AWARE:
@@ -125,6 +147,7 @@ def _compute_clamp_rect(
     work: tuple[int, int, int, int],
     virtual: tuple[int, int, int, int] | None = None,
     scale: float = 1.0,
+    monitors: list[tuple[int, int, int, int]] | None = None,
 ) -> tuple[int, int, int, int] | None:
     """창이 화면 밖으로 벗어났으면 기본 작업영역 오른쪽 절반의 (x, y, w, h)를, 정상이면 None을 반환합니다."""
     rl, rt, rr, rb = rect
@@ -133,10 +156,15 @@ def _compute_clamp_rect(
     wl, wt, wr, wb = work
     if wr <= wl or wb <= wt:
         return None
-    vl, vt, vr, vb = virtual if (virtual is not None and virtual[2] > virtual[0] and virtual[3] > virtual[1]) else work
-    ov_w = max(0, min(rr, vr) - max(rl, vl))
-    ov_h = max(0, min(rb, vb) - max(rt, vt))
-    if ov_w >= _MIN_VISIBLE_OVERLAP_PX and ov_h >= _MIN_VISIBLE_OVERLAP_PX and vt <= rt < vb:
+    # 모니터가 계단 모양이면 전체를 감싼 네모 안에도 아무 모니터에 안 걸린 빈 구석이 있어, 모니터마다 따로 봐요.
+    outer = virtual if (virtual is not None and virtual[2] > virtual[0] and virtual[3] > virtual[1]) else work
+    seen = title_seen = False
+    for vl, vt, vr, vb in monitors or [outer]:
+        if min(rr, vr) - max(rl, vl) < _MIN_VISIBLE_OVERLAP_PX:
+            continue
+        seen = seen or min(rb, vb) - max(rt, vt) >= _MIN_VISIBLE_OVERLAP_PX
+        title_seen = title_seen or vt <= rt < vb
+    if seen and title_seen:
         return None
     eff_scale = max(1.0, min(4.0, float(scale or 1.0)))
     ww = wr - wl
@@ -245,7 +273,7 @@ def _ensure_app_window_onscreen(
                 if matches:
                     moved = False
                     for hwnd, rect in matches:
-                        target = _compute_clamp_rect(rect, work, virtual, scale=scale)
+                        target = _compute_clamp_rect(rect, work, virtual, scale=scale, monitors=_get_monitor_rects())
                         if target is not None:
                             nx, ny, nw, nh = target
                             if user32.SetWindowPos(

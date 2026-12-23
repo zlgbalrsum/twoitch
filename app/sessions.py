@@ -340,8 +340,20 @@ class SessionStore:
                 "updated_at": _now_iso(),
             }
             _atomic_write_json(self._session_path(sid), data)
-            self._upsert_index_locked(_make_summary(data))
+            self._list_new_room_locked(data)
             return copy.deepcopy(data)
+
+    def _list_new_room_locked(self, data: dict[str, Any]) -> None:
+        """새 방을 목록에 올립니다. 못 올리면 목록에 없는 방 파일이 남지 않게 치워요."""
+        try:
+            self._upsert_index_locked(_make_summary(data))
+        except BaseException:
+            for path in (self._session_path(data["id"]), self._archive_path(data["id"])):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     def duplicate_session(self, sid: str, title_suffix: str = " (복사)") -> dict[str, Any] | None:
         """기존 대화방 세션을 새 ID로 복제해 원자적으로 저장합니다 (원본 미존재 시 None)."""
@@ -392,7 +404,7 @@ class SessionStore:
                 shutil.copy2(self._archive_path(norm), self._archive_path(new_sid))
             except FileNotFoundError:
                 pass
-            self._upsert_index_locked(_make_summary(data))
+            self._list_new_room_locked(data)
             return copy.deepcopy(data)
 
     def why_unreadable(self, sid: str) -> str:

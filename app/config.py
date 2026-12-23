@@ -22,7 +22,7 @@ import uuid
 
 from . import models
 from . import speed
-from .storage import atomic_write_json
+from .storage import atomic_write_bytes, atomic_write_json
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -1118,6 +1118,9 @@ def describe_adjustments(patch: Any, applied: dict[str, Any]) -> list[dict[str, 
     return out
 
 
+_ENC_VALUE_RE = re.compile(r'"\w+_enc":\s*"([^"]+)"')
+
+
 class ConfigStore:
     """스레드 안전 설정 저장소 (API 키는 DPAPI 암호문으로만 저장)."""
 
@@ -1140,6 +1143,8 @@ class ConfigStore:
         }
         self._load_backup_failed = False
         self._unread = False
+        self._file_ok = False  # 디스크의 설정 파일이 제대로 된 내용인지 (직전 사본으로 남겨도 되는지)
+        self._unknown: dict[str, Any] = {}
         self._startup_warning: str = ""
         self._secrets_version: int = 0
         self._unprotect_cache: dict[tuple[int, int, str], str] = {}
@@ -1205,6 +1210,43 @@ class ConfigStore:
         except OSError:
             return False
 
+    @property
+    def _prev_path(self) -> Path:
+        return self._path.with_name(f"{self._path.name}.prev")
+
+    def _keep_prev_copy_locked(self) -> str:
+        """설정이 비었거나 깨졌을 때, 직전 사본을 다음 저장이 덮지 못할 이름으로 옮기고 알릴 말을 돌려줍니다."""
+        if not self._prev_path.is_file():
+            return ""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        kept = self._path.with_name(f"{self._path.name}.prev.{stamp}.bak")
+        try:
+            os.replace(self._prev_path, kept)
+        except OSError:
+            return ""
+        return f" 바로 전 설정은 자료 폴더의 {kept.name} 에 있어요. 투위치를 끄고 이름을 {self._path.name} 으로 바꾸면 돌아와요."
+
+    def _write_file_locked(self, payload: dict[str, Any]) -> None:
+        """저장하면서 바로 전 내용을 사본 하나로 남깁니다. 지우거나 바꾼 키가 사본에 남으면 사본도 지워요."""
+        old: bytes = b""
+        if self._file_ok:
+            try:
+                old = self._path.read_bytes()
+            except OSError:
+                pass
+        atomic_write_json(self._path, payload)
+        self._file_ok = True
+        try:
+            text = json.dumps(payload, ensure_ascii=False)
+            # 이번에 빠진 암호문이 하나라도 있으면 옛 사본을 남기지 않아요.
+            gone = [enc for enc in _ENC_VALUE_RE.findall(old.decode("utf-8", "replace")) if enc not in text]
+            if gone:
+                self._prev_path.unlink(missing_ok=True)
+            elif old:
+                atomic_write_bytes(self._prev_path, old, durable=False)
+        except OSError:
+            pass  # 사본은 덤이에요. 설정은 이미 저장했어요.
+
     def _load(self, retry_delays: tuple[float, ...], *, known: bool = False) -> None:
         """known=True 는 설정 파일이 있는 것을 이미 아는 경우입니다. 그때는 파일이 안 보여도 첫 실행으로 치지 않습니다."""
         with self._lock:
@@ -1231,6 +1273,9 @@ class ConfigStore:
                     return
                 self._startup_warning = "설정 파일을 읽지 못해 잠시 기본값으로 보여 드려요. 저장된 설정은 그대로 있고, 읽히는 대로 다시 불러올게요. 다른 프로그램이 config.json을 열고 있는지 확인해 주세요."
                 return
+            if not raw_bytes.strip():
+                self._startup_warning = "설정 파일이 비어 있어 기본값으로 불러왔어요." + self._keep_prev_copy_locked()
+                return
             try:
                 raw = json.loads(raw_bytes.decode("utf-8-sig"))
             except Exception:
@@ -1238,16 +1283,19 @@ class ConfigStore:
                     self._load_backup_failed = True
                     self._startup_warning = "설정 파일이 손상되었고 백업에도 실패해 덮어쓰기를 중단했어요. config.json을 먼저 확인해 주세요."
                 else:
-                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요."
+                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요." + self._keep_prev_copy_locked()
                 return
             if not isinstance(raw, dict):
                 if not self._backup_corrupt_file_locked():
                     self._load_backup_failed = True
                     self._startup_warning = "설정 파일이 손상되었고 백업에도 실패해 덮어쓰기를 중단했어요. config.json을 먼저 확인해 주세요."
                 else:
-                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요."
+                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요." + self._keep_prev_copy_locked()
                 return
+            self._file_ok = True
             self._config = _sanitize_config(raw)
+            known = {*DEFAULT_CONFIG, *_SECRET_FIELDS, "api_profiles", "key_origins"}
+            self._unknown = {k: v for k, v in raw.items() if k not in known}  # 새 판이 적은 칸은 그대로 돌려 적어요.
             for field in _SECRET_FIELDS:
                 val = raw.get(field, "")
                 self._secrets_enc[field] = val if isinstance(val, str) else ""
@@ -1390,7 +1438,7 @@ class ConfigStore:
             self._load_backup_failed = False
         cfg_src = self._config if config is None else config
         enc_src = self._secrets_enc if secrets_enc is None else secrets_enc
-        payload = _copy_plain(cfg_src)
+        payload = {**self._unknown, **_copy_plain(cfg_src)}
         payload["api_profiles"] = [
             {
                 "id": p["id"],
@@ -1425,7 +1473,7 @@ class ConfigStore:
             "access_token",
         ):
             payload.pop(forbidden, None)
-        atomic_write_json(self._path, payload)
+        self._write_file_locked(payload)
 
     def get_config(self) -> dict[str, Any]:
         """내부용 설정 사본(시크릿 미포함)을 반환합니다."""
