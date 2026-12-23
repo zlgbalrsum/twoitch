@@ -430,7 +430,9 @@ def _effort_value_fix(low: str, param: str, current: str) -> str:
     if not allowed:
         return f"effort_{current}_low" if current in ("none", "minimal") else "drop_reasoning_effort"
     at = _EFFORT_ORDER.index(current) if current in _EFFORT_ORDER else 0
-    return f"effort_{current}_{min(allowed, key=lambda v: abs(_EFFORT_ORDER.index(v) - at))}"
+    # 똑같이 가까우면 덜 드는 쪽을 고르되, 생각을 아예 끄는 none 은 마지막이에요.
+    nearest = min(allowed, key=lambda v: (abs(_EFFORT_ORDER.index(v) - at), v == "none"))
+    return f"effort_{current}_{nearest}"
 
 
 def _openai_param_fix(detail: str, payload: dict[str, Any], param: str = "") -> str:
