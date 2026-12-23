@@ -1233,6 +1233,20 @@ class ConfigStore:
             return ""
         return f" 바로 전 설정은 자료 폴더의 {kept.name} 에 있어요. 투위치를 끄고 이름을 {self._path.name} 으로 바꾸면 돌아와요."
 
+    def _blank_in_rescue_copies_locked(self, gone: list[str]) -> None:
+        """설정이 깨졌을 때 남긴 사본(.corrupt · .prev 의 .bak)에서도 지운 키만 비웁니다. 되살릴 때 쓸 나머지 설정은 그대로 둬요."""
+        for pattern in ("corrupt", "prev"):
+            for copy in self._path.parent.glob(f"{self._path.name}.{pattern}.*.bak"):
+                try:
+                    old = copy.read_bytes()
+                    new = old
+                    for enc in gone:
+                        new = new.replace(enc.encode("utf-8"), b"")
+                    if new != old:
+                        atomic_write_bytes(copy, new, durable=False)
+                except OSError:
+                    continue  # 잠긴 사본 하나 때문에 키 지우기가 막히지 않게 해요.
+
     def _write_file_locked(self, payload: dict[str, Any]) -> None:
         """저장하면서 바로 전 내용을 사본 하나로 남깁니다. 지우거나 바꾼 키가 사본에 남으면 사본도 지워요."""
         old: bytes = b""
@@ -1252,6 +1266,7 @@ class ConfigStore:
             # 이번에 빠진 암호문이 하나라도 있으면 옛 사본을 남기지 않아요.
             gone = [enc for enc in _ENC_VALUE_RE.findall(old.decode("utf-8", "replace")) if enc not in text]
             if gone:
+                self._blank_in_rescue_copies_locked(gone)
                 self._prev_path.unlink(missing_ok=True)
             elif old:
                 atomic_write_bytes(self._prev_path, old, durable=False)

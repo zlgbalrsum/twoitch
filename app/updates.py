@@ -48,5 +48,5 @@ def newer_version(data_dir: Path, now: str = __version__, day: str | None = None
             atomic_write_json(path, {"day": today, "latest": latest}, durable=False)
         except OSError:
             pass
-    found = _VERSION_RE.fullmatch(latest)
-    return found.group(1) if found and _numbers(found.group(1)) > _numbers(now) else ""
+    found, mine = _VERSION_RE.fullmatch(latest), _VERSION_RE.match(now)  # 지금 판은 3.9.0-rc1 처럼 뒤에 글자가 붙을 수 있어요.
+    return found.group(1) if found and mine and _numbers(found.group(1)) > _numbers(mine.group(1)) else ""
