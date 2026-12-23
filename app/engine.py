@@ -66,6 +66,9 @@ _NOTICE_REPEAT_SEC = 30.0
 _DELTA_COALESCE_AT = 16
 _AUTO_SUMMARIZE_RETRY_SEC = 300.0
 _STABILITY_DIFF_LIMIT = 1.2
+_HURRY_POLL_SEC = 0.25
+_HURRY_MAX_SEC = 4.0  # 계속 움직이는 화면에서 CPU 를 계속 쓰지 않게
+_HURRY_BEFORE_COOLDOWN_SEC = 1.0
 _FLAT_STD_LIMIT = default_capture.FLAT_STD_LIMIT
 _MOVING_MIN_SEC = 6.0  # 쿨다운을 아주 짧게 둔 때도, 글자가 써지는 중인 화면을 섣불리 보내지 않아요.
 _BLANK_NOTICE_SEC = 25.0  # 로딩 · 암전은 보통 이 안에 끝나요. 더 길면 화면을 못 찍는 것으로 보고 알려요.
@@ -653,6 +656,8 @@ class WatcherEngine:
         self._last_sent_sig: Any = None
         self._recent_sent_sigs: deque[Any] = deque(maxlen=4)
         self._stable_since: float | None = None
+        self._stable_sig: Any = None
+        self._hurry_until: float | None = None  # 장면이 멈추기를 기다리며 자주 살피는 것을 그만둘 때
         self._pending_since: float | None = None  # 달라진 화면을 보내려고 기다리기 시작한 때
         self._blank_since: float | None = None  # 한 가지 색만 찍히기 시작한 때
         self._blank_text: str = ""  # 비어 있지 않으면 상태 글에 「감시 중」 대신 보여 줘요.
@@ -4907,8 +4912,26 @@ class WatcherEngine:
                     self._recover_room()
                 self._check_viewers()
                 self._poll_once()
+                next_tick = now + self._poll_wait(now)
             except Exception as exc:
                 self._emit_repeating_notice(f"감시 중 오류가 발생했어요: {exc}", "error")
+
+    def _poll_wait(self, now: float) -> float:
+        """다음에 살필 때까지 기다릴 초. 새 장면이 멈추면 바로 보낼 수 있을 때만 잠깐 자주 살펴요."""
+        with self._lock:
+            waiting = (
+                self._running
+                and self._pending
+                and not self._paused
+                and not self._busy
+                and self._cooldown_until - now <= _HURRY_BEFORE_COOLDOWN_SEC
+            )
+            if not waiting:
+                self._hurry_until = None
+                return self._poll_interval
+            if self._hurry_until is None:
+                self._hurry_until = now + _HURRY_MAX_SEC
+            return min(_HURRY_POLL_SEC, self._poll_interval) if now < self._hurry_until else self._poll_interval
 
     def _note_blank_locked(self, sig: Any, is_blank: bool, now: float) -> tuple[str, str] | None:
         """한 가지 색만 오래 찍히면 상태 글을 바꾸고, 감시를 켠 동안 한 번만 알릴 말을 돌려줍니다."""
@@ -5037,11 +5060,16 @@ class WatcherEngine:
             elif not paused and diff_vs_last_sent >= float(cfg["threshold"]):
                 self._pending = True
 
-            if diff_vs_prev < _STABILITY_DIFF_LIMIT:
-                if self._stable_since is None:
-                    self._stable_since = now
-            else:
+            if self._stable_since is not None and diff_vs_prev < _STABILITY_DIFF_LIMIT:
+                # 자주 살피면 천천히 움직이는 화면도 바로 앞과는 비슷해요. 멈춘 것으로 보기 시작한 때와도 견줘요.
+                ticks = max(1.0, (now - self._stable_since) / self._poll_interval)
+                if self._capture.mean_diff(sig, self._stable_sig) >= _STABILITY_DIFF_LIMIT * ticks:
+                    self._stable_since = None
+            if diff_vs_prev >= _STABILITY_DIFF_LIMIT:
                 self._stable_since = None
+            elif self._stable_since is None:
+                self._stable_since = now
+                self._stable_sig = sig
 
             stable_elapsed = (now - self._stable_since) if self._stable_since is not None else 0.0
             cooldown_left = max(0.0, self._cooldown_until - now)
