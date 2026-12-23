@@ -25,7 +25,7 @@ _TEXT_SETTINGS = (
     "watch_mode", "layout_mode", "pilot_reasoning_effort", "pilot_read_mode", "tts_provider", "tts_lang",
     "elevenlabs_model", "openai_tts_model", "speed_chat", "speed_memory",
 )  # fmt: skip
-_USER_PATH_RE = re.compile(r"[A-Za-z]:[\\\\/]+Users[\\\\/]+[^\\\\/\\s\"']+", re.IGNORECASE)
+_USER_PATH_RE = re.compile(r"[A-Z]:[\\/]+Users[\\/]+[^\\/\s\"']+", re.IGNORECASE)
 _SAID_RE = re.compile(r"(답하지 않겠다고 했어요):.*", re.DOTALL)  # 거절하는 말에는 화면이나 대사 이야기가 섞여요.
 
 
@@ -72,6 +72,13 @@ def _settings(data_dir: Path) -> list[str]:
     return lines
 
 
+def _parts() -> list[str]:
+    try:
+        return [f"{name} {ver or '없음'}" for name, ver in deps.installed().items()]
+    except OSError:
+        return ["부품 목록(requirements.txt)이 없어요."]
+
+
 def _diagnostics(port: int) -> list[str]:
     if not port:
         return ["투위치가 꺼져 있어요. 문제가 있을 때 켜 둔 채로 만들면 점검 결과도 실려요."]
@@ -99,7 +106,7 @@ def build(data_dir: Path, port: int) -> str:
         "판 번호": [
             f"투위치 {__version__}",
             f"파이썬 {platform.python_version()} · {platform.platform()}",
-            *(f"{name} {ver or '없음'}" for name, ver in deps.installed().items()),
+            *_parts(),
         ],
         "지금 점검": _diagnostics(port),
         "최근 안내": [f"{r.get('ts')} [{r.get('level')}] {r.get('text')}" for r in _tail(data_dir / "logs" / "notices.jsonl", _NOTICE_LINES)]
@@ -108,7 +115,8 @@ def build(data_dir: Path, port: int) -> str:
         "설정": _settings(data_dir),
     }
     head = f"투위치 문제 기록 · {datetime.now().isoformat(sep=' ', timespec='seconds')}\n키 · 대사 · 화면은 들어 있지 않아요."
-    return scrub("\n\n".join([head, *(f"== {name} ==\n" + "\n".join(lines) for name, lines in parts.items())]) + "\n")
+    text = "\n\n".join([head, *(f"== {name} ==\n" + "\n".join(lines) for name, lines in parts.items())]) + "\n"
+    return "\n".join(scrub(line) for line in text.split("\n"))
 
 
 def write(data_dir: Path, port: int) -> Path:

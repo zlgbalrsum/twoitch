@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import http.client
 import json
 from pathlib import Path
 import re
@@ -39,7 +40,7 @@ def newer_version(data_dir: Path, now: str = __version__, day: str | None = None
     if not latest:
         try:
             latest = _ask_latest()
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):
             return ""  # 인터넷이 없거나 답이 이상하면 조용히 넘어가고 다음에 켤 때 다시 물어요.
         if not _VERSION_RE.fullmatch(latest):
             return ""

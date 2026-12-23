@@ -970,14 +970,20 @@ class WatcherEngine:
         if not sid:
             return
         sess = self._sessions.load_session(sid)
-        if sess is None and self._sessions.why_unreadable(sid):
+        why = self._sessions.why_unreadable(sid) if sess is None else ""
+        if "잠겨" in why:
             return
         with self._lock:
-            untouched = (self._active_session_id, self._next_msg_id) == self._room_opened and not self._busy
+            untouched = (self._active_session_id, self._next_msg_id) == self._room_opened and not self._busy and not self._clear_undo
             self._locked_sid = ""
-            self._room_warning = ""
+            self._room_warning = f"마지막에 쓰던 {why} 우선 다른 방을 열었어요." if why else ""
             if sess is not None and untouched:
                 self._apply_loaded_session_locked(sess)
+            now_open = self._active_session_id
+        try:
+            self._store.set_active_session_id(now_open)  # 다음에 켤 때 지금 쓰는 방부터 열어요.
+        except OSError:
+            pass
         if sess is None or (not untouched and self._active_session_id == sid):
             self.broadcast_state()
             return
@@ -1704,10 +1710,6 @@ class WatcherEngine:
             return f"켠 뒤로 AI 를 {calls}번 불렀고, 값은 알 수 없는 연결이에요."
         known = "" if priced == calls else f"값을 아는 {priced}번에 "
         return f"켠 뒤로 AI 를 {calls}번 불렀고, {known}약 ${usd:.4f} 썼어요(음성은 빼고 셈한 어림값)."
-
-    def _uncount_failed_call(self) -> None:
-        with self._lock:
-            self._spent["calls"] = max(self._spent["priced"], self._spent["calls"] - 1)
 
     def _limit_words(self) -> str:
         return f"{_LIMIT_MESSAGE} {self.spent_text()}".rstrip()
@@ -2642,7 +2644,7 @@ class WatcherEngine:
                 call_kwargs["vertex_sa"] = vertex_sa
                 call_kwargs["vertex_proxy_key"] = vertex_proxy_key
 
-            self._add_usage_log(call_kwargs, "memory")
+            uncount = self._add_usage_log(call_kwargs, "memory")
 
             def _memory_gone() -> bool:
                 return self._shutdown_event.is_set() or self._active_session_id != target_sid or self._session_epoch != target_epoch
@@ -2650,7 +2652,7 @@ class WatcherEngine:
             try:
                 raw = self._call_at_speed("memory", str(cfg.get("speed_memory") or ""), call_kwargs, _memory_gone)
             except Exception:
-                self._uncount_failed_call()
+                uncount()
                 raise
             if _memory_gone():
                 return
@@ -3512,19 +3514,25 @@ class WatcherEngine:
             },
         )
 
-    def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> None:
-        """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요."""
+    def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> Callable[[], None]:
+        """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요. 부르기에 실패했을 때 횟수에서 뺄 함수를 돌려줘요."""
         if not _accepts_param(self._llm.call_llm, "on_usage"):
-            return
+            return lambda: None
         cfg = call_kwargs["cfg"]
         field = {"gemini_native": "gemini_model", "vertex_sa": "vertex_model"}.get(str(cfg.get("provider") or ""), "openai_model")
 
         with self._lock:
             self._spent["calls"] += 1
-        first = True
+        first, answered = True, False
+
+        def _failed() -> None:
+            if not answered:
+                with self._lock:
+                    self._spent["calls"] -= 1
 
         def _on_usage(usage: dict[str, Any]) -> None:
-            nonlocal first
+            nonlocal first, answered
+            answered = True
             usd = cost.usd(speed.connection(cfg), str(cfg.get(field) or ""), usage)
             if usd is not None:
                 with self._lock:
@@ -3543,6 +3551,7 @@ class WatcherEngine:
             )
 
         call_kwargs["on_usage"] = _on_usage
+        return _failed
 
     def _write_pilot_log(
         self,
@@ -5012,7 +5021,9 @@ class WatcherEngine:
                     self._recover_room()
                 self._check_viewers()
                 self._poll_once()
-                next_tick = now + self._poll_wait(now)
+                wait = self._poll_wait(now)
+                # 한 번 찍는 데 오래 걸리는 PC 에서도 숨 돌릴 틈을 둬요.
+                next_tick = max(now + wait, time.monotonic() + min(0.1, wait))
             except Exception as exc:
                 self._emit_repeating_notice(f"감시 중 오류가 발생했어요: {exc}", "error")
 
@@ -5155,6 +5166,8 @@ class WatcherEngine:
                 or self._pilot_deferred_action is not None
                 or self._pilot_resume_auto_after_pending
             )
+            if not self._pending:
+                self._pending_since = None  # 앞 장면을 기다리던 때가 새 장면에 이어지지 않게 해요.
             if pilot_auto:
                 self._pending = False
             elif not paused and diff_vs_last_sent >= float(cfg["threshold"]):
@@ -5177,7 +5190,10 @@ class WatcherEngine:
                 self._pending_since = None
             elif self._pending_since is None:
                 self._pending_since = now
-            settled = stable_elapsed >= float(cfg["stability_sec"])
+            need_still = float(cfg["stability_sec"])
+            if self._hurry_until is not None:
+                need_still = max(need_still, min(1.0, self._poll_interval))  # 자주 살필 때도 적어도 앞의 1초와는 견줘요.
+            settled = stable_elapsed >= need_still
             # 달리기 · 액션 · 영상처럼 끝내 안 멈추는 화면은 쿨다운만큼 기다렸다가 움직이는 채로 한 장 보내요.
             keeps_moving = (
                 not settled
@@ -5325,11 +5341,11 @@ class WatcherEngine:
             if self._sent_count + 1 >= int(cfg.get("max_calls", 60)):
                 return {}
             self._sent_count += 1
-        self._add_usage_log(kwargs, "tts_repair")
+        uncount = self._add_usage_log(kwargs, "tts_repair")
         try:
             raw = self._llm.call_llm(**kwargs)
         except Exception:
-            self._uncount_failed_call()
+            uncount()
             return {}
         translated = _parse_tts_repair_list(raw, len(items))
         if not translated:
@@ -5744,7 +5760,7 @@ class WatcherEngine:
 
             if _accepts_param(self._llm.call_llm, "on_warning"):
                 call_kwargs["on_warning"] = self._emit_repeating_notice
-            self._add_usage_log(call_kwargs, str(job.get("trigger") or ""))
+            job["uncount"] = self._add_usage_log(call_kwargs, str(job.get("trigger") or ""))
 
             t_llm_start = job["ai_at"] = time.monotonic()
             # 늦게 와도 되는 것은 사용자가 말을 건 답뿐이에요. 화면 반응 · 대리 플레이는 늘 보통 값으로 바로 받아요.
@@ -6009,7 +6025,7 @@ class WatcherEngine:
             if job.get("ai_at") is not None:
                 self._note_reaction_time(job, job["ai_at"], failed=True)
                 if not job.get("got_lines"):
-                    self._uncount_failed_call()
+                    job["uncount"]()
             with self._lock:
                 paused_note = self._note_failure_locked(exc)
                 self._cooldown_until = max(

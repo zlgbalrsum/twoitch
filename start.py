@@ -638,6 +638,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args, lock)
     except OSError as exc:
+        if getattr(args, "started", False):
+            raise  # 잘 켜진 뒤에 난 오류예요.
         print(_explain_start_error(exc, args))
         return 1
     finally:
@@ -683,7 +685,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
             logs_dir=store.path.parent / "logs",
             docker=docker,
         )
-        started = True
+        started = args.started = True
         lock.publish_port(port)
         engine.suggest_window(list_windows())
         engine.attach_hotkeys(hotkeys)

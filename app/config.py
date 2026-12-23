@@ -22,7 +22,7 @@ import uuid
 
 from . import models
 from . import speed
-from .storage import atomic_write_bytes, atomic_write_json
+from .storage import atomic_write_bytes, atomic_write_json, replace_with_retry
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -1228,7 +1228,7 @@ class ConfigStore:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         kept = self._path.with_name(f"{self._path.name}.prev.{stamp}.bak")
         try:
-            os.replace(self._prev_path, kept)
+            replace_with_retry(self._prev_path, kept)
         except OSError:
             return ""
         return f" 바로 전 설정은 자료 폴더의 {kept.name} 에 있어요. 투위치를 끄고 이름을 {self._path.name} 으로 바꾸면 돌아와요."
@@ -1240,7 +1240,11 @@ class ConfigStore:
             try:
                 old = self._path.read_bytes()
             except OSError:
-                pass
+                # 앞 내용을 못 봤으면 지운 키가 사본에 남는지 알 수 없어, 사본을 치워요.
+                try:
+                    self._prev_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         atomic_write_json(self._path, payload)
         self._file_ok = True
         try:

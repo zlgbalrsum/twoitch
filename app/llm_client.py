@@ -464,15 +464,21 @@ def _openai_param_fix(detail: str, payload: dict[str, Any], param: str = "") -> 
 
 def _apply_openai_param_fixes(payload: dict[str, Any], fixes: Iterable[str]) -> dict[str, Any]:
     out = dict(payload)
+    fixes = list(fixes)
+    effort_done = False
     for fix in fixes:
         if fix == "use_max_completion_tokens" and "max_tokens" in out:
             out["max_completion_tokens"] = out.pop("max_tokens")
         elif fix == "use_max_tokens" and "max_completion_tokens" in out:
             out["max_tokens"] = out.pop("max_completion_tokens")
         elif fix.startswith("effort_"):
-            _, old, new = fix.split("_")
-            if out.get("reasoning_effort") == old:
-                out["reasoning_effort"] = new
+            if effort_done or "reasoning_effort" not in out:
+                continue
+            effort_done = True
+            # none → minimal → low 처럼 두 번 옮긴 기억은 끝까지 따라가요(순서와 상관없이, 돌고 돌지는 않게).
+            steps = dict(f.split("_")[1:] for f in fixes if f.startswith("effort_"))
+            for _ in steps:
+                out["reasoning_effort"] = steps.get(out.get("reasoning_effort"), out.get("reasoning_effort"))
         elif fix.startswith("drop_"):
             out.pop(fix[len("drop_") :], None)
     return out

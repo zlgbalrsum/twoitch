@@ -176,6 +176,16 @@ def _store_by_hash(dest_dir: Path, data: bytes, ext: str) -> str:
 _PICTURE_LOCK = threading.Lock()  # 올리기와 지우기가 엇갈려, 막 쓰기 시작한 파일을 지우지 않게 해요.
 
 
+def _free_or_same(path: Path, data: bytes) -> bool:
+    """이 이름에 저장해도 되는지. 비어 있거나 똑같은 파일이면 돼요. 폴더이거나 못 읽는 파일이면 비켜 가요."""
+    if not os.path.lexists(path):
+        return True
+    try:
+        return path.is_file() and not path.is_symlink() and path.read_bytes() == data
+    except OSError:
+        return False
+
+
 def _remove_unused_picture(folder: Path, filename: str, used: Iterable[str]) -> None:
     """설정에서 빠진 사진 · 스티커 파일을 지웁니다. 다른 곳에서 같은 그림을 쓰고 있으면 두어요."""
     name = str(filename or "")
@@ -1907,10 +1917,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             card_loader.load_card(tmp, source="upload")
             # 이름은 같고 내용이 다른 카드가 이미 있으면 덮어쓰지 않고 「이름 (2)」로 나란히 둬요.
             stem, n = dest.stem, 1
-            while dest.exists() and dest.read_bytes() != file_bytes:
-                n += 1
-                dest = dest_dir / f"{stem} ({n}){dest.suffix}"
-            replace_with_retry(tmp, dest)
+            with _PICTURE_LOCK:
+                while not _free_or_same(dest, file_bytes):
+                    n += 1
+                    dest = dest_dir / f"{stem} ({n}){dest.suffix}"
+                replace_with_retry(tmp, dest)
             tmp = None
         finally:
             if tmp is not None:
