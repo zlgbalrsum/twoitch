@@ -45,6 +45,7 @@ _SWP_NOACTIVATE = 0x0010
 _SWP_SHOWWINDOW = 0x0040
 _MIN_VISIBLE_OVERLAP_PX = 200
 _DPI_AWARE: bool = False
+_KEPT_HANDLERS: list[object] = []
 
 
 class _RECT(ctypes.Structure):
@@ -539,16 +540,15 @@ def _console_close_handler(cleanup: Callable[[], None]) -> Callable[[int], bool]
     return _handle
 
 
-def _watch_console_close(cleanup: Callable[[], None]) -> object | None:
-    """돌려준 값을 들고 있는 동안만 신호를 받아요."""
+def _watch_console_close(cleanup: Callable[[], None]) -> None:
     if os.name != "nt":
-        return None
+        return
     try:
         handler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(_console_close_handler(cleanup))
         ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(handler, True)
-        return handler
+        _KEPT_HANDLERS.append(handler)  # 지워지면 신호가 왔을 때 죽어요.
     except Exception:
-        return None
+        pass
 
 
 def _use_safe_console() -> None:
@@ -595,7 +595,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         on_f8=lambda: engine.capture_now(),
         on_f9=lambda: engine.set_paused(None),
     )
-    console_handler = _watch_console_close(docker.shutdown)  # 지우면 신호를 못 받으니 끝까지 들고 있어요.
+    _watch_console_close(docker.shutdown)
     server = None
     timer: threading.Timer | None = None
     stop_clamp = threading.Event()
@@ -648,7 +648,6 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         if server is not None:
             server.server_close()
         print("투위치를 종료했어요.")
-        del console_handler
     return 0
 
 
