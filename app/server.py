@@ -2065,6 +2065,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         )
 
 
+class NoFreePort(OSError):
+    """쓸 수 있는 포트를 하나도 못 찾았어요."""
+
+
 def create_server(
     config_store: ConfigStore,
     engine: WatcherEngine,
@@ -2094,4 +2098,4 @@ def create_server(
             return srv, port
         except OSError as exc:
             last_err = exc
-    raise OSError(f"포트 {start_port}~{end_port}을(를) 모두 사용할 수 없습니다.") from last_err
+    raise NoFreePort(f"포트 {start_port}~{end_port}을(를) 모두 사용할 수 없습니다.") from last_err

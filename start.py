@@ -10,6 +10,7 @@ import argparse
 from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,8 @@ from app.hotkeys import HotkeyManager
 from app.instance import InstanceLock
 from app.server import (
     DEFAULT_PORT,
+    MAX_PORT_SCAN,
+    NoFreePort,
     THEME_CHROME_PALETTE,
     build_chromium_theme_prefs,
     create_server,
@@ -602,6 +605,21 @@ def _open_running_instance(lock: InstanceLock, args: argparse.Namespace) -> int:
     return 0
 
 
+def _explain_start_error(exc: OSError, args: argparse.Namespace) -> str:
+    if isinstance(exc, NoFreePort):
+        return (
+            f"[켜지 못했어요] 내 PC 의 포트 {args.port}~{args.port + MAX_PORT_SCAN} 을 다른 프로그램이 모두 쓰고 있어요.\n"
+            "PC 를 다시 켜거나, 명령 창에서 run.bat --port 19000 처럼 다른 번호로 켜 주세요."
+        )
+    full = getattr(exc, "winerror", None) == 112 or exc.errno == errno.ENOSPC
+    todo = (
+        "디스크에 빈자리가 없어요. 자리를 비운 뒤 다시 켜 주세요."
+        if full
+        else "이 폴더가 읽기 전용이거나, 백신 · 동기화 프로그램이 막고 있거나, 같은 이름의 파일이 있는지 봐 주세요."
+    )
+    return f"[켜지 못했어요] 자료 폴더에 저장하지 못해요: {get_data_dir()}\n{todo}\n자세한 까닭: {exc}"
+
+
 def main(argv: list[str] | None = None) -> int:
     _use_safe_console()
     _enable_dpi_awareness()
@@ -611,6 +629,9 @@ def main(argv: list[str] | None = None) -> int:
         return _open_running_instance(lock, args)
     try:
         return _run(args, lock)
+    except OSError as exc:
+        print(_explain_start_error(exc, args))
+        return 1
     finally:
         lock.release()
 
@@ -623,6 +644,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         on_f8=lambda: engine.capture_now(),
         on_f9=lambda: engine.set_paused(None),
     )
+    started = False
     _watch_console_close(docker.shutdown)
     server = None
     timer: threading.Timer | None = None
@@ -635,6 +657,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
             logs_dir=store.path.parent / "logs",
             docker=docker,
         )
+        started = True
         lock.publish_port(port)
         engine.attach_hotkeys(hotkeys)
         url = f"http://127.0.0.1:{port}"
@@ -675,7 +698,8 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         engine.shutdown()
         if server is not None:
             server.server_close()
-        print("투위치를 종료했어요.")
+        if started:
+            print("투위치를 종료했어요.")
     return 0
 
 
