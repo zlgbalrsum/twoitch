@@ -19,7 +19,7 @@ import requests
 from . import llm_client
 from . import models as models_table
 from .config import is_local_url
-from .netutil import describe_http_error, describe_network_error, response_json, response_text
+from .netutil import AppSession, describe_http_error, describe_network_error, response_json, response_text
 from .storage import atomic_write_bytes
 
 _MAX_TTS_TEXT_CHARS = 500
@@ -55,6 +55,7 @@ _IN_FLIGHT: dict[str, dict[str, Any]] = {}
 _HTTP_LOCAL = threading.local()
 _ORIG_REQUESTS_GET = requests.get
 _ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_SESSION = requests.Session
 
 
 def get_effective_tts_speed(provider: Any, speed: Any) -> float:
@@ -87,7 +88,7 @@ def _get_http_session() -> requests.Session:
             sess.close()
         except Exception:
             pass
-    sess = factory()
+    sess = AppSession() if factory is _ORIG_REQUESTS_SESSION else factory()
     _HTTP_LOCAL.session = sess
     _HTTP_LOCAL.factory = factory
     return sess

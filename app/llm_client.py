@@ -20,6 +20,7 @@ from . import models as models_table
 from . import speed
 from .config import is_local_url
 from .netutil import (
+    AppSession,
     OUT_OF_CREDIT_MESSAGE,
     CancelledCall,
     call_cancellable,
@@ -468,7 +469,7 @@ def _get_http_session() -> requests.Session:
         return requests.Session()
     sess = getattr(_http_local, "session", None)
     if sess is None or not isinstance(sess, _ORIG_REQUESTS_SESSION):
-        sess = requests.Session()
+        sess = AppSession()
         mount_cancellable(sess)
         _http_local.session = sess
     return sess
