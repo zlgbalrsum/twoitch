@@ -24,6 +24,7 @@ from typing import Any
 from . import capture as default_capture
 from . import card_loader
 from . import llm_client as default_llm
+from . import models
 from . import pilot as pilot_mod
 from . import speed
 from . import tts as tts_mod
@@ -1338,7 +1339,7 @@ class WatcherEngine:
             _tts_active, tts_playing_eff, typing_active = self._client_wait_flags_locked(now)
             pilot_phase = self._compute_pilot_phase_locked(cfg, now)
             self._pilot_last_phase = pilot_phase
-            config_warning = str(getattr(self._store, "startup_warning", "") or "") or self._room_warning
+            config_warning = str(getattr(self._store, "startup_warning", "") or "") or self._room_warning or models.voice_ending(cfg)
             eff_mode_now = detected_watch_mode if detected_watch_mode in ("game", "video", "general") else ""
             ua_msg_cnt = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
             session_context_mismatch = bool(

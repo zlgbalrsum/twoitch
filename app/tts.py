@@ -335,7 +335,7 @@ def list_tts_models(
                 "provider": "openai_tts",
                 "source": "preset",
                 "models": [],
-                "warning": "OpenAI 읽어 주기 모델은 모두 끝났어요. 다른 음성 서비스를 골라 주세요.",
+                "warning": f"OpenAI 읽어 주기 모델은 모두 끝났어요. {models_table.VOICE_INSTEAD}로 바꿔 주세요.",
             }
         if not key and not is_local_url(base):
             return {
@@ -391,7 +391,7 @@ def list_tts_models(
                     "models": presets,
                     "warning": "조회된 모델이 없어 기본 목록을 표시해요.",
                 }
-            return {"ok": True, "provider": "openai_tts", "source": "remote", "models": combined, "warning": ""}
+            return {"ok": True, "provider": "openai_tts", "source": "remote", "models": combined, "warning": models_table.voice_ending({**cfg, "tts_enabled": True, "tts_provider": prov, "openai_tts_base_url": base})}
         except Exception as exc:
             return {
                 "ok": True,

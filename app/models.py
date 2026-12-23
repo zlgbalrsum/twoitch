@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import re
 from typing import Any
 import urllib.parse
@@ -33,6 +34,27 @@ def openai_tts_models(day: str | None = None) -> list[dict[str, str]]:
 
 def is_official_openai(base_url: Any) -> bool:
     return urllib.parse.urlsplit(str(base_url or "https://api.openai.com")).hostname == "api.openai.com"
+
+
+VOICE_INSTEAD = "ElevenLabs · VOICEVOX · 브라우저 목소리"
+_VOICE_NOTICE_DAYS = 30
+
+
+def voice_ending(cfg: dict[str, Any], day: str | None = None) -> str:
+    """쓰고 있는 OpenAI 목소리가 끝났거나 곧 끝나면 알릴 말을 돌려줍니다. 아니면 빈 글."""
+    if not cfg.get("tts_enabled") or cfg.get("tts_provider") != "openai_tts" or not is_official_openai(cfg.get("openai_tts_base_url")):
+        return ""
+    name = str(cfg.get("openai_tts_model") or OPENAI_TTS)
+    row = next((r for r in _VOICE_ROWS if r["id"] == name), None)
+    if row is None or not row.get("ends"):
+        return ""
+    ends = str(row["ends"])
+    today = date.fromisoformat(day) if day else date.today()
+    if today >= date.fromisoformat(ends):
+        return f"음성 모델 「{name}」은 {ends} 에 끝났어요. {VOICE_INSTEAD}로 바꿔 주세요."
+    if today + timedelta(days=_VOICE_NOTICE_DAYS) >= date.fromisoformat(ends):
+        return f"음성 모델 「{name}」이 {ends} 에 끝나요. 그 전에 {VOICE_INSTEAD}로 바꿔 주세요."
+    return ""
 
 
 def _is_official_chat(provider: str, cfg: dict[str, Any]) -> bool:
