@@ -557,11 +557,11 @@ def _loads(raw: str) -> Any:
 
 
 _JSON_STR = r'"(?:[^"\\]|\\.)*"'
-_MISSING_TEXT_KEY_RE = re.compile(rf'("speaker"\s*:\s*{_JSON_STR}\s*,\s*)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
+_MISSING_TEXT_KEY_RE = re.compile(rf'(\{{\s*(?:"(?:speaker|tts)"\s*:\s*{_JSON_STR}\s*,\s*)+)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
 
 
 def _restore_text_key(raw: str) -> str:
-    """{"speaker":"이름","대사"} 처럼 "text" 이름표만 빠진 답을 되살립니다. 올바른 JSON 에는 없는 꼴이라 멀쩡한 답은 그대로예요."""
+    """{"speaker":"이름","대사"} · {"speaker":"이름","tts":"소리","대사"} 처럼 "text" 이름표만 빠진 답을 되살립니다. 올바른 JSON 에는 없는 꼴이라 멀쩡한 답은 그대로예요."""
     return _MISSING_TEXT_KEY_RE.sub(r'\1"text":', raw)
 
 
@@ -697,7 +697,7 @@ class IncrementalMessageExtractor:
         self._obj_text_dirty = False
         self._obj_last_emitted_text = ""
         self._obj_last_emitted_speaker = ""
-        self._obj_key_may_be_text = False  # speaker 바로 뒤 이름표 자리 — "text" 가 빠지면 대사가 여기 와요
+        self._obj_key_may_be_text = False  # speaker · tts 바로 뒤 이름표 자리 — "text" 가 빠지면 대사가 여기 와요
 
     def _flush_text_delta(self) -> None:
         if self._on_text_delta is None or not self._obj_text_dirty:
@@ -920,7 +920,7 @@ class IncrementalMessageExtractor:
                             if self._obj_key_may_be_text and self._obj_last_key:
                                 self._start_text(self._obj_last_key)
                                 self._flush_text_delta()
-                            self._obj_key_may_be_text = self._obj_last_key == "speaker"
+                            self._obj_key_may_be_text = self._obj_last_key in ("speaker", "tts") and not self._obj_text_decoded
                             self._obj_expect_key = True
                             self._obj_after_colon = False
                             self._obj_last_key = ""
