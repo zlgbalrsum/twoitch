@@ -1870,6 +1870,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         try:
             atomic_write_bytes(tmp, file_bytes)
             card_loader.load_card(tmp, source="upload")
+            # 이름은 같고 내용이 다른 카드가 이미 있으면 덮어쓰지 않고 「이름 (2)」로 나란히 둬요.
+            stem, n = dest.stem, 1
+            while dest.exists() and dest.read_bytes() != file_bytes:
+                n += 1
+                dest = dest_dir / f"{stem} ({n}){dest.suffix}"
             replace_with_retry(tmp, dest)
             tmp = None
         finally:
