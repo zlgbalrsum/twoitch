@@ -462,6 +462,7 @@ def _decode_image_base64(raw: Any) -> bytes:
 class GameBuddyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"
+    request_queue_size = 64
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -586,6 +587,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 drained += len(chunk)
         except OSError:
             pass
+
+    def end_headers(self) -> None:
+        # 다른 사이트가 투위치 화면을 액자(iframe)로 겹쳐 놓고 대신 누르게 하지 못하게 해요.
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        super().end_headers()
 
     def _send_bytes(
         self,
