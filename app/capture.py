@@ -182,7 +182,7 @@ def _is_window_fully_occluded(u: Any, hwnd: int, left: int, top: int, right: int
 
 
 def _get_thread_mss() -> Any:
-    factory = mss.mss
+    factory = getattr(mss, "MSS", None) or mss.mss  # mss.mss 는 없어질 이름이에요.
     sct = getattr(_thread_local, "sct", None)
     if sct is not None and getattr(_thread_local, "sct_factory", None) is factory:
         return sct
