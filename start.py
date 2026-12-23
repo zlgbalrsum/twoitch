@@ -699,6 +699,8 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         if server is not None:
             server.server_close()
         if started:
+            if engine.spent_text():
+                print(engine.spent_text())
             print("투위치를 종료했어요.")
     return 0
 

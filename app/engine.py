@@ -23,6 +23,7 @@ from typing import Any
 
 from . import capture as default_capture
 from . import card_loader
+from . import cost
 from . import llm_client as default_llm
 from . import models
 from . import pilot as pilot_mod
@@ -646,6 +647,7 @@ class WatcherEngine:
         self._last_diff: float = 0.0
         self._cooldown_until: float = 0.0
         self._sent_count: int = 0
+        self._spent: dict[str, Any] = {"calls": 0, "priced": 0, "usd": 0.0}  # 켠 뒤로 부른 횟수와 어림값
         self._hotkeys: dict[str, bool] = {"f8": False, "f9": False}
         self._hotkeys_manager: Any = None
         self._hotkeys_held = False
@@ -1375,6 +1377,7 @@ class WatcherEngine:
                 "session_source_mode": self._session_source_mode,
                 "session_author_note": self._session_author_note,
                 "sent_count": self._sent_count,
+                "spent": {**self._spent, "usd": round(self._spent["usd"], 6), "text": self.spent_text()},
                 "max_calls": int(cfg["max_calls"]),
                 "hotkeys": dict(self._hotkeys),
                 "hotkeys_wanted": self._hotkeys_wanted(),
@@ -1611,7 +1614,7 @@ class WatcherEngine:
             if at_limit:
                 self._warned_limit = True
         if at_limit:
-            self.emit_notice(_LIMIT_MESSAGE, "warn")
+            self.emit_notice(self._limit_words(), "warn")
         self.broadcast_state()
         return self.get_state()
 
@@ -1661,6 +1664,20 @@ class WatcherEngine:
         """이미 보냈거나 보내려고 줄 서 있는 요청까지 더해 호출 한도에 닿았는지 봅니다."""
         waiting = self._job_queue.qsize() + (1 if self._in_job else 0)
         return self._sent_count + waiting >= int(cfg.get("max_calls", 60))
+
+    def spent_text(self) -> str:
+        """켠 뒤로 AI 를 부른 횟수와 어림값 한 줄. 한 번도 안 불렀으면 빈 글."""
+        with self._lock:
+            calls, priced, usd = self._spent["calls"], self._spent["priced"], self._spent["usd"]
+        if not calls:
+            return ""
+        if not priced:
+            return f"켠 뒤로 AI 를 {calls}번 불렀고, 값은 알 수 없는 연결이에요."
+        known = "" if priced == calls else f"값을 아는 {priced}번에 "
+        return f"켠 뒤로 AI 를 {calls}번 불렀고, {known}약 ${usd:.4f} 썼어요(음성은 빼고 셈한 어림값)."
+
+    def _limit_words(self) -> str:
+        return f"{_LIMIT_MESSAGE} {self.spent_text()}".rstrip()
 
     def _note_failure_locked(self, exc: Exception) -> str:
         """연달아 실패하면 감시를 일시정지하고, 멈췄으면 알릴 말을 돌려줍니다."""
@@ -2042,7 +2059,7 @@ class WatcherEngine:
             return {"ok": False, "status": 400, "error": msg}
         with self._lock:
             if self._limit_reached_locked(cfg):
-                return {"ok": False, "status": 400, "error": _LIMIT_MESSAGE}
+                return {"ok": False, "status": 400, "error": self._limit_words()}
         removed_msgs: list[dict[str, Any]] = []
         removed_ids: list[Any] = []
         cancelled_deferred: dict[str, Any] | None = None
@@ -2494,8 +2511,8 @@ class WatcherEngine:
         with self._lock:
             if self._limit_reached_locked(cfg):
                 if manual:
-                    self.emit_notice(_LIMIT_MESSAGE, "warn")
-                return {"ok": True, "accepted": False, "reason": _LIMIT_MESSAGE, "state": self.get_state()}
+                    self.emit_notice(self._limit_words(), "warn")
+                return {"ok": True, "accepted": False, "reason": self._limit_words(), "state": self.get_state()}
             if self._memory_summarizing:
                 msg = "이미 대화를 요약 중이에요."
                 if manual:
@@ -2552,7 +2569,7 @@ class WatcherEngine:
                 ]
                 if self._sent_count >= int(cfg.get("max_calls", 60)):
                     if manual:
-                        self.emit_notice(_LIMIT_MESSAGE, "warn")
+                        self.emit_notice(self._limit_words(), "warn")
                     return
                 self._sent_count += 1
                 existing_mem = self._memory_summary
@@ -2708,7 +2725,7 @@ class WatcherEngine:
             self.emit_notice("감시할 게임 창을 먼저 선택해 주세요.", "warn")
             return {"ok": True, "accepted": False, "reason": "감시할 게임 창을 먼저 선택해 주세요.", "state": self.get_state()}
         with self._lock:
-            refused = self._screen_off_reason_locked() or (_LIMIT_MESSAGE if self._limit_reached_locked(cfg) else "")
+            refused = self._screen_off_reason_locked() or (self._limit_words() if self._limit_reached_locked(cfg) else "")
         if refused:
             self.emit_notice(refused, "warn")
             return {"ok": True, "accepted": False, "reason": refused, "state": self.get_state()}
@@ -2781,7 +2798,7 @@ class WatcherEngine:
         asked_screen = attach_screen
         with self._lock:
             if self._limit_reached_locked(cfg):
-                return {"ok": False, "accepted": False, "error": _LIMIT_MESSAGE, "reason": _LIMIT_MESSAGE}
+                return {"ok": False, "accepted": False, "error": self._limit_words(), "reason": self._limit_words()}
             attach_screen = asked_screen and not self._screen_off_reason_locked()
             hwnd = self._target_hwnd
             pilot_hwnd = int(self._target_hwnd or self._pilot_hwnd or 0)
@@ -3430,7 +3447,18 @@ class WatcherEngine:
         cfg = call_kwargs["cfg"]
         field = {"gemini_native": "gemini_model", "vertex_sa": "vertex_model"}.get(str(cfg.get("provider") or ""), "openai_model")
 
+        with self._lock:
+            self._spent["calls"] += 1
+        first = True
+
         def _on_usage(usage: dict[str, Any]) -> None:
+            nonlocal first
+            usd = cost.usd(speed.connection(cfg), str(cfg.get(field) or ""), usage)
+            if usd is not None:
+                with self._lock:
+                    self._spent["usd"] += usd
+                    self._spent["priced"] += int(first)
+                first = False
             self._append_log_line(
                 "usage.jsonl",
                 {
@@ -5090,7 +5118,7 @@ class WatcherEngine:
                     self._pending = False
                     if not self._warned_limit:
                         self._warned_limit = True
-                        notice_to_emit = ("설정한 최대 호출 횟수에 도달해 자동 감시를 멈췄어요. 초기화 버튼으로 계속할 수 있어요.", "warn")
+                        notice_to_emit = (f"설정한 최대 호출 횟수에 도달해 자동 감시를 멈췄어요. 초기화 버튼으로 계속할 수 있어요. {self.spent_text()}".rstrip(), "warn")
                 elif is_blank:
                     self._pending = False
                 else:
@@ -5302,7 +5330,7 @@ class WatcherEngine:
                         self._detach_screen_locked(job)
                 if self._sent_count >= int(cfg.get("max_calls", 60)):
                     # 한도가 하나 남았을 때 거의 동시에 들어온 요청은 앞의 것만 보내요.
-                    self.emit_notice(_LIMIT_MESSAGE, "warn")
+                    self.emit_notice(self._limit_words(), "warn")
                     return
                 self._busy = True
                 self._in_job = True
