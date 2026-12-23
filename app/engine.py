@@ -641,6 +641,7 @@ class WatcherEngine:
         self._status = "idle"
         self._status_text = "대기 중"
         self._target_hwnd: int = 0
+        self._suggested_hwnd: int | None = None  # 지난번 게임 창. 고르는 칸에만 미리 보이고, 화면은 읽지 않아요.
         self._target_title: str = ""
         self._proc_name_cache_hwnd: int = 0
         self._proc_name_cache_val: str = ""
@@ -1371,7 +1372,7 @@ class WatcherEngine:
                 "speed_waiting": {k: w.public() for k, w in self._speed_waiting.items() if not w.opened},
                 "status": self._status,
                 "status_text": self._status_text,
-                "target_hwnd": self._target_hwnd,
+                "target_hwnd": self._target_hwnd or self._suggested_hwnd or 0,
                 "target_title": self._target_title,
                 "watch_mode": watch_mode_cfg,
                 "detected_watch_mode": detected_watch_mode,
@@ -1571,6 +1572,32 @@ class WatcherEngine:
             if self._running and self._target_hwnd and self._target_hwnd != hwnd:
                 raise ValueError("감시 중인 창과 다른 창이에요. 감시를 멈춘 뒤 다시 시작해 주세요.")
 
+    def suggest_window(self, windows: list[dict[str, Any]]) -> None:
+        """켠 뒤 처음 창 목록을 볼 때, 지난번에 본 프로그램의 창이 딱 하나면 미리 골라 둡니다. 감시는 사용자가 켜야 시작해요."""
+        with self._lock:
+            if self._suggested_hwnd is not None or self._target_hwnd:
+                return
+            self._suggested_hwnd = 0  # 고르는 도중에 바꾸지 않게 한 번만 봐요.
+        want = str(self._store.get_config().get("last_process") or "")
+        getter = getattr(self._capture, "get_window_process_name", None)
+        if not want or not callable(getter):
+            return
+        try:
+            same = [int(w["hwnd"]) for w in windows if _normalize_process_name(str(getter(int(w["hwnd"])) or "")) == want]
+        except Exception:
+            return
+        if len(same) == 1:
+            with self._lock:
+                self._suggested_hwnd = same[0]
+            self.broadcast_state()
+
+    def _remember_process(self, name: str) -> None:
+        if name and name != self._store.get_config().get("last_process"):
+            try:
+                self._store.update({"last_process": name})
+            except (OSError, ValueError):
+                pass  # 다음에 직접 고르면 돼요.
+
     def start(self, hwnd: int, title: str | None = None) -> dict[str, Any]:
         h_int = int(hwnd)
         if not h_int:
@@ -1583,6 +1610,7 @@ class WatcherEngine:
             fetched_title = ""
         resolved_title = fetched_title or (title or "").strip()
         proc_name = self._get_process_name_cached(h_int, force=True)
+        self._remember_process(proc_name)
         cfg = self._store.get_config()
         with self._lock:
             if (self._target_hwnd and self._target_hwnd != h_int) or (self._pilot_hwnd and self._pilot_hwnd != h_int):

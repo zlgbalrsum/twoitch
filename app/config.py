@@ -101,6 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cards_dir": "",
     "api_profiles": [],
     "active_profile_id": "",
+    "last_process": "",  # 지난번에 본 프로그램의 파일 이름. 다음에 켤 때 그 창을 미리 골라 둬요.
     "persona_name": "",
     "persona_desc": "",
     "author_note": "",
@@ -286,6 +287,7 @@ _EXPORT_EXCLUDE_KEYS: frozenset[str] = frozenset(
         "api_profiles",
         "active_profile_id",
         "active_session_id",
+        "last_process",
         "card_path",
         "cards_dir",
         "st_dir",
@@ -922,6 +924,8 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["cards_dir"] = raw["cards_dir"].strip()[:1024]
     if isinstance(raw.get("active_profile_id"), str):
         cfg["active_profile_id"] = raw["active_profile_id"].strip()[:64]
+    if isinstance(raw.get("last_process"), str):
+        cfg["last_process"] = raw["last_process"].strip()[:120]
     if isinstance(raw.get("persona_name"), str):
         cfg["persona_name"] = raw["persona_name"].strip()[:32]
     if isinstance(raw.get("persona_desc"), str):
