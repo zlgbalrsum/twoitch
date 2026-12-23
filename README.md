@@ -275,6 +275,6 @@
 
 ## 라이선스
 
-이 프로젝트는 MIT 라이선스([LICENSE](LICENSE))를 따릅니다.
+깡통 안에서만 써 줘! 깡통 안에서는 수정 · 공유 자유, 언급해 주면 나깡이 기뻐함! 자세한 조건은 [LICENSE](LICENSE)에 있습니다.
 
 화면 글꼴 **Freesentation**은 SIL Open Font License 1.1을 따르며, `web/style.css`에 필요한 글자만 넣어 함께 배포합니다. 라이선스 전문은 [licenses/Freesentation-OFL.txt](licenses/Freesentation-OFL.txt)에 있고, 글꼴 공식 저장소([Freesentation/freesentation](https://github.com/Freesentation/freesentation))의 `OFL license.txt`를 그대로 옮겼습니다.
