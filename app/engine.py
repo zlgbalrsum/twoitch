@@ -4580,7 +4580,7 @@ class WatcherEngine:
         needs_gate = (
             _call_has_destructive_keyword(action, strict=confirm_choices)
             or action["type"] == "ask_user"
-            or (confirm_choices and bool(action.get("needs_confirm")))
+            or bool(action.get("needs_confirm"))
         )
         if needs_gate:
             with self._lock:
