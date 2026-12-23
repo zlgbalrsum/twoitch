@@ -1335,8 +1335,9 @@ details[open] > .sub-summary::after {
   background: var(--panel2);
 }
 
+/* 고대비 화면은 투명한 테도 칠하니 바깥 단추의 테는 아예 없애요 */
 .scroll-bottom-btn:focus-visible {
-  outline-color: transparent;
+  outline: none;
 }
 
 .scroll-bottom-btn:focus-visible .scroll-bottom-face {
@@ -1503,6 +1504,11 @@ html[data-chat-style="stream"] .msg-grouped .msg-head {
 
   html[data-chat-style="stream"] .msg-head {
     margin-right: 0;
+  }
+
+  /* 내 글의 도구도 캐릭터 글처럼 오른쪽 끝 한 줄에 맞춰요 */
+  html[data-chat-style="stream"] .msg-user .msg-tools {
+    margin-left: auto;
   }
 }
 
@@ -1859,7 +1865,7 @@ html[data-chat-style="stream"] .msg-system {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--ds-space-sm);
+  gap: max(var(--ds-space-sm), 2 * var(--ds-lining));   /* 손가락 화면에서는 위아래 안감이 서로 겹치지 않을 만큼 벌려요 */
   width: min(360px, calc(100vw - 24px));
   pointer-events: none;
 }
@@ -1875,8 +1881,8 @@ html[data-chat-style="stream"] .msg-system {
   align-items: flex-start;
   gap: var(--ds-space-sm);
   max-width: 100%;
-  min-height: 24px;
-  padding: 3px var(--ds-space-md);
+  min-height: calc(24px + 2 * var(--ds-lining));
+  padding: calc(3px + var(--ds-lining)) var(--ds-space-md);
   border: var(--tw-win-line);
   border-radius: var(--ds-radius-card);
   background: var(--panel);
@@ -1889,11 +1895,13 @@ html[data-chat-style="stream"] .msg-system {
   pointer-events: auto;
 }
 
-/* 안감: 보이는 높이는 그대로 두고 손가락 화면에서만 44 까지 눌려요 */
-.toast::after {
-  content: "";
-  position: absolute;
-  inset: calc(-1 * (var(--ds-lining) * 2 + var(--ds-frame-line))) 0;
+/* 안감: 손가락 화면에서만 알림 사이의 절반까지 뻗어 44 가 돼요. 마우스 화면은 보이는 만큼만 눌려요 */
+@media not ((hover: hover) and (pointer: fine)) {
+  .toast::after {
+    content: "";
+    position: absolute;
+    inset: calc(-1 * (var(--ds-lining) + var(--ds-frame-line))) 0;
+  }
 }
 
 /* 종류는 앞의 선 아이콘 하나로만 알려요. 면이나 테두리를 색으로 칠하지 않아요. */
