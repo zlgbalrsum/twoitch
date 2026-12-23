@@ -28,26 +28,27 @@ _TEXT_SETTINGS = (
 )  # fmt: skip
 # 다른 계정 이름까지 가려요. 이름에 빈칸이 있으면 다음 \ 앞까지가 이름이에요. \\NAS\Users 와 /c/Users 도 봐요.
 _USER_PATH_RE = re.compile(
-    r"(?:\b[A-Z]:|\\\\[^\\/\s]+|/(?:mnt/)?[a-z](?=/))[\\/]+(?:Users|사용자|Documents and Settings)[\\/]+"
-    r"(?:[^\\/\"'\n:*?<>|]{1,64}(?=[\\/])|[^\\/\s\"']+)",
+    r"(?:\b[A-Z]:|\\\\[^\\/\s]+(?:\\[^\\/\s]+){0,3}?|/(?:mnt/)?[a-z](?=/))[\\/]+(?:Users|사용자|Documents and Settings)([\\/])[\\/]*"
+    r"(?:[^\\/\"'\n:*?<>|]{1,64}(?=\1)|[^\\/\s\"']+)",
     re.IGNORECASE,
 )
 # 저장한 키가 아니어도 키 · 토큰 꼴이면 가려요(중계 서버가 오류 글에 제 키를 적어 보내기도 해요).
 # 한 글자씩 대괄호로 싼 것은 배포 묶음 검사가 이 줄을 진짜 키로 보지 않게 하려는 거예요.
-_KEY_SHAPE_RE = re.compile(r"\b(?:[s]k[-_]|[A]Iza|[y]a29\.|[e]yJ|[g]h[pousr]_|[g]ithub_pat_|[x]ai-|[g]s[k]_)[\w.-]{8,}")
+_KEY_SHAPE_RE = re.compile(r"\b(?:[s]k[-_]|[A]Iza|[y]a29\.|[e]yJ|[g]h[pousr]_|[g]ithub_pat_|[x]ai-(?!grok)|[h]f_|[A]KIA|[g]s[k]_)[\w.-]{8,}")
 _KEY_NAMED_RE = re.compile(
-    r"((?:api[_-]?key|access[_-]?token|private_key(?:_id)?|secret|password|token)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,)]{6,}", re.IGNORECASE
+    r"((?:api[ _-]?key|access[_-]?token|private_key(?:_id)?|secret|password|token)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,)]{6,}|(\bBasic\s+)[\w+/=]{6,}", re.IGNORECASE
 )
 _MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # 주소는 널리 쓰는 AI 회사 것만 남겨요. 중계 서버 이름과 길은 그 사람만의 주소예요.
 _URL_RE = re.compile(r"\b(?:https?|wss?)://[^\s\"'<>」)]+", re.IGNORECASE)
-_HOST_RE = re.compile(r"(\bhost=)[\"']?[^\s\"',)]+[\"']?", re.IGNORECASE)
-_URL_TAIL_RE = re.compile(r"(\bwith url: )\S+", re.IGNORECASE)
+_HOST_RE = re.compile(r"(host(?:name)?(?:=| (?=['\"])))[\"']?[^\s\"',)]+[\"']?", re.IGNORECASE)
+_URL_TAIL_RE = re.compile(r"(\bwith url: )[^\s(]\S*", re.IGNORECASE)
 _KNOWN_HOSTS = ("api.openai.com", "googleapis.com", "elevenlabs.io", "github.com", "127.0.0.1", "localhost")
 _SAID_RE = re.compile(r"(답하지 않겠다고 했어요):.*", re.DOTALL)  # 거절하는 말에는 화면이나 대사 이야기가 섞여요.
 
 
 def _known(host: str) -> bool:
+    host = host.lower().partition(":")[0]
     return any(host == h or host.endswith("." + h) for h in _KNOWN_HOSTS)
 
 
@@ -68,11 +69,11 @@ def scrub(text: str) -> str:
     """기록에 남길 글에서 키 모양 · 주소 · 메일 · 사용자 폴더 이름 · AI 가 한 말을 뺍니다."""
     out = _SAID_RE.sub(r"\1", redact(text))
     out = _URL_TAIL_RE.sub(r"\1(주소)", _HOST_RE.sub(_hide_host, _URL_RE.sub(_hide_url, out)))
-    out = _KEY_NAMED_RE.sub(r"\1[REDACTED]", _KEY_SHAPE_RE.sub("[REDACTED]", out))
+    out = _KEY_NAMED_RE.sub(lambda m: f"{m[1] or m[2]}[REDACTED]", _KEY_SHAPE_RE.sub("[REDACTED]", out))
     out = _MAIL_RE.sub("(메일 주소)", out)
     home = str(Path.home())
     for form in (home.replace("\\", "\\\\"), home, home.replace("\\", "/")):
-        out = out.replace(form, "(내 폴더)")
+        out = re.sub(re.escape(form), "(내 폴더)", out, flags=re.IGNORECASE)
     return _USER_PATH_RE.sub("(내 폴더)", out)
 
 

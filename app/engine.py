@@ -5188,8 +5188,8 @@ class WatcherEngine:
             cooldown_left = max(0.0, self._cooldown_until - now)
             if not self._pending:
                 self._pending_since = None
-            elif self._pending_since is None:
-                self._pending_since = now
+            elif self._pending_since is None or is_blank:
+                self._pending_since = now  # 로딩 · 암전은 기다린 시간으로 치지 않아요.
             need_still = float(cfg["stability_sec"])
             if self._hurry_until is not None:
                 need_still = max(need_still, min(1.0, self._poll_interval))  # 자주 살필 때도 적어도 앞의 1초와는 견줘요.

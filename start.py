@@ -8,6 +8,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 from collections.abc import Callable
+import contextlib
 import ctypes
 from ctypes import wintypes
 import errno
@@ -687,7 +688,8 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         )
         started = args.started = True
         lock.publish_port(port)
-        engine.suggest_window(list_windows())
+        with contextlib.suppress(OSError):  # 창을 못 골라도 켜지는 데는 지장이 없어요.
+            engine.suggest_window(list_windows())
         engine.attach_hotkeys(hotkeys)
         threading.Thread(target=_tell_new_version, args=(store, engine, stop_clamp), name="new-version", daemon=True).start()
         url = f"http://127.0.0.1:{port}"

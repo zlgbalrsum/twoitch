@@ -555,7 +555,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "허용되지 않은 Host 헤더입니다."}, status=HTTPStatus.FORBIDDEN)
             return False
         sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sfs == "cross-site":
+        # 같은 PC 의 다른 포트 페이지(same-site)가 게임 화면이나 대화를 열어 가지 못하게 해요. 주소를 눌러 여는 것은 돼요.
+        if sfs == "cross-site" or (sfs == "same-site" and self.path.startswith("/api/")):
             self._send_json({"ok": False, "error": "교차 출처(cross-site) 요청은 허용되지 않습니다."}, status=HTTPStatus.FORBIDDEN)
             return False
         return True
@@ -635,8 +636,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         early_close = (
             getattr(self, "command", "") == "POST"
-            and not getattr(self, "_body_consumed", False)
-            and int(status) in (400, 403, 411, 413)
+            and not getattr(self, "_body_consumed", False)  # 안 읽은 본문이 같은 연결의 다음 요청으로 읽히지 않게 닫아요.
         )
         if early_close:
             self.close_connection = True
