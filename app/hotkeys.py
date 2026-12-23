@@ -161,18 +161,17 @@ class HotkeyManager:
                         continue
                     self._last_fire[hid] = now
                     try:
-                        if hid == HOTKEY_ID_F8 and self._on_f8 is not None:
-                            cb = self._on_f8
+                        # 부른 일이 단축키를 놓을(stop) 수도 있어, 이 고리 밖에서 불러요.
+                        cb = {HOTKEY_ID_F8: self._on_f8, HOTKEY_ID_F9: self._on_f9}.get(hid)
+                        if cb is not None:
 
-                            def _run_f8(fn: Callable[[], None] = cb) -> None:
+                            def _run_callback(fn: Callable[[], None] = cb) -> None:
                                 try:
                                     fn()
                                 except Exception:
                                     pass
 
-                            threading.Thread(target=_run_f8, name="hotkey-f8", daemon=True).start()
-                        elif hid == HOTKEY_ID_F9 and self._on_f9 is not None:
-                            self._on_f9()
+                            threading.Thread(target=_run_callback, name=f"hotkey-{hid}", daemon=True).start()
                     except Exception:
                         pass
         except Exception:

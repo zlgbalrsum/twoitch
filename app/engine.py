@@ -643,6 +643,10 @@ class WatcherEngine:
         self._cooldown_until: float = 0.0
         self._sent_count: int = 0
         self._hotkeys: dict[str, bool] = {"f8": False, "f9": False}
+        self._hotkeys_manager: Any = None
+        self._hotkeys_held = False
+        self._hotkeys_lock = threading.RLock()
+        self._job_pilot = False  # 지금 하는 일이 대리 플레이인지
 
         self._prev_sig: Any = None
         self._last_sent_sig: Any = None
@@ -955,6 +959,42 @@ class WatcherEngine:
         with self._lock:
             self._port = int(port)
 
+    def attach_hotkeys(self, manager: Any) -> None:
+        """전역 단축키를 맡깁니다. 감시나 대리 플레이를 하는 동안만 잡고, 끝나면 다른 프로그램에 돌려줘요."""
+        with self._hotkeys_lock:
+            self._hotkeys_manager = manager
+
+    def _sync_hotkeys(self) -> None:
+        with self._hotkeys_lock:
+            manager = self._hotkeys_manager
+            with self._lock:
+                wanted = self._hotkeys_wanted_locked()
+                if manager is None or wanted == self._hotkeys_held:
+                    return
+                self._hotkeys_held = wanted
+            if wanted:
+                status = manager.start()
+            else:
+                manager.stop()
+                status = {}
+            self.set_hotkeys_status(status)
+        taken = [k.upper() for k in ("f8", "f9") if wanted and not status.get(k)]
+        if taken:
+            self._emit_repeating_notice(
+                f"{' · '.join(taken)} 단축키를 다른 프로그램이 쓰고 있어요. 투위치 창을 누른 뒤에 쓰거나 화면 단추를 써 주세요.", "warn"
+            )
+
+    def _hotkeys_wanted_locked(self) -> bool:
+        return not self._shutdown_event.is_set() and bool(
+            self._running
+            or self._pilot_auto_running
+            or self._pilot_resume_auto_after_pending
+            or self._pilot_pipeline_active
+            or self._pilot_pending_action is not None
+            or self._pilot_deferred_action is not None
+            or (self._busy and self._job_pilot)
+        )
+
     def set_hotkeys_status(self, status: dict[str, bool]) -> None:
         with self._lock:
             self._hotkeys = {"f8": bool(status.get("f8")), "f9": bool(status.get("f9"))}
@@ -1161,6 +1201,7 @@ class WatcherEngine:
         items.extend(kept)
 
     def broadcast_state(self) -> None:
+        self._sync_hotkeys()
         state = self.get_state()
         self._last_sent_state = state
         self._broadcast("state", state)
@@ -1183,6 +1224,7 @@ class WatcherEngine:
 
     def _broadcast_state_if_changed(self) -> None:
         """감시 폴링용: 화면도 상태도 그대로면 전체 상태(대화방 목록 포함)를 다시 보내지 않습니다."""
+        self._sync_hotkeys()
         state = self.get_state()
         if state == self._last_sent_state:
             return
@@ -1305,6 +1347,7 @@ class WatcherEngine:
                 "sent_count": self._sent_count,
                 "max_calls": int(cfg["max_calls"]),
                 "hotkeys": dict(self._hotkeys),
+                "hotkeys_wanted": self._hotkeys_wanted_locked(),
                 "card": card_summary,
                 "port": self._port,
                 "active_session_id": self._active_session_id,
@@ -5210,6 +5253,7 @@ class WatcherEngine:
                 start_cancel_epoch = job_cancel_epoch if job_cancel_epoch is not None else self._gen_cancel_epoch
                 job_img = job.get("image_jpeg")
                 self._job_screen = bool(job_img)
+                self._job_pilot = is_pilot
                 if isinstance(job_img, (bytes, bytearray)) and job_img:
                     self._latest_send_jpeg = bytes(job_img)
                 job_session_author_note = self._session_author_note

@@ -121,6 +121,8 @@ def _check_tts(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def _check_hotkeys(state: dict[str, Any]) -> dict[str, str]:
+    if not state.get("hotkeys_wanted"):
+        return _check("hotkeys", "단축키", "ok", "감시나 대리 플레이를 시작하면 F8 · F9 를 잡아요.")
     dead = [k.upper() for k, on in (state.get("hotkeys") or {}).items() if not on]
     if dead:
         return _check("hotkeys", "단축키", "warn", f"{', '.join(dead)} 단축키를 쓸 수 없어요.", "다른 프로그램이 같은 키를 쓰고 있을 수 있어요.")

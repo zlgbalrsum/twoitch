@@ -583,11 +583,10 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
             docker=docker,
         )
         lock.publish_port(port)
-        hk_status = hotkeys.start()
-        engine.set_hotkeys_status(hk_status)
+        engine.attach_hotkeys(hotkeys)
         url = f"http://127.0.0.1:{port}"
         print(f"투위치 서버를 시작했어요: {url}")
-        print(f"전역 단축키 — F8(즉시 반응): {'사용 가능' if hk_status['f8'] else '등록 안 됨'} / F9(일시정지): {'사용 가능' if hk_status['f9'] else '등록 안 됨'}")
+        print("전역 단축키 — F8(즉시 반응) · F9(일시정지)는 감시나 대리 플레이를 하는 동안만 써요.")
         print("종료하려면 이 창에서 Ctrl+C를 누르세요.")
         if not args.no_browser:
 
@@ -617,6 +616,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
             docker.shutdown()
         except Exception:
             pass
+        engine.attach_hotkeys(None)
         hotkeys.stop()
         engine.stop()
         engine.shutdown()
