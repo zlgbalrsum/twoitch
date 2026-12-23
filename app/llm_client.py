@@ -2515,9 +2515,11 @@ def call_llm(
     _note_usage(data)
 
     try:
-        if provider in ("gemini_native", "vertex_sa"):
-            return _finish(_extract_gemini_text(data))
-        return _finish(_extract_openai_text(data))
+        text = _finish(_extract_gemini_text(data) if provider in ("gemini_native", "vertex_sa") else _extract_openai_text(data))
+        first = next(iter(data.get("choices") or data.get("candidates") or []), None)
+        if isinstance(first, dict) and str(first.get("finish_reason") or first.get("finishReason") or "") in ("length", "MAX_TOKENS"):
+            _warn(_TRUNCATED_MSG)
+        return text
     except LLMError as exc:
         raise LLMError(redact(str(exc), secrets), status_code=resp.status_code) from exc
 
