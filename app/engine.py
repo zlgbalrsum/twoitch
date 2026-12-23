@@ -5810,6 +5810,8 @@ class WatcherEngine:
                     pass
                 if is_empty_list:
                     self.emit_notice("AI가 이번 장면에는 할 말이 없다고 응답했어요(빈 목록).", "info")
+                elif default_llm._is_unfinished_json(str(raw or "")) and not str(raw).rstrip("` \r\n").endswith("}"):
+                    self.emit_notice("대사가 오기 전에 답이 끊겨 보여 드릴 말이 없어요. 한 번 더 불러 주세요.", "warn")
                 else:
                     self.emit_notice("AI가 빈 응답을 반환했어요 (응답 형식을 해석하지 못함).", "warn")
                 with self._lock:
