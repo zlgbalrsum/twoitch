@@ -65,6 +65,7 @@ _DELTA_COALESCE_AT = 16
 _AUTO_SUMMARIZE_RETRY_SEC = 300.0
 _STABILITY_DIFF_LIMIT = 1.2
 _FLAT_STD_LIMIT = default_capture.FLAT_STD_LIMIT
+_MOVING_MIN_SEC = 6.0  # 쿨다운을 아주 짧게 둔 때도, 글자가 써지는 중인 화면을 섣불리 보내지 않아요.
 _BLANK_NOTICE_SEC = 25.0  # 로딩 · 암전은 보통 이 안에 끝나요. 더 길면 화면을 못 찍는 것으로 보고 알려요.
 _PILOT_HISTORY_MAXLEN = 6
 _PILOT_CLIENT_TYPING_TTL = 4.0
@@ -618,6 +619,7 @@ class WatcherEngine:
         self._last_sent_sig: Any = None
         self._recent_sent_sigs: deque[Any] = deque(maxlen=4)
         self._stable_since: float | None = None
+        self._pending_since: float | None = None  # 달라진 화면을 보내려고 기다리기 시작한 때
         self._blank_since: float | None = None  # 한 가지 색만 찍히기 시작한 때
         self._blank_text: str = ""  # 비어 있지 않으면 상태 글에 「감시 중」 대신 보여 줘요.
         self._blank_told = False
@@ -1478,6 +1480,7 @@ class WatcherEngine:
             self._last_sent_sig = None
             self._stable_since = None
             self._last_diff = 0.0
+            self._pending_since = None
             self._blank_since = None
             self._blank_text = ""
             self._blank_told = False
@@ -4894,8 +4897,19 @@ class WatcherEngine:
 
             stable_elapsed = (now - self._stable_since) if self._stable_since is not None else 0.0
             cooldown_left = max(0.0, self._cooldown_until - now)
+            if not self._pending:
+                self._pending_since = None
+            elif self._pending_since is None:
+                self._pending_since = now
+            settled = stable_elapsed >= float(cfg["stability_sec"])
+            # 달리기 · 액션 · 영상처럼 끝내 안 멈추는 화면은 쿨다운만큼 기다렸다가 움직이는 채로 한 장 보내요.
+            keeps_moving = (
+                not settled
+                and self._pending_since is not None
+                and now - self._pending_since >= max(float(cfg["cooldown_sec"]), _MOVING_MIN_SEC) + float(cfg["stability_sec"])
+            )
 
-            if self._pending and stable_elapsed >= float(cfg["stability_sec"]) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
+            if self._pending and (settled or keeps_moving) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
                 if self._sent_count >= int(cfg["max_calls"]):
                     self._pending = False
                     if not self._warned_limit:
@@ -4919,9 +4933,12 @@ class WatcherEngine:
                             auto_prompt = "The screen just changed and settled. React naturally to what is currently visible on screen!"
                         else:
                             auto_prompt = "The game screen just changed and settled. React naturally to what is currently on screen!"
+                        if keeps_moving:
+                            auto_prompt = auto_prompt.replace("just changed and settled", "keeps moving (this is one moment of it)")
                         prev_auto_sent_sig = self._last_sent_sig
                         self._last_sent_sig = sig
                         self._pending = False
+                        self._pending_since = None
                         self._busy = True
                         should_enqueue = {
                             "trigger": "auto",
