@@ -1302,6 +1302,7 @@ def read_usage(data: Any) -> dict[str, int] | None:
         out = {
             "input": num(oa, "prompt_tokens"),
             "cached": num(oa.get("prompt_tokens_details"), "cached_tokens"),
+            "cache_write": num(oa.get("prompt_tokens_details"), "cache_write_tokens"),
             "output": num(oa, "completion_tokens"),
             "think": num(oa.get("completion_tokens_details"), "reasoning_tokens"),
         }
@@ -1312,6 +1313,7 @@ def read_usage(data: Any) -> dict[str, int] | None:
         out = {
             "input": num(gem, "promptTokenCount"),
             "cached": num(gem, "cachedContentTokenCount"),
+            "cache_write": 0,
             "output": num(gem, "candidatesTokenCount") + think,
             "think": think,
         }

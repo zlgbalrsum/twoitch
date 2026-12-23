@@ -479,7 +479,6 @@ def _build_system_prompt_with_stats(
     prompt_mode: str = "compact",
     output_lang: str = "ko",
     user_note: str = "",
-    game_title: str = "",
     persona_name: str = "",
     persona_desc: str = "",
     emoji_mode: str = "auto",
@@ -712,14 +711,9 @@ def _build_system_prompt_with_stats(
         note_label = "Player preference note" if effective_watch_mode == "game" else "User preference note"
         header_lines.append(f"{note_label} (follow this closely): {raw_user_note}")
 
-    # 가변 블록(창 제목·파일럿 규칙·출력 스키마)은 정적 카드 본문 뒤로 배치해 프리픽스 캐시를 유지
+    # 가변 블록(파일럿 규칙·출력 스키마)은 정적 카드 본문 뒤로 배치해 프리픽스 캐시를 유지.
+    # 창 제목은 여기 넣지 않아요. 한 글자만 달라도 지시문 전체 값을 다시 내는 모델이 있어 이번 글에만 붙여요.
     dynamic_parts: list[str] = []
-    safe_game_title = re.sub(r"[\r\n]+", " ", str(game_title or "")).strip()[:200]
-    title_block = ""
-    if safe_game_title:
-        title_label = "Current game window title" if effective_watch_mode == "game" else "Current window title"
-        title_block = f"\n\n{title_label}: {safe_game_title}"
-        dynamic_parts.append(title_block)
 
     if pilot_enabled:
         pilot_lines = [
@@ -813,8 +807,7 @@ def _build_system_prompt_with_stats(
     memory_block = _build_memory_block(memory_summary)
     stickers_block = _build_stickers_block(stickers, sticker_mode)
 
-    # 창 제목 길이는 한도에서 빼지 않아요. 제목이 바뀔 때마다 카드가 다른 자리에서 잘리면 캐시가 깨져요.
-    fixed_tail_len = len(dynamic_tail) - len(title_block) + len(footer_block)
+    fixed_tail_len = len(dynamic_tail) + len(footer_block)
     base_body_cap = max(800, total_cap - fixed_tail_len)
     final_mem = ""
     if memory_block:
@@ -948,7 +941,6 @@ def build_system_prompt(
     prompt_mode: str = "compact",
     output_lang: str = "ko",
     user_note: str = "",
-    game_title: str = "",
     persona_name: str = "",
     persona_desc: str = "",
     emoji_mode: str = "auto",
@@ -973,7 +965,6 @@ def build_system_prompt(
         prompt_mode=prompt_mode,
         output_lang=output_lang,
         user_note=user_note,
-        game_title=game_title,
         persona_name=persona_name,
         persona_desc=persona_desc,
         emoji_mode=emoji_mode,
@@ -1000,7 +991,6 @@ def summarize_card_public(
     prompt_mode: str = "compact",
     output_lang: str = "ko",
     user_note: str = "",
-    game_title: str = "",
     include_entries: bool = False,
     persona_name: str = "",
     persona_desc: str = "",
@@ -1032,7 +1022,6 @@ def summarize_card_public(
         prompt_mode,
         output_lang,
         user_note,
-        game_title,
         persona_name=persona_name,
         persona_desc=persona_desc,
         emoji_mode=emoji_mode,

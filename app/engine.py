@@ -496,6 +496,8 @@ def _format_screen_context(effective_mode: str, title: str, *, is_pilot: bool = 
             f"{title_part} "
             "Match the visible genre and mood (horror/mystery, story, slice-of-life, action, etc.).]"
         )
+    if clean_title:
+        return f'[Screen Context: Not watching right now. Last viewed window title: "{clean_title}".]'
     return ""
 
 
@@ -1150,7 +1152,6 @@ class WatcherEngine:
             if self._card is not None:
                 raw_cohosts = cfg.get("pilot_cohosts")
                 cohosts = [str(x).strip() for x in raw_cohosts if str(x).strip()] if isinstance(raw_cohosts, list) else []
-                clean_title = sanitize_window_title(self._target_title)
                 use_pilot_sum = bool(cfg.get("pilot_enabled", False) and (self._pilot_auto_running or self._pilot_deferred_action is not None))
                 stickers_sig = tuple(
                     (
@@ -1169,7 +1170,6 @@ class WatcherEngine:
                     cfg["prompt_mode"],
                     cfg["output_lang"],
                     cfg["user_note"],
-                    clean_title,
                     str(cfg.get("persona_name") or ""),
                     str(cfg.get("persona_desc") or ""),
                     str(cfg.get("emoji_mode") or "auto"),
@@ -1196,7 +1196,6 @@ class WatcherEngine:
                         prompt_mode=cfg["prompt_mode"],
                         output_lang=cfg["output_lang"],
                         user_note=cfg["user_note"],
-                        game_title=clean_title,
                         include_entries=False,
                         persona_name=str(cfg.get("persona_name") or ""),
                         persona_desc=str(cfg.get("persona_desc") or ""),
@@ -1303,7 +1302,6 @@ class WatcherEngine:
                 prompt_mode=cfg["prompt_mode"],
                 output_lang=cfg["output_lang"],
                 user_note=cfg["user_note"],
-                game_title=sanitize_window_title(self._target_title),
                 include_entries=True,
                 persona_name=str(cfg.get("persona_name") or ""),
                 persona_desc=str(cfg.get("persona_desc") or ""),
@@ -1382,7 +1380,6 @@ class WatcherEngine:
             "prompt_mode": cfg["prompt_mode"],
             "output_lang": cfg["output_lang"],
             "user_note": cfg["user_note"],
-            "game_title": sanitize_window_title(self._target_title),
             "persona_name": str(cfg.get("persona_name") or ""),
             "persona_desc": str(cfg.get("persona_desc") or ""),
             "emoji_mode": str(cfg.get("emoji_mode") or "auto"),
