@@ -1059,7 +1059,10 @@ class WatcherEngine:
             self._status_text = "화면 안정 대기 중"
         else:
             self._status = "watching"
-            self._status_text = self._blank_text or "감시 중"
+            if not self._store.has_credentials(cfg.get("provider")):
+                self._status_text = "키가 없어 쉬는 중"
+            else:
+                self._status_text = self._blank_text or "감시 중"
 
     # --- SSE 구독 ---
     def _wake_pilot(self) -> None:
