@@ -411,7 +411,7 @@ def overlay_coord_grid(img_bytes: bytes, quality: int = 80) -> bytes:
     if not img_bytes:
         return img_bytes
     try:
-        with Image.open(io.BytesIO(img_bytes)) as opened:
+        with Image.open(io.BytesIO(img_bytes), formats=("JPEG", "PNG")) as opened:
             w, h = opened.size
             if w < MIN_GRID_IMAGE_PX or h < MIN_GRID_IMAGE_PX:
                 return img_bytes

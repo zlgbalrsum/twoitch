@@ -72,6 +72,7 @@ MAX_STICKER_BATCH = 40
 MAX_STICKER_FILE_BYTES = 8 * 1024 * 1024
 MAX_STICKER_TOTAL_BYTES = 30 * 1024 * 1024
 STICKER_MAX_PX = 256
+_UPLOAD_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")  # 화면의 고르기 창이 받는 것과 같은 목록
 _STICKER_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp|gif|jpg|jpeg)$")
 _STICKER_MIME = {
     ".png": "image/png",
@@ -1897,7 +1898,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             raise PayloadTooLarge("프로필 사진 크기는 10MB 이하만 가능해요.")
 
         try:
-            with Image.open(io.BytesIO(img_bytes)) as opened:
+            with Image.open(io.BytesIO(img_bytes), formats=_UPLOAD_IMAGE_FORMATS) as opened:
                 im = ImageOps.exif_transpose(opened)
                 has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
                 conv = im.convert("RGBA" if has_alpha else "RGB")
@@ -1970,7 +1971,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             total_decoded += len(img_bytes)
 
             try:
-                with Image.open(io.BytesIO(img_bytes)) as opened:
+                with Image.open(io.BytesIO(img_bytes), formats=_UPLOAD_IMAGE_FORMATS) as opened:
                     fmt = (opened.format or "").upper()
                     is_anim = bool(getattr(opened, "is_animated", False) and getattr(opened, "n_frames", 1) > 1)
                     if is_anim and fmt in ("GIF", "WEBP"):
