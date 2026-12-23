@@ -101,6 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cards_dir": "",
     "api_profiles": [],
     "active_profile_id": "",
+    "update_check": True,  # 하루 한 번 GitHub 에 새 판 번호만 물어보기
     "last_process": "",  # 지난번에 본 프로그램의 파일 이름. 다음에 켤 때 그 창을 미리 골라 둬요.
     "persona_name": "",
     "persona_desc": "",
@@ -924,6 +925,8 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["cards_dir"] = raw["cards_dir"].strip()[:1024]
     if isinstance(raw.get("active_profile_id"), str):
         cfg["active_profile_id"] = raw["active_profile_id"].strip()[:64]
+    if isinstance(raw.get("update_check"), bool):
+        cfg["update_check"] = raw["update_check"]
     if isinstance(raw.get("last_process"), str):
         cfg["last_process"] = raw["last_process"].strip()[:120]
     if isinstance(raw.get("persona_name"), str):

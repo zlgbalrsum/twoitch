@@ -1177,6 +1177,10 @@ class WatcherEngine:
             if not self._subscribers:
                 self._viewer_gone_since = time.monotonic()
 
+    def has_viewer(self) -> bool:
+        with self._sub_lock:
+            return bool(self._subscribers)
+
     def _check_viewers(self) -> None:
         """보는 화면이 모두 닫힌 채로 있으면 감시와 대리 플레이를 멈춥니다(한 번도 안 붙었으면 그대로)."""
         with self._sub_lock:

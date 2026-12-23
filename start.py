@@ -21,7 +21,7 @@ import threading
 import time
 import webbrowser
 
-from app import report
+from app import report, updates
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
@@ -643,6 +643,24 @@ def main(argv: list[str] | None = None) -> int:
         lock.release()
 
 
+_VIEWER_POLL_SEC = 1.0
+
+
+def _tell_new_version(store: ConfigStore, engine: WatcherEngine, stopped: threading.Event) -> None:
+    """새 판이 있으면 콘솔에 한 줄 적고, 화면이 열리면 안내도 한 번 띄웁니다."""
+    if not store.get_config().get("update_check", True):
+        return
+    found = updates.newer_version(store.path.parent)
+    if not found:
+        return
+    text = f"투위치 새 판 {found} 이 나왔어요. 처음 받은 곳(GitHub 의 Releases)에서 내려받을 수 있어요."
+    print(text)
+    while not stopped.wait(_VIEWER_POLL_SEC):
+        if engine.has_viewer():
+            engine.emit_notice(text, "info")
+            return
+
+
 def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
     store = ConfigStore()
     engine = WatcherEngine(store, port=args.port)
@@ -667,6 +685,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         started = True
         lock.publish_port(port)
         engine.attach_hotkeys(hotkeys)
+        threading.Thread(target=_tell_new_version, args=(store, engine, stop_clamp), name="new-version", daemon=True).start()
         url = f"http://127.0.0.1:{port}"
         print(f"투위치 서버를 시작했어요: {url}")
         print("전역 단축키 — F8(즉시 반응) · F9(일시정지)는 감시나 대리 플레이를 하는 동안만 써요.")
