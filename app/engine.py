@@ -250,6 +250,24 @@ def _sticker_name_map(cfg: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+MAX_MESSAGE_CHARS = 12000
+_HISTORY_MESSAGE_CHARS = 4000
+
+
+def _checked_length(text: str) -> str:
+    if len(text) > MAX_MESSAGE_CHARS:
+        raise ValueError(f"한 번에 {MAX_MESSAGE_CHARS:,}자까지 보낼 수 있어요. 지금은 {len(text):,}자예요.")
+    return text
+
+
+def _clip_for_history(text: str) -> str:
+    """지난 대화의 아주 긴 한 마디는 앞뒤만 실어요. 저장된 글은 그대로예요."""
+    if len(text) <= _HISTORY_MESSAGE_CHARS:
+        return text
+    head = _HISTORY_MESSAGE_CHARS * 3 // 4
+    return f"{text[:head]}\n[...]\n{text[head - _HISTORY_MESSAGE_CHARS:]}"
+
+
 def render_stickers_for_llm(text: str, sticker_map: dict[str, str]) -> str:
     """LLM 전달용으로 [sticker:st_xxxxxxxx] 토큰을 [스티커: 이름]으로 치환합니다."""
     if not text or not sticker_map or "[sticker:" not in text:
@@ -2121,13 +2139,13 @@ class WatcherEngine:
         if not target_str:
             return None
         clean_text = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not clean_text or len(clean_text) > 12000:
+        if not clean_text or len(clean_text) > MAX_MESSAGE_CHARS:
             raise ValueError("메시지 내용은 1자 이상 12000자까지 입력할 수 있어요.")
         cfg = self._store.get_config()
         tts_lang = str(cfg.get("tts_lang") or "same").strip().lower()
         output_lang = str(cfg.get("output_lang") or "ko").strip().lower()
         if tts is not None:
-            new_tts = str(tts).replace("\r\n", "\n").replace("\r", "\n").strip()[:12000]
+            new_tts = str(tts).replace("\r\n", "\n").replace("\r", "\n").strip()[:MAX_MESSAGE_CHARS]
         elif tts_lang in ("", "same") or tts_lang == output_lang:
             new_tts = clean_text
         else:
@@ -2622,6 +2640,7 @@ class WatcherEngine:
         cleaned = str(text or "").strip()
         if not cleaned:
             raise ValueError("보낼 메시지를 입력해 주세요.")
+        _checked_length(cleaned)
         cfg = self._store.get_config()
         jpeg: bytes | None = None
         is_override = _has_chat_override_keyword(cleaned)
@@ -3539,7 +3558,7 @@ class WatcherEngine:
             self.broadcast_state()
             raise PilotError(err)
 
-        cleaned_user = str(user_text or "").strip()
+        cleaned_user = _checked_length(str(user_text or "").strip())
         if not _from_auto:
             self._pilot.reset_mouse_anchor()
 
@@ -5153,7 +5172,7 @@ class WatcherEngine:
                 smap = _sticker_name_map(cfg)
                 raw_hist = hist_src[-max_hist:] if max_hist > 0 else []
                 history = [
-                    {**m, "text": render_stickers_for_llm(str(m.get("text") or ""), smap)}
+                    {**m, "text": render_stickers_for_llm(_clip_for_history(str(m.get("text") or "")), smap)}
                     for m in raw_hist
                 ]
             self.broadcast_state()
