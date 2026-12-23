@@ -5587,6 +5587,7 @@ class WatcherEngine:
                         source_process_override=job_source_process if job_source_mode else None,
                     )
                 if msg_obj is not None:
+                    job["got_lines"] = True
                     streamed_records.append([msg_obj, spk, txt, tts_txt])
                     if is_pilot and cur_m_idx == 0:
                         already_emitted_lead = True
@@ -5876,6 +5877,8 @@ class WatcherEngine:
                     self._cooldown_until,
                     time.monotonic() + min(5.0, float(cfg.get("cooldown_sec", 20))),
                 )
+                if job.get("got_lines"):
+                    self._sent_count += 1  # 답을 받다가 끊긴 것도 값이 나간 한 번이에요.
                 if is_pilot:
                     self._pilot_consec_errors += 1
                     self._pilot_last_error = err_text
@@ -5894,7 +5897,10 @@ class WatcherEngine:
             if is_pilot:
                 self._write_pilot_log({"type": "llm"}, "error", error=err_text, secrets=secrets)
             try:
-                self.emit_notice(f"AI 호출에 실패했어요: {err_text}", "error")
+                if job.get("got_lines"):
+                    self.emit_notice(f"답이 중간에 끊겼어요: {err_text}", "error")
+                else:
+                    self.emit_notice(f"AI 호출에 실패했어요: {err_text}", "error")
                 if paused_note:
                     self.emit_notice(paused_note, "warn")
             except Exception:

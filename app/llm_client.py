@@ -336,6 +336,7 @@ _PARAM_REJECT_RE = re.compile(
 _VALUE_REJECT_RE = re.compile(r"invalid\s+value|(?:supported|allowed|valid)\s+values|must\s+be\s+one\s+of|expected\s+one\s+of", re.IGNORECASE)
 _ALLOWED_VALUES_RE = re.compile(r"(?:values\s+are|one\s+of)\b(.*)", re.IGNORECASE | re.DOTALL)
 _EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_TRUNCATED_MSG = "답변이 최대 출력 토큰에 걸려 뒷부분이 잘렸어요. 설정에서 최대 토큰을 늘려 주세요."
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504, 529})
 _STALE_RETRY_SEC = 2.0
 _STREAM_ERROR_RE = re.compile(
@@ -560,6 +561,17 @@ def _loads(raw: str) -> Any:
 
 _JSON_STR = r'"(?:[^"\\]|\\.)*"'
 _MISSING_TEXT_KEY_RE = re.compile(rf'(\{{\s*(?:"(?:speaker|tts)"\s*:\s*{_JSON_STR}\s*,\s*)+)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
+
+
+def _is_unfinished_json(raw: str) -> bool:
+    body = re.sub(r"^```\w*|```$", "", strip_think_block(raw).strip()).strip()
+    if not body.startswith("{"):
+        return False
+    try:
+        _loads(body)
+        return False
+    except ValueError:
+        return True
 
 
 def _restore_text_key(raw: str) -> str:
@@ -2283,6 +2295,7 @@ def call_llm(
                 fallback_direct: str | None = None
                 has_reasoning = False
                 finish_reason: Any = None
+                saw_done = False
                 block_reason: str = ""
                 usage_event: dict[str, Any] | None = None
                 stream_error_msg: str = ""
@@ -2314,6 +2327,7 @@ def call_llm(
                                 continue
                             if data_str == "[DONE]":
                                 parsed_any = True
+                                saw_done = True
                                 break
                             try:
                                 ev_obj = json.loads(data_str)
@@ -2416,7 +2430,10 @@ def call_llm(
                     if stream_error_msg:
                         interrupted = redact(f"답변 도중 서버 오류가 나서 받은 데까지만 보여 드려요: {stream_error_msg}", secrets)[:300]
                     elif str(finish_reason or "") in ("length", "MAX_TOKENS"):
-                        interrupted = "답변이 최대 출력 토큰에 걸려 뒷부분이 잘렸어요. 설정에서 최대 토큰을 늘려 주세요."
+                        interrupted = _TRUNCATED_MSG
+                    elif not interrupted and not finish_reason and not saw_done and _is_unfinished_json(joined):
+                        # 오류 없이 조용히 끝나는 끊김이에요(중계 서버가 자주 그래요).
+                        interrupted = "답변이 중간에 끊겨 받은 데까지만 보여 드려요."
                     if interrupted:
                         _warn(interrupted)
                     stream_result_text = joined
