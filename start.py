@@ -7,6 +7,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 import json
@@ -527,6 +528,29 @@ def _enable_dpi_awareness() -> None:
         pass
 
 
+def _console_close_handler(cleanup: Callable[[], None]) -> Callable[[int], bool]:
+    """콘솔 창 닫기(2) · 로그아웃(5) · 윈도우 종료(6) 신호가 오면 cleanup 을 부릅니다. 윈도우가 5초쯤 기다려 줘요."""
+
+    def _handle(signal: int) -> bool:
+        if signal in (2, 5, 6):
+            cleanup()
+        return False
+
+    return _handle
+
+
+def _watch_console_close(cleanup: Callable[[], None]) -> object | None:
+    """돌려준 값을 들고 있는 동안만 신호를 받아요."""
+    if os.name != "nt":
+        return None
+    try:
+        handler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(_console_close_handler(cleanup))
+        ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(handler, True)
+        return handler
+    except Exception:
+        return None
+
+
 def _use_safe_console() -> None:
     """출력을 파일로 돌리거나 옛 콘솔에서 켜도, 못 찍는 글자 때문에 꺼지지 않게 합니다."""
     for stream in (sys.stdout, sys.stderr):
@@ -571,6 +595,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         on_f8=lambda: engine.capture_now(),
         on_f9=lambda: engine.set_paused(None),
     )
+    console_handler = _watch_console_close(docker.shutdown)  # 지우면 신호를 못 받으니 끝까지 들고 있어요.
     server = None
     timer: threading.Timer | None = None
     stop_clamp = threading.Event()
@@ -623,6 +648,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         if server is not None:
             server.server_close()
         print("투위치를 종료했어요.")
+        del console_handler
     return 0
 
 
