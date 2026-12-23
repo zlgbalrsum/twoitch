@@ -1572,7 +1572,7 @@ class WatcherEngine:
                 raise ValueError("감시 중인 창과 다른 창이에요. 감시를 멈춘 뒤 다시 시작해 주세요.")
 
     def suggest_window(self, windows: list[dict[str, Any]]) -> None:
-        """켠 뒤 처음 창 목록을 볼 때, 지난번에 본 프로그램의 창이 딱 하나면 미리 골라 둡니다. 감시는 사용자가 켜야 시작해요."""
+        """켤 때 한 번, 지난번에 본 프로그램의 창이 딱 하나면 미리 골라 둡니다. 감시는 사용자가 켜야 시작해요."""
         with self._lock:
             if self._suggested_hwnd is not None or self._target_hwnd:
                 return
@@ -1704,6 +1704,10 @@ class WatcherEngine:
             return f"켠 뒤로 AI 를 {calls}번 불렀고, 값은 알 수 없는 연결이에요."
         known = "" if priced == calls else f"값을 아는 {priced}번에 "
         return f"켠 뒤로 AI 를 {calls}번 불렀고, {known}약 ${usd:.4f} 썼어요(음성은 빼고 셈한 어림값)."
+
+    def _uncount_failed_call(self) -> None:
+        with self._lock:
+            self._spent["calls"] = max(self._spent["priced"], self._spent["calls"] - 1)
 
     def _limit_words(self) -> str:
         return f"{_LIMIT_MESSAGE} {self.spent_text()}".rstrip()
@@ -2643,7 +2647,11 @@ class WatcherEngine:
             def _memory_gone() -> bool:
                 return self._shutdown_event.is_set() or self._active_session_id != target_sid or self._session_epoch != target_epoch
 
-            raw = self._call_at_speed("memory", str(cfg.get("speed_memory") or ""), call_kwargs, _memory_gone)
+            try:
+                raw = self._call_at_speed("memory", str(cfg.get("speed_memory") or ""), call_kwargs, _memory_gone)
+            except Exception:
+                self._uncount_failed_call()
+                raise
             if _memory_gone():
                 return
             summary = default_llm.redact(str(raw or "").replace("\r\n", "\n").strip(), secrets)[:MAX_MEMORY_CHARS]
@@ -5321,6 +5329,7 @@ class WatcherEngine:
         try:
             raw = self._llm.call_llm(**kwargs)
         except Exception:
+            self._uncount_failed_call()
             return {}
         translated = _parse_tts_repair_list(raw, len(items))
         if not translated:
@@ -5999,6 +6008,8 @@ class WatcherEngine:
             err_text = default_llm.redact(str(exc), secrets)
             if job.get("ai_at") is not None:
                 self._note_reaction_time(job, job["ai_at"], failed=True)
+                if not job.get("got_lines"):
+                    self._uncount_failed_call()
             with self._lock:
                 paused_note = self._note_failure_locked(exc)
                 self._cooldown_until = max(

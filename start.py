@@ -22,6 +22,7 @@ import time
 import webbrowser
 
 from app import report, updates
+from app.capture import list_windows
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
@@ -684,6 +685,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         )
         started = True
         lock.publish_port(port)
+        engine.suggest_window(list_windows())
         engine.attach_hotkeys(hotkeys)
         threading.Thread(target=_tell_new_version, args=(store, engine, stop_clamp), name="new-version", daemon=True).start()
         url = f"http://127.0.0.1:{port}"

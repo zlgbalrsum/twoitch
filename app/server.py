@@ -842,9 +842,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._send_json(st)
 
     def _get_windows(self, query: str) -> None:
-        windows = capture_mod.list_windows()
-        self.server.engine.suggest_window(windows)
-        self._send_json({"windows": windows})
+        self._send_json({"windows": capture_mod.list_windows()})
 
     def _get_config(self, query: str) -> None:
         self._send_json(self.server.config_store.to_public_dict())
