@@ -27,6 +27,7 @@ from . import cost
 from . import llm_client as default_llm
 from . import models
 from . import pilot as pilot_mod
+from . import report
 from . import speed
 from . import tts as tts_mod
 from .config import ConfigStore
@@ -983,7 +984,7 @@ class WatcherEngine:
             self._broadcast("messages_reload", {})
             self.emit_notice("잠겨 있던 마지막 방을 다시 열었어요.", "info")
         else:
-            self.emit_notice(f"잠겨 있던 방 「{sess['title']}」을 다시 읽을 수 있어요. 대화방 목록에서 골라 주세요.", "info")
+            self.emit_notice(f"잠겨 있던 방 「{sess['title']}」을 다시 읽을 수 있어요. 대화방 목록에서 골라 주세요.", "info", logged="잠겨 있던 방을 다시 읽을 수 있어요.")
         self.broadcast_state()
 
     def _recover_settings(self) -> None:
@@ -1239,8 +1240,12 @@ class WatcherEngine:
         self._last_sent_state = state
         self._broadcast("state", state)
 
-    def emit_notice(self, text: str, level: str = "info") -> None:
-        safe = default_llm.redact(text, self._store.get_all_secrets())
+    def emit_notice(self, text: str, level: str = "info", logged: str | None = None) -> None:
+        """안내 띠를 띄우고 기록에도 남깁니다. 글에 대사나 방 이름이 들어가면 logged 에 그것을 뺀 말을 주세요."""
+        secrets = self._store.get_all_secrets()
+        safe = default_llm.redact(text, secrets)
+        kept = safe if logged is None else default_llm.redact(logged, secrets)
+        self._append_log_line("notices.jsonl", {"ts": datetime.now().isoformat(timespec="seconds"), "level": level, "text": report.scrub(kept)[:500]})
         self._broadcast("notice", {"level": level, "text": safe, "ts": datetime.now().strftime("%H:%M:%S")})
 
     def _emit_repeating_notice(self, text: str, level: str = "warn") -> None:
@@ -4832,7 +4837,7 @@ class WatcherEngine:
                 self._record_pilot_history_locked(action, "pending")
             self._write_pilot_log(action, "pending", latency_ms=latency_ms, secrets=secrets)
             desc = action.get("reason") or action["type"]
-            self.emit_notice(f"확인이 필요한 동작이 있어 잠시 멈췄어요: {desc}", "warn")
+            self.emit_notice(f"확인이 필요한 동작이 있어 잠시 멈췄어요: {desc}", "warn", logged="확인이 필요한 동작이 있어 잠시 멈췄어요.")
             return
 
         # 비차단 지연 클릭 판정 (TTS 완료 대기 / 타이핑 유예)

@@ -1,4 +1,5 @@
 logs/*.md
+문제-기록.txt
 __pycache__/
 *.pyc
 *.pyo

@@ -21,6 +21,7 @@ import threading
 import time
 import webbrowser
 
+from app import report
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
@@ -541,6 +542,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"시작 포트 (기본: {DEFAULT_PORT}, 점유 시 자동 탐색)")
     parser.add_argument("--no-browser", action="store_true", help="실행 시 브라우저 창을 자동으로 열지 않습니다.")
     parser.add_argument("--tab", action="store_true", help="전용 앱 창 대신 기본 브라우저 일반 탭으로 엽니다.")
+    parser.add_argument("--report", action="store_true", help="켜지 않고 문제 기록 파일(문제-기록.txt)만 만듭니다. 키 · 대사 · 화면은 넣지 않아요.")
     return parser.parse_args(argv)
 
 
@@ -625,6 +627,11 @@ def main(argv: list[str] | None = None) -> int:
     _enable_dpi_awareness()
     args = parse_args(argv)
     lock = InstanceLock(get_data_dir())
+    if args.report:
+        made = report.write(get_data_dir(), lock.find_running_port(wait_sec=0))
+        print(f"문제 기록을 만들었어요: {made}")
+        print("이 파일을 AI 나 도와줄 사람에게 보여 주세요.")
+        return 0
     if not lock.acquire():
         return _open_running_instance(lock, args)
     try:
