@@ -174,10 +174,6 @@ kbd {
   border-bottom: var(--tw-win-line);
 }
 
-.sidebar-close {
-  display: none;
-}
-
 .sidebar-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -220,8 +216,26 @@ kbd {
   flex: none;
 }
 
-.session-delete-btn {
+.session-actions .session-delete-btn {
   margin-left: auto;
+  padding: 0;
+}
+
+/* 한 번 더 물을 때는 그림 대신 글자로 말해요 */
+.session-actions .session-delete-btn.is-confirming {
+  width: auto;
+  margin-right: 0;
+  padding: 0 var(--ds-space-md);
+  background: var(--red-soft);
+  font-size: var(--ds-text-tiny);
+}
+
+.session-actions .session-delete-btn.is-confirming::before {
+  display: none;
+}
+
+.session-actions .session-delete-btn.is-confirming::after {
+  background: none;
 }
 
 /* 패널: 상자를 겹치지 않고 줄로만 나눠요 */
@@ -1505,6 +1519,8 @@ html[data-chat-style="stream"] .msg-system {
   position: relative;
   z-index: 6;
   padding: 0 var(--tw-page) var(--ds-space-gap);
+  /* 입력줄 아래 틈으로 지나가는 글이 비치지 않게 */
+  background: linear-gradient(to top, var(--bg) calc(var(--ds-space-gap) * 2), transparent 0);
   pointer-events: none;
 }
 
@@ -1589,6 +1605,12 @@ html[data-chat-style="stream"] .msg-system {
   order: 5;
   margin-right: var(--ds-space-sm);
   margin-block: var(--tw-gap-in);
+}
+
+/* 화면 첨부 칩과 한 줄에 서는 단추라 높이도 칩에 맞춰요 */
+.pilot-quick-actions .btn {
+  min-height: var(--tw-chip);
+  height: var(--tw-chip);
 }
 
 .pilot-quick-actions {
@@ -2106,10 +2128,6 @@ html[data-dock-aspect="fill"] .stage-frame {
     box-shadow: none;
   }
 
-  .sidebar-close {
-    display: inline-flex;
-  }
-
   .app[data-sidebar="open"] .drawer-backdrop {
     display: block;
     position: absolute;
@@ -2130,8 +2148,26 @@ html[data-dock-aspect="fill"] .stage-frame {
 }
 
 @media (max-width: 560px) {
+  /* 알림은 띠 두 줄과 화자 칩 줄 아래에서 시작해요 */
+  .app:not(.layout-theater) ~ .toast-stack {
+    top: calc(var(--topbar-h) + 26px + var(--ds-size-tap) + var(--ds-space-gap));
+  }
+
+  /* 찾는 동안에는 찾는 줄이 화자 칩 자리까지 써요 */
+  .speaker-bar:has(.chat-search-box:not([hidden])) :is(#speakerCount, .speaker-chips) {
+    display: none;
+  }
+
+  .chat-search-wrap:has(.chat-search-box:not([hidden])),
+  .chat-search-box:not([hidden]) {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
   .chat-search-input {
-    width: 112px;
+    flex: 1 1 0;
+    width: 0;
+    min-width: 0;
   }
 
   .sidebar {

@@ -338,6 +338,13 @@ select.control {
   cursor: pointer;
 }
 
+/* 여러 줄 목록(모델 목록)은 고르는 칸이 아니라 펼친 목록이라 화살표 없이 줄 수만큼 커요 */
+select.control[size]:not([size="1"]) {
+  height: auto;
+  padding: var(--ds-space-xs) var(--ds-space-sm);
+  background-image: none;
+}
+
 select.control option {
   background: var(--panel);
   color: var(--text);
@@ -991,6 +998,11 @@ input[type="checkbox"]:disabled {
   line-height: var(--ds-leading-tight);
 }
 
+/* 보고 있는 창 이름: 자리가 나는 폰의 둘째 줄에만 나와요 */
+.status-target {
+  display: none;
+}
+
 .status-text {
   min-width: 0;
   overflow: hidden;
@@ -1006,12 +1018,13 @@ input[type="checkbox"]:disabled {
   background: var(--tw-strip-muted);
 }
 
-.status-pill:is([data-status="watching"], [data-status="running"], [data-status="active"]) .status-dot {
+/* 쿨다운 · 안정 대기도 보는 중이라 같은 초록 불빛이에요 */
+.status-pill:is([data-status="watching"], [data-status="running"], [data-status="active"], [data-status="cooldown"], [data-status="settling"]) .status-dot {
   background: var(--tw-strip-live);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--tw-strip-live) 26%, transparent);
 }
 
-.status-pill:is([data-status="cooldown"], [data-status="settling"], [data-status="paused"]) .status-dot {
+.status-pill[data-status="paused"] .status-dot {
   background: var(--tw-strip-icon);
 }
 
@@ -1089,6 +1102,22 @@ input[type="checkbox"]:disabled {
     grid-column: 1 / -1;
   }
 
+  /* 자리가 모자라면 창 이름부터 줄어요 */
+  .status-text {
+    flex: 0 1 auto;
+  }
+
+  .status-target:not([hidden]) {
+    display: block;
+    flex: 0 1000 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--tw-strip-muted);
+    font-weight: var(--ds-weight-normal);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .status-pill {
     min-height: var(--tw-strip-line);
     margin: 0 calc(var(--ds-lining) - var(--tw-page)) 0 calc(-1 * var(--tw-page));
@@ -1128,6 +1157,10 @@ input[type="checkbox"]:disabled {
 
 @media (max-width: 400px) {
   .topbar-right .btn-shortcuts {
+    display: none;
+  }
+
+  .msg-sec {
     display: none;
   }
 }
@@ -1200,7 +1233,7 @@ input[type="checkbox"]:disabled {
   align-items: flex-start;
   gap: var(--ds-space-row);
   min-width: 0;
-  max-width: min(100%, 620px);
+  max-width: 100%;
 }
 
 .msg-ai .msg-body {
@@ -1390,16 +1423,14 @@ input[type="checkbox"]:disabled {
   color: var(--red);
 }
 
-/* 글자가 같이 나오는 도구: 색 조각도 왼쪽 그림 자리에 맞춰요 */
-.btn-msg-delete.is-confirming,
-.btn-msg-regen:not([hidden]) {
+/* 확인을 묻는 동안만 글자가 같이 나와요: 색 조각도 왼쪽 그림 자리에 맞춰요 */
+.btn-msg-delete.is-confirming {
   gap: var(--ds-space-xs);
   padding: 0 var(--ds-space-md) 0 var(--ds-space-sm);
   font-size: var(--ds-text-tiny);
 }
 
-.btn-msg-delete.is-confirming::after,
-.btn-msg-regen::after {
+.btn-msg-delete.is-confirming::after {
   -webkit-mask-position: var(--ds-space-sm) center;
   mask-position: var(--ds-space-sm) center;
 }
@@ -1417,6 +1448,11 @@ input[type="checkbox"]:disabled {
 .msg:has(.btn-msg-tts.is-playing) .msg-tools,
 .msg:has(.btn-msg-regen:not([hidden])) .msg-tools {
   opacity: 1;
+}
+
+/* 도구 줄은 끝까지 가고, 글과 고치는 칸은 읽기 좋은 폭에서 멈춰요 */
+html[data-chat-style="bubble"] .msg-body > :not(.msg-head) {
+  max-width: min(100%, 620px);
 }
 
 .msg-bubble {

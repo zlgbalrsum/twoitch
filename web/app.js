@@ -92,7 +92,7 @@
   const PILOT_TTS_HEARTBEAT_MS = 14000;
   const CHAT_DOM_MAX = 500;
   const CHAT_INPUT_PLACEHOLDER_DEFAULT = "지금 장면에 대해 말을 걸어 보세요...";
-  const CHAT_INPUT_PLACEHOLDER_PENDING = "확인 대기 중인 동작이 있어요 · 대답하거나 위 버튼으로 진행하세요...";
+  const CHAT_INPUT_PLACEHOLDER_PENDING = "위에서 고르거나 대답해 주세요";
   const SSE_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000];
   const MSG_DELETE_CONFIRM_MS = 3000;
   const SERVER_GONE_MS = 6000;
@@ -114,7 +114,7 @@
   const SPEAKER_LEADING_DECOR_RE = /^[\s\p{Extended_Pictographic}\p{So}\p{Sk}\uFE0E\uFE0F\u200D\u00B7\u2022\u2013\u2014\-_:;|/\\~]+/u;
   const PICKED_HWND_KEY = "twoitch.pickedHwnd";
   const STAGE_GUIDE_DEFAULT = "선택한 게임 창이 여기에 쏙 올라와요 · Alt+Tab으로 다른 창 가면 함께 내려가요";
-  const STAGE_GUIDE_NO_WINDOW = "게임을 켜고 왼쪽에서 대상 창을 고르면 자동으로 가운데에 들어가요";
+  const STAGE_GUIDE_NO_WINDOW = "게임을 켜고 설정의 보기 탭에서 대상 창을 고르면 자동으로 가운데에 들어가요";
   const STAGE_GUIDE_FAILED = "자동 배치에 실패했어요. 오른쪽 위 '다시 맞추기'를 눌러 주세요";
   const DOCK_RETRY_MAX = 4;
   const DOCK_RETRY_MS = 150;
@@ -170,6 +170,7 @@
     appFaviconPng48: $("appFaviconPng48"),
     appFaviconIco: $("appFaviconIco"),
     statusPill: $("statusPill"),
+    statusTarget: $("statusTarget"),
     statusText: $("statusText"),
     counterBadge: $("counterBadge"),
     themeSelect: $("themeSelect"),
@@ -1930,7 +1931,7 @@
       if (!hwnd) {
         state.dockActive = false;
         setStageGuide(STAGE_GUIDE_NO_WINDOW);
-        showToast("먼저 왼쪽에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
+        showToast("먼저 설정의 보기 탭에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
         return;
       }
       await enableDockWithRetry(hwnd, { maximizeApp: true });
@@ -1951,7 +1952,7 @@
   async function fitDockNow() {
     const hwnd = getValidTargetHwnd();
     if (!hwnd) {
-      showToast("먼저 왼쪽에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
+      showToast("먼저 설정의 보기 탭에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
       return;
     }
     const ok = await enableDock(hwnd, { maximizeApp: false });
@@ -2128,6 +2129,11 @@
   function syncTopStatusPill() {
     if (!el.statusPill || !el.statusText) return;
     el.statusPill.title = "";
+    if (el.statusTarget) {
+      const target = state.running && !state.quitting && !state.sseDisconnected ? state.targetTitle || "" : "";
+      if (el.statusTarget.textContent !== target) el.statusTarget.textContent = target;
+      el.statusTarget.hidden = !target;
+    }
     if (state.quitting) {
       el.statusPill.dataset.status = "idle";
       el.statusText.textContent = "종료했어요";
@@ -2168,7 +2174,7 @@
       el.statusText.textContent = `쿨다운 대기 (${Math.ceil(state.cooldownRemainingSec)}s)`;
     } else {
       el.statusPill.dataset.status = normalizeStatus(state.status);
-      el.statusText.textContent = state.statusText || (state.running ? "감시 중" : "대기 중");
+      el.statusText.textContent = state.statusText || (state.running ? "보는 중" : "대기 중");
     }
   }
 
@@ -9335,6 +9341,18 @@
     return ed;
   }
 
+  // 초는 따로 감싸서 좁은 폰에서만 접어요(글 도구가 한 줄에 서게).
+  function fillTime(node, ts) {
+    const m = /^(\d{1,2}:\d{2})(:\d{2})$/.exec(ts);
+    node.textContent = m ? m[1] : ts;
+    if (!m) return;
+    const sec = document.createElement("span");
+    sec.className = "msg-sec";
+    sec.textContent = m[2];
+    node.title = ts;
+    node.appendChild(sec);
+  }
+
   function buildMessageNode(msg, opts = {}) {
     const role = String(msg.role || "assistant").toLowerCase();
     const text = String(msg.text || "");
@@ -9429,7 +9447,7 @@
       if (ts) {
         const tsSpan = document.createElement("span");
         tsSpan.className = "msg-ts";
-        tsSpan.textContent = ts;
+        fillTime(tsSpan, ts);
         meta.appendChild(tsSpan);
       }
       if (msg.has_image) meta.appendChild(createImageBadge());
@@ -9446,7 +9464,7 @@
       if (ts) {
         const tsSpan = document.createElement("span");
         tsSpan.className = "msg-ts";
-        tsSpan.textContent = ts;
+        fillTime(tsSpan, ts);
         meta.appendChild(tsSpan);
       }
       if (msg.has_image) meta.appendChild(createImageBadge());

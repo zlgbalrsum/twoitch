@@ -1006,7 +1006,7 @@ class WatcherEngine:
             self._status_text = "화면 안정 대기 중"
         else:
             self._status = "watching"
-            self._status_text = "감시 중"
+            self._status_text = "보는 중"
 
     # --- SSE 구독 ---
     def _wake_pilot(self) -> None:

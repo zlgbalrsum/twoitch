@@ -54,7 +54,7 @@ THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
         "border": "#9146ff",
     },
     "light": {
-        "dark": False,
+        "dark": True,  # 방송 띠는 낮에도 짙어서 창 단추 그림은 밝아야 보여요
         "caption": "#281a43",
         "text": "#f0ecfa",
         "icon_bg": "#9146ff",
