@@ -647,6 +647,7 @@ class WatcherEngine:
         self._last_diff: float = 0.0
         self._cooldown_until: float = 0.0
         self._sent_count: int = 0
+        self._reaction_no = 0
         self._spent: dict[str, Any] = {"calls": 0, "priced": 0, "usd": 0.0}  # 켠 뒤로 부른 횟수와 어림값
         self._hotkeys: dict[str, bool] = {"f8": False, "f9": False}
         self._hotkeys_manager: Any = None
@@ -2700,6 +2701,7 @@ class WatcherEngine:
             with self._lock:
                 job["cancel_epoch"] = self._gen_cancel_epoch
                 job.setdefault("watch_epoch", self._watch_epoch)
+                job.setdefault("asked_at", time.monotonic())
         with self._lock:
             if not self._in_job and self._job_queue.empty():
                 self._job_screen = bool(job.get("image_jpeg"))
@@ -3439,6 +3441,40 @@ class WatcherEngine:
             self.emit_notice("이번 말을 빠르게 받으려고, 기다리던 앞 답도 보통 값으로 바로 받아요.", "info")
         elif not waiting.opened:
             self.emit_notice("앞 답을 반값으로 기다리는 중이라 이번 답은 그다음에 와요. 빨리 받으려면 「지금 바로 받기」를 눌러 주세요.", "info")
+
+    def _note_reaction_time(self, job: dict[str, Any], started: float, failed: bool = False) -> None:
+        """이번 반응의 「기다림 · AI」 초를 남깁니다. 기다림은 장면이 바뀐 때(채팅은 보낸 때)부터 AI 를 부르기까지예요."""
+        now = time.monotonic()
+        with self._lock:
+            self._reaction_no += 1
+            turn = self._reaction_no
+        rec = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "kind": "timing",
+            "turn": turn,
+            "trigger": "pilot" if job.get("pilot") else str(job.get("trigger") or ""),
+            "wait_sec": round(max(0.0, started - float(job.get("asked_at") or started)), 1),
+            "ai_sec": round(now - started, 1),
+        }
+        if job.get("first_line_at"):
+            rec["first_line_sec"] = round(job["first_line_at"] - started, 1)
+        if failed:
+            rec["failed"] = True
+        self._append_log_line("usage.jsonl", rec)
+
+    def note_voice_time(self, seconds: float, cached: bool) -> None:
+        """목소리를 만드는 데 걸린 초를, 바로 앞 반응 번호와 함께 남깁니다."""
+        self._append_log_line(
+            "usage.jsonl",
+            {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "kind": "timing",
+                "turn": self._reaction_no,
+                "trigger": "voice",
+                "voice_sec": round(seconds, 1),
+                "cached": cached,
+            },
+        )
 
     def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> None:
         """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요."""
@@ -5141,10 +5177,12 @@ class WatcherEngine:
                             auto_prompt = auto_prompt.replace("just changed and settled", "keeps moving (this is one moment of it)")
                         prev_auto_sent_sig = self._last_sent_sig
                         self._last_sent_sig = sig
+                        asked_at = self._pending_since
                         self._pending = False
                         self._pending_since = None
                         self._busy = True
                         should_enqueue = {
+                            "asked_at": asked_at,
                             "trigger": "auto",
                             "watch_epoch": watch_epoch,
                             "user_text": auto_prompt,
@@ -5645,6 +5683,7 @@ class WatcherEngine:
                     )
                 if msg_obj is not None:
                     job["got_lines"] = True
+                    job.setdefault("first_line_at", time.monotonic())
                     streamed_records.append([msg_obj, spk, txt, tts_txt])
                     if is_pilot and cur_m_idx == 0:
                         already_emitted_lead = True
@@ -5670,7 +5709,7 @@ class WatcherEngine:
                 call_kwargs["on_warning"] = self._emit_repeating_notice
             self._add_usage_log(call_kwargs, str(job.get("trigger") or ""))
 
-            t_llm_start = time.monotonic()
+            t_llm_start = job["ai_at"] = time.monotonic()
             # 늦게 와도 되는 것은 사용자가 말을 건 답뿐이에요. 화면 반응 · 대리 플레이는 늘 보통 값으로 바로 받아요.
             is_chat = not is_pilot and exclude_id is not None and job.get("trigger") in ("user", "regenerate")
             chat_way = str(job.get("way") or cfg.get("speed_chat") or "") if is_chat else ""
@@ -5702,6 +5741,8 @@ class WatcherEngine:
                     self.broadcast_state()
                 _clear_draft_once()
                 return
+            self._note_reaction_time(job, t_llm_start)
+            job["ai_at"] = None
             with self._lock:
                 self._consec_failures = 0
             parsed = self._llm.parse_llm_messages(raw, default_speaker=default_speaker)
@@ -5928,6 +5969,8 @@ class WatcherEngine:
                 except Exception:
                     secrets = []
             err_text = default_llm.redact(str(exc), secrets)
+            if job.get("ai_at") is not None:
+                self._note_reaction_time(job, job["ai_at"], failed=True)
             with self._lock:
                 paused_note = self._note_failure_locked(exc)
                 self._cooldown_until = max(

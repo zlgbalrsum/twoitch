@@ -1816,6 +1816,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     req_voice_id = str(resolved_entry.get("voice_id") or "").strip()
                 if not req_lang:
                     req_lang = str(resolved_entry.get("lang") or "").strip()
+        started = time.monotonic()
         try:
             synth_res = tts_mod.synthesize_speech(
                 cfg=cfg,
@@ -1831,6 +1832,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except TTSError as exc:
             self._send_tts_error(exc, raw_key)
             return
+        self.server.engine.note_voice_time(time.monotonic() - started, cached=bool(hit))
         resp_headers: dict[str, str] = {"X-TTS-Cache": "hit" if hit else "miss"}
         try:
             req_speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
