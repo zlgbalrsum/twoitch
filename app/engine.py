@@ -64,7 +64,8 @@ _NOTICE_REPEAT_SEC = 30.0
 _DELTA_COALESCE_AT = 16
 _AUTO_SUMMARIZE_RETRY_SEC = 300.0
 _STABILITY_DIFF_LIMIT = 1.2
-_FLAT_STD_LIMIT = 3.0
+_FLAT_STD_LIMIT = default_capture.FLAT_STD_LIMIT
+_BLANK_NOTICE_SEC = 25.0  # 로딩 · 암전은 보통 이 안에 끝나요. 더 길면 화면을 못 찍는 것으로 보고 알려요.
 _PILOT_HISTORY_MAXLEN = 6
 _PILOT_CLIENT_TYPING_TTL = 4.0
 _PILOT_CLIENT_TTS_TTL = 28.0
@@ -617,6 +618,9 @@ class WatcherEngine:
         self._last_sent_sig: Any = None
         self._recent_sent_sigs: deque[Any] = deque(maxlen=4)
         self._stable_since: float | None = None
+        self._blank_since: float | None = None  # 한 가지 색만 찍히기 시작한 때
+        self._blank_text: str = ""  # 비어 있지 않으면 상태 글에 「감시 중」 대신 보여 줘요.
+        self._blank_told = False
         self._latest_preview: bytes | None = None
         self._latest_send_jpeg: bytes | None = None
         self._warned_no_key = False
@@ -1006,7 +1010,7 @@ class WatcherEngine:
             self._status_text = "화면 안정 대기 중"
         else:
             self._status = "watching"
-            self._status_text = "감시 중"
+            self._status_text = self._blank_text or "감시 중"
 
     # --- SSE 구독 ---
     def _wake_pilot(self) -> None:
@@ -1474,6 +1478,9 @@ class WatcherEngine:
             self._last_sent_sig = None
             self._stable_since = None
             self._last_diff = 0.0
+            self._blank_since = None
+            self._blank_text = ""
+            self._blank_told = False
             self._warned_no_key = False
             self._warned_limit = False
             self._sync_watch_mode_locked(cfg, proc=proc_name)
@@ -4752,6 +4759,23 @@ class WatcherEngine:
             except Exception as exc:
                 self._emit_repeating_notice(f"감시 중 오류가 발생했어요: {exc}", "error")
 
+    def _note_blank_locked(self, sig: Any, is_blank: bool, now: float) -> tuple[str, str] | None:
+        """한 가지 색만 오래 찍히면 상태 글을 바꾸고, 감시를 켠 동안 한 번만 알릴 말을 돌려줍니다."""
+        if not is_blank:
+            self._blank_since = None
+            self._blank_text = ""
+            return None
+        if self._blank_since is None:
+            self._blank_since = now
+        if now - self._blank_since < _BLANK_NOTICE_SEC:
+            return None
+        look = "검게만" if default_capture.is_dark(sig) else "한 가지 색으로만"
+        self._blank_text = f"화면이 {look} 보여요"
+        if self._blank_told:
+            return None
+        self._blank_told = True
+        return f"게임 화면이 {look} 찍혀서 AI에게 보내지 않고 있어요. 게임 설정에서 「테두리 없는 창 모드」로 바꿔 보세요.", "warn"
+
     def _poll_once(self) -> None:
         cfg = self._store.get_config()
         with self._lock:
@@ -4826,6 +4850,8 @@ class WatcherEngine:
         if cfg.get("preview_enabled", True):
             preview_jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
 
+        is_blank = bool(cfg.get("skip_flat", True)) and self._capture.frame_std(sig) < _FLAT_STD_LIMIT
+
         now = time.monotonic()
         should_enqueue: dict[str, Any] | None = None
         need_encode_for_enqueue = False
@@ -4839,6 +4865,7 @@ class WatcherEngine:
             self._sync_watch_mode_locked(cfg, proc=proc_name)
             if preview_jpeg is not None:
                 self._latest_preview = preview_jpeg
+            notice_to_emit = self._note_blank_locked(sig, is_blank, now)
 
             diff_vs_prev = 0.0 if self._prev_sig is None else self._capture.mean_diff(sig, self._prev_sig)
             if self._last_sent_sig is None:
@@ -4874,7 +4901,7 @@ class WatcherEngine:
                     if not self._warned_limit:
                         self._warned_limit = True
                         notice_to_emit = ("설정한 최대 호출 횟수에 도달해 자동 감시를 멈췄어요. 초기화 버튼으로 계속할 수 있어요.", "warn")
-                elif cfg.get("skip_flat", True) and self._capture.frame_std(sig) < _FLAT_STD_LIMIT:
+                elif is_blank:
                     self._pending = False
                 else:
                     if not self._store.has_credentials(cfg["provider"]):

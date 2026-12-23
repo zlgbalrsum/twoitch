@@ -6,6 +6,7 @@ import shutil
 from typing import Any
 import uuid
 
+from .capture import FLAT_STD_LIMIT, is_dark
 from .config import is_local_url
 
 _PROVIDER_LABELS = {
@@ -56,8 +57,13 @@ def _check_window(state: dict[str, Any], capture_mod: Any) -> dict[str, str]:
         return _check("window", title, "warn", "골라 둔 창이 최소화돼 있어 볼 수 없어요.", "창을 다시 띄워 주세요.")
     if not state.get("running"):
         return _check("window", title, "warn", "창은 골랐지만 감시가 꺼져 있어요.", "시작 버튼을 눌러 주세요.")
-    if capture_mod.capture_client_rgb(hwnd, 320) is None:
+    img = capture_mod.capture_client_rgb(hwnd, 320)
+    if img is None:
         return _check("window", title, "error", "창 화면을 읽지 못했어요.", "다른 창에 완전히 가려졌는지 보고, 전체 화면 게임이면 테두리 없는 창 모드로 바꿔 주세요.")
+    sig = capture_mod.frame_signature(img)
+    if capture_mod.frame_std(sig) < FLAT_STD_LIMIT:
+        look = "검게만" if is_dark(sig) else "한 가지 색으로만"
+        return _check("window", title, "error", f"창 화면이 {look} 보여요.", "로딩 중이 아니라면 게임 설정에서 테두리 없는 창 모드로 바꿔 주세요.")
     return _check("window", title, "ok", "창 화면을 잘 읽고 있어요.")
 
 

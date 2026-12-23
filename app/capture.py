@@ -413,6 +413,7 @@ def mean_diff(a: Any, b: Any) -> float:
 _CELL = 8, 6  # 64x36 서명을 8x6 칸으로 나눌 때 한 칸의 가로·세로 점 수
 _MAX_BRIGHTNESS_SHIFT = 16.0  # 이보다 크게 밝아지거나 어두워지면 진짜 장면 전환으로 봅니다.
 _UPPER_CELL_WEIGHT = 0.5
+FLAT_STD_LIMIT = 3.0  # 밝기가 이보다 고르면 한 가지 색만 찍힌 화면으로 봅니다.
 _DIALOGUE_CELL_WEIGHT = 2.0
 
 
@@ -453,6 +454,12 @@ def frame_std(a: Any) -> float:
     mean = sum(float(x) for x in seq) / len(seq)
     var = sum((float(x) - mean) ** 2 for x in seq) / len(seq)
     return math.sqrt(var)
+
+
+def is_dark(a: Any) -> bool:
+    """단색 화면이 검은 쪽인지 봅니다 (안내 글을 고르는 데만 써요)."""
+    seq = a.ravel().tolist() if hasattr(a, "ravel") else a
+    return len(seq) > 0 and sum(float(x) for x in seq) / len(seq) < 16.0
 
 
 def encode_jpeg(img: Image.Image, quality: int = 76) -> bytes:
