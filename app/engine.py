@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 import contextlib
 import ctypes
 from ctypes import wintypes
@@ -910,6 +911,17 @@ class WatcherEngine:
         except Exception as exc:
             self._emit_repeating_notice(f"{text} 화면에는 그대로 있고, 다음에 저장할 때 같이 적어요. ({_why_not_saved(exc)})", "error")
 
+    def _save_or_undo_locked(self, undo: Callable[[], None], what: str) -> None:
+        """저장하지 못하면 undo 로 메모리도 되돌려, 화면 속 대화와 파일이 어긋나지 않게 해요."""
+        try:
+            self._save_active_session_locked()
+        except Exception as exc:
+            undo()
+            raise OSError(f"대화를 저장하지 못해 {what}. 디스크에 빈자리가 있는지 보고 다시 해 주세요. ({_why_not_saved(exc)})") from exc
+
+    def _drop_message_locked(self, msg: dict[str, Any]) -> None:
+        self._messages = [m for m in self._messages if m is not msg]
+
     def _load_or_init_session(self) -> None:
         cfg_sid = str(self._store.get_config().get("active_session_id") or "").strip().lower()
         sess = self._sessions.load_session(cfg_sid) if cfg_sid else None
@@ -1739,17 +1751,36 @@ class WatcherEngine:
     def clear_messages(self) -> None:
         """대화를 비웁니다. 비우기 전 내용은 휴지 폴더에 두고 undo_clear 로 되돌릴 수 있습니다."""
         with self._lock:
+            before = (self._messages, self._regen_job, self._clear_undo, self._summarized_count, self._dropped_ua_total)
+            source = (self._session_source_mode, self._session_source_process)
+            trashed = ""
             if self._regen_job is not None:
                 self._drop_partial_answer_locked(self._regen_job)
             kept = self._messages_with_old_answer_locked()
             if kept:
-                self._clear_undo = self._sessions.trash_cleared(self._active_session_id, kept, self._summarized_count)
+                trashed = self._clear_undo = self._sessions.trash_cleared(self._active_session_id, kept, self._summarized_count)
             self._regen_job = None
             self._messages = []
             self._summarized_count = 0
             self._dropped_ua_total = 0
             self._session_source_mode = ""
             self._session_source_process = ""
+
+            def undo() -> None:
+                self._messages, self._regen_job, self._clear_undo, self._summarized_count, self._dropped_ua_total = before
+                self._session_source_mode, self._session_source_process = source
+                if not trashed:
+                    return
+                data = self._sessions.read_cleared(trashed)
+                archived = data["messages"][: data["archived_count"]]
+                if archived:
+                    # 보관분은 휴지 사본에만 남았어요. 메모리로 되살려 두면 다음에 다시 보관돼요(사본은 그대로 둬요).
+                    self._messages = [*archived, *self._messages]
+                    self._summarized_count += sum(1 for m in archived if m.get("role") in ("user", "assistant"))
+                else:
+                    self._sessions.forget_cleared(trashed)
+
+            self._save_or_undo_locked(undo, "비우지 않았어요")
             self._latest_send_jpeg = None
             self._session_epoch += 1
             self._memory_summarize_epoch += 1
@@ -1758,7 +1789,6 @@ class WatcherEngine:
             self._pilot_next_ts = 0.0
             self._pilot_pending_action = None
             self._reset_pilot_session_state_locked()
-            self._save_active_session_locked()
         self._broadcast("messages_cleared", {})
         self.broadcast_state()
 
@@ -1895,6 +1925,7 @@ class WatcherEngine:
                 return False
             removed = self._messages.pop(found_idx)
             removed_id = removed.get("id")
+            summarized, sum_epoch = self._summarized_count, self._memory_summarize_epoch
             if removed.get("role") in ("user", "assistant"):
                 ua_before = sum(1 for m in self._messages[:found_idx] if m.get("role") in ("user", "assistant"))
                 if ua_before < self._summarized_count:
@@ -1902,6 +1933,12 @@ class WatcherEngine:
                 ua_left = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
                 self._summarized_count = min(self._summarized_count, ua_left)
                 self._memory_summarize_epoch += 1
+
+            def undo() -> None:
+                self._messages.insert(found_idx, removed)
+                self._summarized_count, self._memory_summarize_epoch = summarized, sum_epoch
+
+            self._save_or_undo_locked(undo, "지우지 않았어요")
             deferred = self._pilot_deferred_action
             if deferred is not None:
                 rem_tid = str(removed.get("pilot_turn_id") or "")
@@ -1911,7 +1948,6 @@ class WatcherEngine:
                     self._pilot_deferred_action = None
                     self._pilot_epoch += 1
                     self._pilot_pipeline_active = False
-            self._save_active_session_locked()
         if cancelled_deferred is not None:
             self._wake_pilot()
             self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="message_deleted")
@@ -2176,10 +2212,14 @@ class WatcherEngine:
                     break
             if target_msg is None:
                 return None
-            target_msg["text"] = clean_text
-            target_msg["tts"] = new_tts
-            target_msg["edited"] = True
-            self._save_active_session_locked()
+            old_msg = dict(target_msg)
+            target_msg.update(text=clean_text, tts=new_tts, edited=True)
+
+            def undo() -> None:
+                target_msg.clear()
+                target_msg.update(old_msg)
+
+            self._save_or_undo_locked(undo, "고치지 않았어요")
         self._broadcast("message_updated", {"id": actual_id, "text": clean_text, "tts": new_tts, "edited": True})
         self.broadcast_state()
         return {"ok": True, "id": actual_id, "text": clean_text, "tts": new_tts, "edited": True}
@@ -2735,10 +2775,10 @@ class WatcherEngine:
                 has_image=jpeg is not None,
                 trigger="user",
             )
+            self._save_or_undo_locked(lambda: self._drop_message_locked(user_msg), "보내지 않았어요")
             self._pending = False
             job_sid = self._active_session_id
             job_session_epoch = self._session_epoch
-            self._save_active_session_locked()
             cur_cfg = self._store.get_config()
             if integrate_pilot and (
                 not cur_cfg.get("pilot_enabled", False)
@@ -3624,7 +3664,7 @@ class WatcherEngine:
                         has_image=True,
                         trigger="pilot",
                     )
-                    self._save_active_session_locked()
+                    self._save_or_undo_locked(lambda: self._drop_message_locked(user_msg), "보내지 않았어요")
                 if cur_cfg.get("preview_enabled", True) and preview_jpeg and self._target_hwnd == h:
                     self._latest_preview = preview_jpeg
                 self._last_sent_sig = sig
