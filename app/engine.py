@@ -967,7 +967,8 @@ class WatcherEngine:
             self._room_warning = ""
             if sess is not None and untouched:
                 self._apply_loaded_session_locked(sess)
-        if sess is None:
+        if sess is None or (not untouched and self._active_session_id == sid):
+            self.broadcast_state()
             return
         if untouched:
             self._broadcast("messages_reload", {})

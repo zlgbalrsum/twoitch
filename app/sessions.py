@@ -399,18 +399,18 @@ class SessionStore:
         """load_session 이 None 을 준 까닭을 사람이 읽을 글로 돌려줍니다. 파일이 없으면 빈 글, 깨졌으면 사본도 남깁니다."""
         try:
             path = self._session_path(sid)
-            if not path.is_file():
-                return ""
+        except ValueError:
+            return ""
+        if not path.is_file():
+            return ""
+        try:
             with self._lock:
-                if isinstance(_read_json(path), dict):
-                    return ""
+                raw = _read_json(path)
         except OSError:
             return "대화방 파일이 잠겨 있어요. 다른 프로그램이 열고 있는지 확인해 주세요."
         except ValueError:
-            pass
-        else:
-            return self._keep_broken(path)
-        return self._keep_broken(path) if SESSION_ID_RE.fullmatch(str(sid or "").strip().lower()) else ""
+            raw = None
+        return "" if isinstance(raw, dict) else self._keep_broken(path)
 
     def _keep_broken(self, path: Path) -> str:
         where = "사본은 남기지 못했어요"
