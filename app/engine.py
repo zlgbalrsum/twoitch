@@ -766,6 +766,10 @@ class WatcherEngine:
         self._shutdown_event = threading.Event()
 
         self._autoload_saved_card()
+        self._room_warning = ""
+        self._locked_sid = ""  # 켤 때 잠겨 있어 못 연 마지막 방
+        self._room_opened: tuple[str, int] = ("", 0)
+        self._room_retry_at = 0.0
         self._load_or_init_session()
 
         self._poll_thread = threading.Thread(target=self._poll_loop, name="watcher-poll", daemon=True)
@@ -930,6 +934,10 @@ class WatcherEngine:
         cfg_sid = str(self._store.get_config().get("active_session_id") or "").strip().lower()
         sess = self._sessions.load_session(cfg_sid) if cfg_sid else None
         created = False
+        why = self._sessions.why_unreadable(cfg_sid) if cfg_sid and sess is None else ""
+        if why:
+            self._room_warning = f"마지막에 쓰던 {why} 우선 다른 방을 열었어요."
+            self._locked_sid = cfg_sid if "잠겨" in why else ""
         if sess is None:
             # 마지막으로 쓰던 방을 못 찾아도 빈 방을 늘리지 않고, 남아 있는 가장 최근 방부터 엽니다.
             for item in self._sessions.list_sessions():
@@ -941,8 +949,32 @@ class WatcherEngine:
             created = True
         with self._lock:
             self._apply_loaded_session_locked(sess)
-        if (created or cfg_sid != sess["id"]) and not getattr(self._store, "unread", False):
+            self._room_opened = (self._active_session_id, self._next_msg_id)
+        if (created or cfg_sid != sess["id"]) and not self._locked_sid and not getattr(self._store, "unread", False):
             self._store.set_active_session_id(sess["id"])
+
+    def _recover_room(self) -> None:
+        """켤 때 잠겨 있던 마지막 방이 풀렸으면 돌아갑니다. 그사이 다른 방에서 말을 했으면 알리기만 해요."""
+        sid = self._locked_sid
+        if not sid:
+            return
+        sess = self._sessions.load_session(sid)
+        if sess is None and self._sessions.why_unreadable(sid):
+            return
+        with self._lock:
+            untouched = (self._active_session_id, self._next_msg_id) == self._room_opened and not self._busy
+            self._locked_sid = ""
+            self._room_warning = ""
+            if sess is not None and untouched:
+                self._apply_loaded_session_locked(sess)
+        if sess is None:
+            return
+        if untouched:
+            self._broadcast("messages_reload", {})
+            self.emit_notice("잠겨 있던 마지막 방을 다시 열었어요.", "info")
+        else:
+            self.emit_notice(f"잠겨 있던 방 「{sess['title']}」을 다시 읽을 수 있어요. 대화방 목록에서 골라 주세요.", "info")
+        self.broadcast_state()
 
     def _recover_settings(self) -> None:
         """시작할 때 잠겨 있던 설정 파일이 풀렸으면 원래 설정으로 돌아갑니다."""
@@ -1305,7 +1337,7 @@ class WatcherEngine:
             _tts_active, tts_playing_eff, typing_active = self._client_wait_flags_locked(now)
             pilot_phase = self._compute_pilot_phase_locked(cfg, now)
             self._pilot_last_phase = pilot_phase
-            config_warning = str(getattr(self._store, "startup_warning", "") or "")
+            config_warning = str(getattr(self._store, "startup_warning", "") or "") or self._room_warning
             eff_mode_now = detected_watch_mode if detected_watch_mode in ("game", "video", "general") else ""
             ua_msg_cnt = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
             session_context_mismatch = bool(
@@ -1899,6 +1931,9 @@ class WatcherEngine:
                 return {"state": self.get_state(), "messages": list(self._messages)}
             target = self._sessions.load_session(norm)
             if target is None:
+                why = self._sessions.why_unreadable(norm)
+                if why:
+                    raise RuntimeError(why)
                 raise FileNotFoundError("해당 대화방을 찾을 수 없어요.")
             self._save_active_session_locked()
             self._apply_loaded_session_locked(target)
@@ -4865,6 +4900,9 @@ class WatcherEngine:
             next_tick = now + self._poll_interval
             try:
                 self._recover_settings()
+                if self._locked_sid and now >= self._room_retry_at:
+                    self._room_retry_at = now + 5.0
+                    self._recover_room()
                 self._check_viewers()
                 self._poll_once()
             except Exception as exc:

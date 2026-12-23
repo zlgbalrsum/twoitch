@@ -395,6 +395,35 @@ class SessionStore:
             self._upsert_index_locked(_make_summary(data))
             return copy.deepcopy(data)
 
+    def why_unreadable(self, sid: str) -> str:
+        """load_session 이 None 을 준 까닭을 사람이 읽을 글로 돌려줍니다. 파일이 없으면 빈 글, 깨졌으면 사본도 남깁니다."""
+        try:
+            path = self._session_path(sid)
+            if not path.is_file():
+                return ""
+            with self._lock:
+                if isinstance(_read_json(path), dict):
+                    return ""
+        except OSError:
+            return "대화방 파일이 잠겨 있어요. 다른 프로그램이 열고 있는지 확인해 주세요."
+        except ValueError:
+            pass
+        else:
+            return self._keep_broken(path)
+        return self._keep_broken(path) if SESSION_ID_RE.fullmatch(str(sid or "").strip().lower()) else ""
+
+    def _keep_broken(self, path: Path) -> str:
+        where = "사본은 남기지 못했어요"
+        try:
+            copy_path = self._dir / "broken" / f"{path.stem}.{path.stat().st_mtime_ns}.json"
+            copy_path.parent.mkdir(exist_ok=True)
+            if not copy_path.exists():
+                shutil.copy2(path, copy_path)
+            where = f"사본은 자료 폴더의 sessions\\broken\\{copy_path.name} 에 있어요"
+        except OSError:
+            pass
+        return f"대화방 파일이 깨져 읽지 못했어요. 원본은 그대로 두었고, {where}."
+
     def load_session(self, sid: str) -> dict[str, Any] | None:
         """지정 ID의 세션 전체 데이터를 읽습니다. 없거나 손상되면 None을 반환합니다."""
         norm = str(sid or "").strip().lower()
