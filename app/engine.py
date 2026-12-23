@@ -1035,6 +1035,15 @@ class WatcherEngine:
             or (self._busy and self._job_pilot)
         )
 
+    def _read_process_name(self, hwnd: int) -> str:
+        getter = getattr(self._capture, "get_window_process_name", None)
+        if not callable(getter):
+            getter = getattr(getattr(self._pilot, "_api", None), "get_process_name", None)
+        try:
+            return _normalize_process_name(str(getter(hwnd) or "")) if callable(getter) else ""
+        except Exception:
+            return ""
+
     def _get_process_name_cached(self, hwnd: int, *, force: bool = False) -> str:
         """같은 hwnd에 대해 프로세스 이름을 캐시해 폴링 오버헤드를 없앱니다."""
         h = int(hwnd or 0)
@@ -1044,21 +1053,7 @@ class WatcherEngine:
             with self._lock:
                 if self._proc_name_cache_hwnd == h:
                     return self._proc_name_cache_val
-        val = ""
-        cap_getter = getattr(self._capture, "get_window_process_name", None)
-        if callable(cap_getter):
-            try:
-                val = _normalize_process_name(str(cap_getter(h) or ""))
-            except Exception:
-                val = ""
-        else:
-            api = getattr(self._pilot, "_api", None)
-            api_getter = getattr(api, "get_process_name", None) if api is not None else None
-            if callable(api_getter):
-                try:
-                    val = _normalize_process_name(str(api_getter(h) or ""))
-                except Exception:
-                    val = ""
+        val = self._read_process_name(h)
         with self._lock:
             self._proc_name_cache_hwnd = h
             self._proc_name_cache_val = val
@@ -1583,13 +1578,9 @@ class WatcherEngine:
                 return
             self._suggested_hwnd = 0  # 고르는 도중에 바꾸지 않게 한 번만 봐요.
         want = str(self._store.get_config().get("last_process") or "")
-        getter = getattr(self._capture, "get_window_process_name", None)
-        if not want or not callable(getter):
+        if not want:
             return
-        try:
-            same = [int(w["hwnd"]) for w in windows if _normalize_process_name(str(getter(int(w["hwnd"])) or "")) == want]
-        except Exception:
-            return
+        same = [int(w["hwnd"]) for w in windows if self._read_process_name(int(w["hwnd"])) == want]
         if len(same) == 1:
             with self._lock:
                 self._suggested_hwnd = same[0]
