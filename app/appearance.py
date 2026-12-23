@@ -15,6 +15,7 @@ try:
 except ImportError:  # pragma: no cover
     winreg = None  # type: ignore[assignment]
 
+# default · light 의 제목줄 · 로고 색은 web/theme.css 의 방송 띠 · 대표 보라 · 불빛과 같은 값이에요. 거기를 고치면 여기도 같이 고쳐요.
 THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
     "folklore": {
         "dark": True,
@@ -45,21 +46,21 @@ THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
     },
     "default": {
         "dark": True,
-        "caption": "#121216",
-        "text": "#efeff1",
-        "icon_bg": "#3b2d66",
-        "icon_fg": "#f3efff",
-        "dot": "#a970ff",
-        "border": "#604aa3",
+        "caption": "#140e24",
+        "text": "#ece7f8",
+        "icon_bg": "#9146ff",
+        "icon_fg": "#ffffff",
+        "dot": "#62d6a9",
+        "border": "#9146ff",
     },
     "light": {
         "dark": False,
-        "caption": "#f6f7f9",
-        "text": "#18181b",
-        "icon_bg": "#27272a",
+        "caption": "#281a43",
+        "text": "#f0ecfa",
+        "icon_bg": "#9146ff",
         "icon_fg": "#ffffff",
-        "dot": "#772ce8",
-        "border": "#3f3f46",
+        "dot": "#62d6a9",
+        "border": "#281a43",
     },
 }
 _FAVICON_ALLOWED_SIZES: frozenset[int] = frozenset({16, 20, 24, 32, 36, 40, 48, 64, 96, 128, 192, 256})

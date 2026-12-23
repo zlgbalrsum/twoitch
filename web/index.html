@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>투위치</title>
-  <meta id="themeColorMeta" name="theme-color" content="#1C1E21">
+  <meta id="themeColorMeta" name="theme-color" content="#140e24">
   <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="/favicon.svg?theme=default">
   <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/favicon.png?theme=default&size=256">
   <link id="appFaviconPng48" rel="icon" type="image/png" sizes="48x48" href="/favicon.png?theme=default&size=48">
@@ -58,7 +58,11 @@
       } catch (e) {}
     })();
   </script>
-    <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./design-shared.css">
+  <link rel="stylesheet" href="./theme.css">
+  <link rel="stylesheet" href="./icons.css">
+  <link rel="stylesheet" href="./parts.css">
+  <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="/custom-theme.css">
 </head>
 <body>
@@ -607,11 +611,11 @@
             <div class="panel-body">
               <div class="tts-switches">
                 <label class="check-row">
-                  <input type="checkbox" id="chkTtsEnabled">
+                  <input type="checkbox" class="switch" id="chkTtsEnabled">
                   <span>음성 켜기</span>
                 </label>
                 <label class="check-row">
-                  <input type="checkbox" id="chkTtsAutoPlay" checked>
+                  <input type="checkbox" class="switch" id="chkTtsAutoPlay" checked>
                   <span>새 답장 자동 재생</span>
                 </label>
               </div>
@@ -1507,8 +1511,8 @@
                       <input type="checkbox" id="chkFlexOnce">
                       <span class="chip-toggle-face" data-icon="clock">천천히 반값</span>
                     </label>
-                    <button type="button" class="btn btn-ghost btn-xs" id="btnQuickChips" data-icon="bolt" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
-                    <button type="button" class="btn btn-ghost btn-xs composer-sticker-btn" id="btnStickerPicker" data-icon="sticker" aria-expanded="false" aria-controls="stickerPopover" title="스티커 보내기">스티커</button>
+                    <button type="button" class="btn btn-icon" id="btnQuickChips" data-icon="bolt" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
+                    <button type="button" class="btn btn-icon composer-sticker-btn" id="btnStickerPicker" data-icon="sticker" aria-expanded="false" aria-controls="stickerPopover" title="스티커 보내기">스티커</button>
                     <div class="pilot-quick-actions" id="pilotQuickActions" hidden>
                       <button type="button" class="btn btn-xs" id="btnQuickPilotStep">대신 누르기</button>
                       <button type="button" class="btn btn-xs btn-success" id="btnQuickPilotStart">자동 시작</button>

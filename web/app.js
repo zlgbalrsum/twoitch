@@ -35,7 +35,7 @@
   const DEFAULT_VERTEX_REGION = "global";
   const DEFAULT_VERTEX_MODEL = CHAT.gemini.standard;
 
-  // 화자 이름표 색은 style.css 의 --tw-spk-1 ~ 6 에서 와요(색 값을 여기에 적지 않아요).
+  // 화자 이름표 색은 theme.css 의 --tw-spk-1 ~ 6 에서 와요(색 값을 여기에 적지 않아요).
   const SPEAKER_TONE_COUNT = 6;
 
   const CARD_EXT_RE = /\.(png|json|txt|md)$/i;
@@ -898,7 +898,7 @@
   function syncThemeChrome(theme, opts = {}) {
     const t = normalizeTheme(theme) || "default";
     const notify = Boolean(opts && opts.notify === true);
-    const caption = cssColorToHex("var(--ds-face-0)") || (el.themeColorMeta && el.themeColorMeta.getAttribute("content")) || "";
+    const caption = cssColorToHex("var(--head)") || (el.themeColorMeta && el.themeColorMeta.getAttribute("content")) || "";
     if (el.themeColorMeta && el.themeColorMeta.getAttribute("content") !== caption) {
       el.themeColorMeta.setAttribute("content", caption);
     }
@@ -1040,7 +1040,7 @@
   function ensureReadableColor(hex, isLight) {
     const clean = normalizeHexColor(hex);
     if (!clean) return null;
-    const bg = isLight ? [255, 255, 255] : [24, 24, 27];
+    const bg = isLight ? [235, 232, 244] : [42, 29, 68];
     const alpha = isLight ? 0.11 : 0.17;
     const minRatio = 4.5;
     const orig = hexToRgb(clean);
