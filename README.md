@@ -160,11 +160,12 @@
 
 ## 3단계 빠른 설치
 
-1. **Python 3.10 이상 설치**
-   - Windows용 Python 3.10 이상을 설치합니다(설치 첫 화면에서 `Add python.exe to PATH` 체크를 권장합니다).
+1. **Python 3.11 이상 설치**
+   - Windows용 Python 3.11 이상을 설치합니다(설치 첫 화면에서 `Add python.exe to PATH` 체크를 권장합니다).
    - 한글이나 공백이 들어 있는 폴더 경로에서도 그대로 실행됩니다.
 2. **필수 패키지 설치**
-   - `install-deps.bat`을 더블클릭하면 `requirements.txt`의 필수 패키지 3개(`mss`, `Pillow`, `requests`)를 자동으로 설치합니다.
+   - `install-deps.bat`을 더블클릭하면 `requirements.txt`의 필수 패키지 4개(`mss`, `Pillow`, `requests`, `urllib3`)를 자동으로 설치합니다.
+   - 새 판을 받은 뒤 `run.bat`이 패키지 판이 낮다고 하면 `install-deps.bat`을 한 번 더 누릅니다.
    - `numpy`는 선택 사항입니다(화면 비교 속도를 높여 주며, 없어도 `Pillow`로 자동 동작합니다).
    - `Node.js`도 선택 사항입니다(`Vertex (서비스 계정)` 직접 서명 모드에서만 필요합니다).
 3. **실행**

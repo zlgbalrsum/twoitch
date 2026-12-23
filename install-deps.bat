@@ -4,14 +4,14 @@ chcp 65001 >nul
 set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if %errorlevel% equ 0 goto USE_PY
 
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if %errorlevel% equ 0 goto USE_PYTHON
 
-echo [오류] Python 3.10 이상이 필요합니다.
-echo Python 공식 사이트에서 Python 3.10 이상을 설치한 뒤 다시 실행해 주세요.
+echo [오류] Python 3.11 이상이 필요합니다.
+echo Python 공식 사이트에서 Python 3.11 이상을 설치한 뒤 다시 실행해 주세요.
 echo https://www.python.org/downloads/
 pause
 endlocal

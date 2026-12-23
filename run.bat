@@ -4,13 +4,13 @@ chcp 65001 >nul
 set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if %errorlevel% equ 0 goto USE_PY
 
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if %errorlevel% equ 0 goto USE_PYTHON
 
-echo [오류] Python 3.10 이상이 필요합니다.
+echo [오류] Python 3.11 이상이 필요합니다.
 echo https://www.python.org/downloads/ 에서 설치한 뒤 다시 실행해 주세요.
 pause
 endlocal
@@ -25,12 +25,12 @@ set "PY_CMD=python"
 goto CHECK_DEPS
 
 :CHECK_DEPS
-%PY_CMD% -B -c "import mss, PIL, requests" >nul 2>&1
+%PY_CMD% -B "%~dp0app\deps.py"
 if %errorlevel% neq 0 goto MISSING_DEPS
 goto DO_RUN
 
 :MISSING_DEPS
-echo 필수 패키지가 설치되지 않았습니다. 먼저 install-deps.bat을 실행해 주세요.
+echo 위 패키지가 없거나 판이 낮아요. install-deps.bat을 다시 눌러 주세요.
 pause
 endlocal
 exit /b 1
