@@ -966,25 +966,21 @@ class WatcherEngine:
 
     def _sync_hotkeys(self) -> None:
         with self._hotkeys_lock:
+            # self._lock 을 쥔 채 불리기도 해서, 여기서는 그 잠금을 다시 기다리지 않아요(서로 기다리다 멈출 수 있어요).
             manager = self._hotkeys_manager
-            with self._lock:
-                wanted = self._hotkeys_wanted_locked()
-                if manager is None or wanted == self._hotkeys_held:
-                    return
-                self._hotkeys_held = wanted
-            if wanted:
-                status = manager.start()
-            else:
-                manager.stop()
-                status = {}
-            self.set_hotkeys_status(status)
+            wanted = self._hotkeys_wanted()
+            if manager is None or wanted == self._hotkeys_held:
+                return
+            self._hotkeys_held = wanted
+            status = manager.start() if wanted else manager.stop() or {}
+            self._hotkeys = {"f8": bool(status.get("f8")), "f9": bool(status.get("f9"))}
         taken = [k.upper() for k in ("f8", "f9") if wanted and not status.get(k)]
         if taken:
             self._emit_repeating_notice(
                 f"{' · '.join(taken)} 단축키를 다른 프로그램이 쓰고 있어요. 투위치 창을 누른 뒤에 쓰거나 화면 단추를 써 주세요.", "warn"
             )
 
-    def _hotkeys_wanted_locked(self) -> bool:
+    def _hotkeys_wanted(self) -> bool:
         return not self._shutdown_event.is_set() and bool(
             self._running
             or self._pilot_auto_running
@@ -994,11 +990,6 @@ class WatcherEngine:
             or self._pilot_deferred_action is not None
             or (self._busy and self._job_pilot)
         )
-
-    def set_hotkeys_status(self, status: dict[str, bool]) -> None:
-        with self._lock:
-            self._hotkeys = {"f8": bool(status.get("f8")), "f9": bool(status.get("f9"))}
-        self.broadcast_state()
 
     def _get_process_name_cached(self, hwnd: int, *, force: bool = False) -> str:
         """같은 hwnd에 대해 프로세스 이름을 캐시해 폴링 오버헤드를 없앱니다."""
@@ -1347,7 +1338,7 @@ class WatcherEngine:
                 "sent_count": self._sent_count,
                 "max_calls": int(cfg["max_calls"]),
                 "hotkeys": dict(self._hotkeys),
-                "hotkeys_wanted": self._hotkeys_wanted_locked(),
+                "hotkeys_wanted": self._hotkeys_wanted(),
                 "card": card_summary,
                 "port": self._port,
                 "active_session_id": self._active_session_id,
