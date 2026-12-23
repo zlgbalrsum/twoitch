@@ -251,6 +251,14 @@ def _sticker_name_map(cfg: dict[str, Any]) -> dict[str, str]:
 
 
 MAX_MESSAGE_CHARS = 12000
+_ANSWER_NOT_SAVED = "답은 받았는데 저장을 못 했어요."
+
+
+def _why_not_saved(exc: BaseException) -> str:
+    """파일 경로(사용자 이름이 들어 있어요) 없이 저장 실패의 까닭만 적습니다."""
+    return str(getattr(exc, "strerror", None) or (type(exc).__name__ if isinstance(exc, OSError) and exc.filename else exc))[:200]
+
+
 _HISTORY_MESSAGE_CHARS = 4000
 
 
@@ -894,6 +902,13 @@ class WatcherEngine:
             }
         )
         self._sessions_cache = None
+
+    def _save_or_tell_locked(self, text: str, **kwargs: Any) -> None:
+        """저장이 안 돼도 하던 일을 이어 가고 까닭만 알려요. 대화는 메모리에 있어 다음 저장 때 같이 적혀요."""
+        try:
+            self._save_active_session_locked(**kwargs)
+        except Exception as exc:
+            self._emit_repeating_notice(f"{text} 화면에는 그대로 있고, 다음에 저장할 때 같이 적어요. ({_why_not_saved(exc)})", "error")
 
     def _load_or_init_session(self) -> None:
         cfg_sid = str(self._store.get_config().get("active_session_id") or "").strip().lower()
@@ -2057,7 +2072,7 @@ class WatcherEngine:
                     self._summarized_count = count
             self._regen_job = None
             self._trim_messages_locked()
-            self._save_active_session_locked()
+            self._save_or_tell_locked("대화를 저장하지 못했어요." if restore else _ANSWER_NOT_SAVED)
         if restore:
             self._broadcast("messages_reload", {})
         return restore
@@ -5086,7 +5101,7 @@ class WatcherEngine:
         for m in self._messages:
             if m.get("id") == job.get("exclude_msg_id") and m.get("has_image"):
                 m["has_image"] = False
-                self._save_active_session_locked()
+                self._save_or_tell_locked("대화를 저장하지 못했어요.")
         self._emit_repeating_notice("그사이 감시를 멈추거나 창을 바꿔 화면 없이 글만 보냈어요.", "info")
 
     def _process_job(self, job: dict[str, Any]) -> None:
@@ -5448,7 +5463,8 @@ class WatcherEngine:
                         pilot_msg_idx=cur_m_idx if is_pilot else None,
                     )
                     self._pilot_last_emitted_ts = now_emit
-                    self._save_active_session_locked(
+                    self._save_or_tell_locked(
+                        _ANSWER_NOT_SAVED,
                         expected_sid=start_sid,
                         source_mode_override=job_source_mode or None,
                         source_process_override=job_source_process if job_source_mode else None,
@@ -5640,7 +5656,8 @@ class WatcherEngine:
                             elif self._last_sent_sig is not None:
                                 self._last_commented_sig = self._last_sent_sig
                     if same_session and (new_msgs or updated_stream_events):
-                        self._save_active_session_locked(
+                        self._save_or_tell_locked(
+                            _ANSWER_NOT_SAVED,
                             expected_sid=start_sid,
                             source_mode_override=job_source_mode or None,
                             source_process_override=job_source_process if job_source_mode else None,
