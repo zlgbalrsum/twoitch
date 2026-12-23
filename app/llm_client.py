@@ -333,6 +333,9 @@ _PARAM_REJECT_RE = re.compile(
     r"not\s+allowed|cannot\s+both|only\s+the\s+default|incompatible|instead",
     re.IGNORECASE,
 )
+_VALUE_REJECT_RE = re.compile(r"invalid\s+value|(?:supported|allowed|valid)\s+values|must\s+be\s+one\s+of|expected\s+one\s+of", re.IGNORECASE)
+_ALLOWED_VALUES_RE = re.compile(r"(?:values\s+are|one\s+of)\b(.*)", re.IGNORECASE | re.DOTALL)
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504, 529})
 _STALE_RETRY_SEC = 2.0
 _STREAM_ERROR_RE = re.compile(
@@ -406,9 +409,38 @@ def clear_param_cache() -> None:
         _openai_param_fixes.clear()
 
 
-def _openai_param_fix(detail: str, payload: dict[str, Any]) -> str:
+def _openai_error_param(resp: requests.Response) -> str:
+    """오류에 딸려 온 칸 이름(error.param)을 읽습니다. 없으면 빈 값."""
+    try:
+        err = response_json(resp).get("error")
+        return str(err.get("param") or "") if isinstance(err, dict) else ""
+    except Exception:
+        return ""
+
+
+def _effort_value_fix(low: str, param: str, current: str) -> str:
+    """생각 깊이의 「값」을 거절한 오류면, 서버가 된다고 한 값 가운데 가장 가까운 것으로 바꾸는 조정 이름을 돌려줍니다."""
+    if not _VALUE_REJECT_RE.search(low):
+        return ""
+    listed = _ALLOWED_VALUES_RE.search(low)
+    allowed = [v for v in _EFFORT_ORDER if v != current and listed and re.search(rf"\b{v}\b", listed.group(1))]
+    named = "effort" in (param or low)
+    if not named and (param or not allowed or not re.search(rf"['\"`]{re.escape(current)}['\"`]", low)):
+        return ""
+    if not allowed:
+        return f"effort_{current}_low" if current in ("none", "minimal") else "drop_reasoning_effort"
+    at = _EFFORT_ORDER.index(current) if current in _EFFORT_ORDER else 0
+    return f"effort_{current}_{min(allowed, key=lambda v: abs(_EFFORT_ORDER.index(v) - at))}"
+
+
+def _openai_param_fix(detail: str, payload: dict[str, Any], param: str = "") -> str:
     """서버가 특정 매개변수를 거부한 오류면 어떤 조정이 필요한지 이름을 반환합니다."""
-    low = str(detail or "").lower()
+    param = str(param or "").lower()
+    if "reasoning_effort" in payload:
+        fix = _effort_value_fix(str(detail or "").lower(), param, str(payload["reasoning_effort"]))
+        if fix:
+            return fix
+    low = f"{detail or ''} {param}".lower()
     if not _PARAM_REJECT_RE.search(low):
         return ""
     if "max_tokens" in payload and "max_completion_tokens" in low:
@@ -418,7 +450,7 @@ def _openai_param_fix(detail: str, payload: dict[str, Any]) -> str:
     if "reasoning_effort" in payload and ("reasoning_effort" in low or "reasoning.effort" in low or "reasoning effort" in low):
         # 칸이 아니라 값만 거절한 것이면 빼지 않고 「낮음」으로 올려요. 빼면 모델 기본값(대개 보통)으로 더 오래 생각해요.
         if payload["reasoning_effort"] in ("none", "minimal") and re.search(r"\bvalues?\b", low):
-            return f"raise_effort_{payload['reasoning_effort']}"
+            return f"effort_{payload['reasoning_effort']}_low"
         return "drop_reasoning_effort"
     if "top_p" in payload and "top_p" in low:
         return "drop_top_p"
@@ -434,9 +466,10 @@ def _apply_openai_param_fixes(payload: dict[str, Any], fixes: Iterable[str]) -> 
             out["max_completion_tokens"] = out.pop("max_tokens")
         elif fix == "use_max_tokens" and "max_completion_tokens" in out:
             out["max_tokens"] = out.pop("max_completion_tokens")
-        elif fix.startswith("raise_effort_"):
-            if out.get("reasoning_effort") == fix[len("raise_effort_") :]:
-                out["reasoning_effort"] = "low"
+        elif fix.startswith("effort_"):
+            _, old, new = fix.split("_")
+            if out.get("reasoning_effort") == old:
+                out["reasoning_effort"] = new
         elif fix.startswith("drop_"):
             out.pop(fix[len("drop_") :], None)
     return out
@@ -2111,7 +2144,7 @@ def call_llm(
                 headers["Authorization"] = f"Bearer {access_token}"
                 continue
             if provider == "openai_compat" and resp.status_code in (400, 422):
-                fix = _openai_param_fix(_extract_error_detail(resp), active_payload)
+                fix = _openai_param_fix(_extract_error_detail(resp), active_payload, _openai_error_param(resp))
                 if fix and fix not in tried_param_fixes:
                     tried_param_fixes.add(fix)
                     _close_resp(resp)
