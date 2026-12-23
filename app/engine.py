@@ -1057,7 +1057,7 @@ class WatcherEngine:
                 return
         self.stop()
         with self._lock:
-            self._refresh_status_locked(self._store.get_config(), override=("idle", "창이 닫혀 감시를 멈췄어요"))
+            self._refresh_status_locked(self._store.get_config(), override=("idle", "창이 닫혀 보기를 멈췄어요"))
 
     def _broadcast(self, event: str, data: dict[str, Any]) -> None:
         with self._sub_lock:
@@ -1436,7 +1436,7 @@ class WatcherEngine:
     def _check_pilot_target(self, hwnd: int) -> None:
         with self._lock:
             if self._running and self._target_hwnd and self._target_hwnd != hwnd:
-                raise ValueError("감시 중인 창과 다른 창이에요. 감시를 멈춘 뒤 다시 시작해 주세요.")
+                raise ValueError("보고 있는 창과 다른 창이에요. 보기를 멈춘 뒤 다시 시작해 주세요.")
 
     def start(self, hwnd: int, title: str | None = None) -> dict[str, Any]:
         h_int = int(hwnd)
@@ -1527,7 +1527,7 @@ class WatcherEngine:
             return ""
         if self._running:
             return "일시정지 중이라 화면을 보내지 않아요. 다시 시작한 뒤 눌러 주세요."
-        return "감시가 꺼져 있어 화면을 보내지 않아요. 「감시 시작」을 누른 뒤 다시 해 주세요."
+        return "보기가 꺼져 있어 화면을 보내지 않아요. 「보기 시작」을 누른 뒤 다시 해 주세요."
 
     def _limit_reached_locked(self, cfg: dict[str, Any]) -> bool:
         """이미 보냈거나 보내려고 줄 서 있는 요청까지 더해 호출 한도에 닿았는지 봅니다."""
@@ -1555,7 +1555,7 @@ class WatcherEngine:
         self._pilot_next_ts = 0.0
         self._clear_pilot_pending_and_deferred_locked()
         why = "키 · 잔액 · 권한 문제로 거절돼" if fatal else f"AI 호출이 {self._consec_failures}번 이어서 실패해"
-        return f"{why} 감시를 일시정지했어요. 연결 설정을 확인한 뒤 다시 시작해 주세요."
+        return f"{why} 보기를 일시정지했어요. 연결 설정을 확인한 뒤 다시 시작해 주세요."
 
     def stop_watcher(self) -> dict[str, Any]:
         """stop()의 호환 별칭입니다."""
@@ -2546,8 +2546,8 @@ class WatcherEngine:
             self.emit_notice("이전 응답을 생성 중이에요.", "info")
             return {"ok": True, "accepted": False, "reason": "이전 응답을 생성 중이에요.", "state": self.get_state()}
         if not hwnd:
-            self.emit_notice("감시할 게임 창을 먼저 선택해 주세요.", "warn")
-            return {"ok": True, "accepted": False, "reason": "감시할 게임 창을 먼저 선택해 주세요.", "state": self.get_state()}
+            self.emit_notice("볼 게임 창을 먼저 선택해 주세요.", "warn")
+            return {"ok": True, "accepted": False, "reason": "볼 게임 창을 먼저 선택해 주세요.", "state": self.get_state()}
         with self._lock:
             refused = self._screen_off_reason_locked() or (_LIMIT_MESSAGE if self._limit_reached_locked(cfg) else "")
         if refused:
@@ -2789,7 +2789,7 @@ class WatcherEngine:
             self._emit_repeating_notice(
                 "화면을 찍지 못해 글만 보냈어요. 게임 창이 최소화되어 있지 않은지 확인해 주세요."
                 if attach_screen
-                else "감시가 꺼져 있거나 일시정지라 화면 없이 글만 보냈어요.",
+                else "보기가 꺼져 있거나 일시정지라 화면 없이 글만 보냈어요.",
                 "info",
             )
 
@@ -4750,7 +4750,7 @@ class WatcherEngine:
                 self._check_viewers()
                 self._poll_once()
             except Exception as exc:
-                self._emit_repeating_notice(f"감시 중 오류가 발생했어요: {exc}", "error")
+                self._emit_repeating_notice(f"보는 중 오류가 발생했어요: {exc}", "error")
 
     def _poll_once(self) -> None:
         cfg = self._store.get_config()
@@ -4783,7 +4783,7 @@ class WatcherEngine:
                 self._proc_name_cache_val = ""
                 self._sync_watch_mode_locked(cfg)
                 self._refresh_status_locked(cfg, override=("error", "대상 창이 닫혔어요"))
-            self.emit_notice("감시하던 게임 창이 닫혀 감시를 멈췄어요.", "warn")
+            self.emit_notice("보던 게임 창이 닫혀 보기를 멈췄어요.", "warn")
             self.broadcast_state()
             return
 
@@ -4873,7 +4873,7 @@ class WatcherEngine:
                     self._pending = False
                     if not self._warned_limit:
                         self._warned_limit = True
-                        notice_to_emit = ("설정한 최대 호출 횟수에 도달해 자동 감시를 멈췄어요. 초기화 버튼으로 계속할 수 있어요.", "warn")
+                        notice_to_emit = ("설정한 최대 호출 횟수에 도달해 자동 보기를 멈췄어요. 초기화 버튼으로 계속할 수 있어요.", "warn")
                 elif cfg.get("skip_flat", True) and self._capture.frame_std(sig) < _FLAT_STD_LIMIT:
                     self._pending = False
                 else:
@@ -5027,7 +5027,7 @@ class WatcherEngine:
             if m.get("id") == job.get("exclude_msg_id") and m.get("has_image"):
                 m["has_image"] = False
                 self._save_active_session_locked()
-        self._emit_repeating_notice("그사이 감시를 멈추거나 창을 바꿔 화면 없이 글만 보냈어요.", "info")
+        self._emit_repeating_notice("그사이 보기를 멈추거나 창을 바꿔 화면 없이 글만 보냈어요.", "info")
 
     def _process_job(self, job: dict[str, Any]) -> None:
         cfg: dict[str, Any] = {}

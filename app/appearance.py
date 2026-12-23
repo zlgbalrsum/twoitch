@@ -6,6 +6,7 @@ import io
 import os
 import re
 import threading
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter
@@ -15,7 +16,6 @@ try:
 except ImportError:  # pragma: no cover
     winreg = None  # type: ignore[assignment]
 
-# default · light 의 제목줄 · 로고 색은 web/theme.css 의 방송 띠 · 대표 보라 · 불빛과 같은 값이에요. 거기를 고치면 여기도 같이 고쳐요.
 THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
     "folklore": {
         "dark": True,
@@ -44,25 +44,60 @@ THEME_CHROME_PALETTE: dict[str, dict[str, Any]] = {
         "dot": "#c2410c",
         "border": "#3b4c66",
     },
-    "default": {
-        "dark": True,
-        "caption": "#140e24",
-        "text": "#ece7f8",
-        "icon_bg": "#9146ff",
-        "icon_fg": "#ffffff",
-        "dot": "#62d6a9",
-        "border": "#9146ff",
-    },
-    "light": {
-        "dark": True,  # 방송 띠는 낮에도 짙어서 창 단추 그림은 밝아야 보여요
-        "caption": "#281a43",
-        "text": "#f0ecfa",
-        "icon_bg": "#9146ff",
-        "icon_fg": "#ffffff",
-        "dot": "#62d6a9",
-        "border": "#281a43",
-    },
 }
+
+
+# default · light 의 창 제목줄 · 로고 색은 따로 적지 않고 화면 색 원본(web/theme.css)에서 읽어요.
+_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+_THEME_CHROME_SOURCE: dict[str, tuple[str, dict[str, str]]] = {
+    "default": (":root", {"border": "--tw-main"}),
+    "light": (':root[data-theme="light"]', {"border": "--tw-strip"}),
+}
+_THEME_CHROME_VARS: dict[str, str] = {
+    "caption": "--tw-strip",
+    "text": "--tw-strip-text",
+    "icon_bg": "--tw-main",
+    "icon_fg": "--tw-on-main",
+    "dot": "--tw-strip-live",
+}
+
+
+def read_web_theme_vars(web_dir: Path, selector: str) -> dict[str, str]:
+    """web 의 색 원본에서 한 판의 CSS 변수를 읽습니다. 처음 판(:root) 위에 그 판의 값을 덮어요."""
+    found: dict[str, str] = {}
+    css = "\n".join((web_dir / name).read_text(encoding="utf-8") for name in ("design-shared.css", "theme.css"))
+    blocks = re.findall(r"^(:root[^\s{]*)\s*\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", css, flags=re.S), flags=re.M)
+    for want in dict.fromkeys((":root", selector)):
+        for head, body in blocks:
+            if head == want:
+                found.update((k, v.strip()) for k, v in re.findall(r"(--[\w-]+)\s*:\s*([^;]+);", body))
+    return found
+
+
+def _load_web_chrome(theme: str) -> dict[str, Any] | None:
+    selector, extra = _THEME_CHROME_SOURCE[theme]
+    try:
+        values = read_web_theme_vars(_WEB_DIR, selector)
+    except (OSError, UnicodeDecodeError):
+        return None
+    pal: dict[str, Any] = {"dark": True}  # 방송 띠는 낮에도 짙어서 창 단추 그림은 밝아야 보여요
+    for key, name in {**_THEME_CHROME_VARS, **extra}.items():
+        value = values.get(name, "")
+        for _ in range(4):
+            ref = re.fullmatch(r"var\((--[\w-]+)\)", value)
+            if not ref:
+                break
+            value = values.get(ref.group(1), "")
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+            return None
+        pal[key] = value.lower()
+    return pal
+
+
+# 화면 파일을 못 읽으면 가장 가까운 옛 판 색으로 켜요.
+THEME_CHROME_PALETTE["default"] = _load_web_chrome("default") or dict(THEME_CHROME_PALETTE["halo_dark"])
+THEME_CHROME_PALETTE["light"] = _load_web_chrome("light") or dict(THEME_CHROME_PALETTE["halo_light"])
+
 _FAVICON_ALLOWED_SIZES: frozenset[int] = frozenset({16, 20, 24, 32, 36, 40, 48, 64, 96, 128, 192, 256})
 _FAVICON_DEFAULT_PNG_SIZE = 256
 _FAVICON_ICO_SIZES: tuple[tuple[int, int], ...] = (

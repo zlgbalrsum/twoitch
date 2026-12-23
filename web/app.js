@@ -515,6 +515,7 @@
     memoryWaitText: $("memoryWaitText"),
     btnMemoryNow: $("btnMemoryNow"),
     btnScrollBottom: $("btnScrollBottom"),
+    scrollBottomFace: $("scrollBottomFace"),
     composerForm: $("composerForm"),
     chkAttachScreen: $("chkAttachScreen"),
     btnQuickChips: $("btnQuickChips"),
@@ -1038,10 +1039,9 @@
     ];
   }
 
-  function ensureReadableColor(hex, isLight) {
+  function ensureReadableColor(hex, isLight, bg) {
     const clean = normalizeHexColor(hex);
-    if (!clean) return null;
-    const bg = isLight ? [235, 232, 244] : [42, 29, 68];
+    if (!clean || !bg) return null;
     const alpha = isLight ? 0.11 : 0.17;
     const minRatio = 4.5;
     const orig = hexToRgb(clean);
@@ -1130,11 +1130,22 @@
       .join("")}`;
   }
 
+  // 이름 색을 견줄 면은 theme.css 의 --tw-name-ground 예요. 낮밤이 바뀔 때만 다시 읽어요.
+  function nameGroundRgb() {
+    const theme = document.documentElement.dataset.theme || "";
+    if (!state.nameGround || state.nameGround.theme !== theme) {
+      const rgb = hexToRgb(cssColorToHex("var(--tw-name-ground)"));
+      if (!rgb) return null;
+      state.nameGround = { theme, rgb };
+    }
+    return state.nameGround.rgb;
+  }
+
   function pickSpeakerTheme(speaker) {
     const light = isLightTheme(state.theme);
     const custom = findSpeakerColor(speaker);
     if (custom) {
-      const readable = ensureReadableColor(custom, light);
+      const readable = ensureReadableColor(custom, light, nameGroundRgb());
       if (readable) return readable;
     }
     const key = normalizeSpeakerName(speaker) || String(speaker || "");
@@ -1677,7 +1688,7 @@
     if (!sel) return;
     const locked = isTargetLocked();
     sel.disabled = locked;
-    sel.title = locked ? "감시나 대리 플레이를 멈추면 다른 창을 고를 수 있어요" : "";
+    sel.title = locked ? "보기나 대리 플레이를 멈추면 다른 창을 고를 수 있어요" : "";
     const known = state.targetHwnd ? String(state.targetHwnd) : "";
     if (locked && state.pickedHwnd !== null) setPickedHwnd(null);
     // 고른 창이 목록에서 사라졌으면 지난 게임으로 돌아가지 않고 빈칸으로 둬요.
@@ -2466,7 +2477,7 @@
       }
       clearPreviewImage(
         el.chkPreview.checked
-          ? "감시를 시작하면 화면 미리보기가 표시됩니다."
+          ? "보기를 시작하면 화면 미리보기가 표시됩니다."
           : "미리보기 표시가 꺼져 있습니다."
       );
       return;
@@ -8366,7 +8377,7 @@
   async function startWatcher() {
     const raw = el.windowSelect.value;
     if (!raw) {
-      showToast("먼저 감시할 게임 창을 선택하세요.", "warn");
+      showToast("먼저 볼 게임 창을 선택하세요.", "warn");
       return;
     }
     const hwnd = Number(raw);
@@ -8376,13 +8387,13 @@
     try {
       const res = await apiFetch("/api/watcher/start", { method: "POST", body: { hwnd, title } });
       if (res && res.state) applyState(res.state);
-      showToast("화면 감시를 시작했습니다.", "ok");
+      showToast("화면 보기를 시작했어요.", "ok");
       if (state.layoutMode === "theater" && Number.isInteger(hwnd) && hwnd > 0) {
         enableDockWithRetry(hwnd, { maximizeApp: false });
       }
     } catch (err) {
       el.btnStart.disabled = state.running;
-      showToast(`감시 시작 실패: ${formatError(err)}`, "err");
+      showToast(`보기 시작 실패: ${formatError(err)}`, "err");
     }
   }
 
@@ -8391,10 +8402,10 @@
     try {
       const res = await apiFetch("/api/watcher/stop", { method: "POST" });
       if (res && res.state) applyState(res.state);
-      showToast("화면 감시를 중지했습니다.");
+      showToast("화면 보기를 멈췄어요.");
     } catch (err) {
       el.btnStop.disabled = !state.running;
-      showToast(`감시 중지 실패: ${formatError(err)}`, "err");
+      showToast(`보기 멈춤 실패: ${formatError(err)}`, "err");
     }
   }
 
@@ -8464,7 +8475,7 @@
     });
     state.autoFollow = true;
     state.unreadBelow = 0;
-    el.btnScrollBottom.dataset.unread = "0";
+    el.scrollBottomFace.dataset.unread = "0";
     el.btnScrollBottom.hidden = true;
   }
 
@@ -9576,7 +9587,7 @@
         scrollToBottom(false);
       } else {
         state.unreadBelow += 1;
-        el.btnScrollBottom.dataset.unread = String(Math.min(99, state.unreadBelow));
+        el.scrollBottomFace.dataset.unread = String(Math.min(99, state.unreadBelow));
         el.btnScrollBottom.hidden = false;
       }
     }
@@ -10953,7 +10964,7 @@
       state.autoFollow = near;
       if (near) {
         state.unreadBelow = 0;
-        el.btnScrollBottom.dataset.unread = "0";
+        el.scrollBottomFace.dataset.unread = "0";
         el.btnScrollBottom.hidden = true;
       } else if (el.chatList.children.length > 0) {
         el.btnScrollBottom.hidden = false;

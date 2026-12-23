@@ -1,4 +1,4 @@
-/* 투위치 고유 색과 꾸밈. 색은 이 파일 한 곳에서만 정해요.
+/* 투위치 고유 색과 꾸밈. 색은 이 파일 한 곳에서만 정해요(창 제목줄과 로고 색도 app/appearance.py 가 여기서 읽어 가요).
    읽는 차례: design-shared.css(뼈대 값 · 자동 생성) → theme.css(색) → icons.css(그림) → parts.css(부품) → style.css(화면).
    크기 · 간격 · 모서리 · 글자 단계 · 움직임은 design-shared.css 의 --ds-* 를 그대로 써요. 여기서 다시 정하지 않아요. */
 
@@ -38,6 +38,8 @@
   --tw-bad: #f2958d;
   --tw-bad-face: #562d2d;
   --tw-veil: rgba(2, 7, 14, 0.6);
+  /* 직접 고른 이름 색을 읽히게 맞출 때 견주는 면: 그 판에서 글자가 가장 안 읽히는 면이에요(app.js 가 읽어요) */
+  --tw-name-ground: var(--panel);
 }
 
 /* ---------- 낮 ---------- */
@@ -66,6 +68,7 @@
   --tw-bad: #b3302e;
   --tw-bad-face: #fde0de;
   --tw-veil: rgba(17, 29, 49, 0.42);
+  --tw-name-ground: var(--bg);
 }
 
 /* ---------- 낮밤이 같은 것 ---------- */
@@ -75,6 +78,10 @@
   --tw-strip-icon: #b18ef6;
   --tw-strip-live: #62d6a9;
   --tw-strip-bad: #f2958d;
+
+  /* 초점 테와 끈 스위치 */
+  --tw-focus: var(--accent2);
+  --tw-off: var(--muted);
 
   /* 꾸밈 */
   --tw-r-point: 3px;                                            /* 말풍선의 뾰족한 모서리 */
@@ -95,6 +102,7 @@
   --tw-page: var(--ds-space-page);
   --tw-card: var(--ds-space-card);
   --tw-head: var(--ds-frame-head);
+  --tw-strip-line: 26px;                                        /* 좁은 화면 띠의 둘째 줄 */
   --tw-sidebar: 440px;
 }
 

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>투위치</title>
-  <meta id="themeColorMeta" name="theme-color" content="#140e24">
+  <meta id="themeColorMeta" name="theme-color"><!-- 값은 theme.css 의 방송 띠 색을 app.js 가 넣어요 -->
   <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="/favicon.svg?theme=default">
   <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/favicon.png?theme=default&size=256">
   <link id="appFaviconPng48" rel="icon" type="image/png" sizes="48x48" href="/favicon.png?theme=default&size=48">
@@ -175,8 +175,8 @@
               </div>
 
               <div class="btn-row">
-                <button type="button" class="btn btn-success btn-sm flex-1" id="btnStart">감시 시작</button>
-                <button type="button" class="btn btn-danger btn-sm flex-1" id="btnStop" disabled>감시 중지</button>
+                <button type="button" class="btn btn-success btn-sm flex-1" id="btnStart">보기 시작</button>
+                <button type="button" class="btn btn-danger btn-sm flex-1" id="btnStop" disabled>보기 멈춤</button>
               </div>
 
               <label class="check-row">
@@ -186,7 +186,7 @@
 
               <div class="preview-box" id="previewBox" data-shield="none">
                 <img id="previewImg" class="preview-img" alt="게임 창 미리보기" hidden>
-                <div class="preview-empty" id="previewEmpty">감시를 시작하면 화면 미리보기가 표시됩니다.</div>
+                <div class="preview-empty" id="previewEmpty">보기를 시작하면 화면 미리보기가 표시됩니다.</div>
                 <div class="preview-shield-veil" id="previewShieldVeil" aria-hidden="true">화면 가림 · 마우스를 올리면 잠깐 보여요</div>
                 <span class="pilot-target-dot" id="pilotTargetDot" aria-hidden="true" hidden></span>
               </div>
@@ -220,7 +220,7 @@
 
               <div class="divider"></div>
               <div class="btn-row">
-                <button type="button" class="btn btn-sm flex-1" data-action="quit-app" title="감시를 멈추고 프로그램을 완전히 꺼요">투위치 종료</button>
+                <button type="button" class="btn btn-sm flex-1" data-action="quit-app" title="보기를 멈추고 프로그램을 완전히 꺼요">투위치 종료</button>
               </div>
             </div>
           </details>
@@ -1421,7 +1421,7 @@
                   <div>
                     <h2 class="onboarding-title">같이 볼 준비를 해요</h2>
                     <p class="onboarding-sub">세 가지만 맞추면 캐릭터가 게임 화면을 같이 보며 말을 걸어요.</p>
-                    <p class="onboarding-sub">감시하는 동안 고른 창의 화면이 연결한 외부 AI 로 나가요. 그 위에 겹친 다른 창과 알림도 같이 찍히니, 보이면 안 되는 것은 치워 주세요.</p>
+                    <p class="onboarding-sub">보는 동안 고른 창의 화면이 연결한 외부 AI 로 나가요. 그 위에 겹친 다른 창과 알림도 같이 찍히니, 보이면 안 되는 것은 치워 주세요.</p>
                   </div>
                 </div>
                 <ol class="onboarding-steps" id="onboardingSteps">
@@ -1449,7 +1449,7 @@
                     <button type="button" class="onboarding-step" data-onboard-step="run" data-onboard-tab="watch">
                       <span class="step-num mono" aria-hidden="true">3</span>
                       <span class="step-body">
-                        <strong>감시 시작</strong>
+                        <strong>보기 시작</strong>
                         <span>화면이 바뀌면 반응하고, 언제든 말을 걸 수 있어요.</span>
                       </span>
                       <span class="step-state" aria-hidden="true"></span>
@@ -1474,7 +1474,7 @@
             </div>
           </div>
 
-          <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" data-icon="arrow-down" hidden>최신 글로 이동</button>
+          <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden><span class="scroll-bottom-face" id="scrollBottomFace" data-icon="arrow-down">최신 글로 이동</span></button>
 
           <div class="pilot-confirm-wrap banner" id="pilotConfirmBanner" role="region" aria-label="대리 플레이 확인 요청" hidden>
             <div class="pilot-confirm-inner">

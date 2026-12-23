@@ -310,7 +310,7 @@
 
 .control:focus,
 .control:focus-visible {
-  --tw-ring: inset 0 0 0 var(--ds-size-focus) var(--accent2);
+  --tw-ring: inset 0 0 0 var(--ds-size-focus) var(--tw-focus);
   outline: var(--ds-size-focus) solid transparent;
 }
 
@@ -328,7 +328,7 @@
 
 select.control {
   appearance: none;
-  padding-right: 34px;
+  padding-right: var(--ds-size-control);
   /* 화살표는 그림 주소라 색 변수를 못 써요. 낮밤 모두 읽히는 회보라 하나로 둬요. */
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b80a6' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
@@ -517,7 +517,8 @@ input[type="checkbox"]:disabled {
   100% { scale: 1; }
 }
 
-/* ---------- 스위치 ---------- */
+/* ---------- 스위치 ----------
+   끈 것은 테와 손잡이가 흐린 글자색, 켠 것은 대표 보라에 흰 손잡이예요. */
 .switch {
   appearance: none;
   position: relative;
@@ -525,7 +526,7 @@ input[type="checkbox"]:disabled {
   width: var(--ds-parts-switch-width);
   height: var(--ds-parts-switch-height);
   margin: 0;
-  border: var(--ds-size-hair) solid var(--line2);
+  border: var(--ds-size-hair) solid var(--tw-off);
   border-radius: var(--ds-radius-round);
   background: var(--panel2);
   cursor: pointer;
@@ -540,9 +541,8 @@ input[type="checkbox"]:disabled {
   width: var(--ds-parts-switch-knob);
   height: var(--ds-parts-switch-knob);
   border-radius: 50%;
-  background: var(--tw-knob);
-  box-shadow: 0 0 0 var(--ds-size-hair) var(--line2);
-  transition: translate var(--ds-motion-lift);
+  background: var(--tw-off);
+  transition: translate var(--ds-motion-lift), background-color var(--ds-motion-lift);
 }
 
 .switch:checked {
@@ -552,7 +552,7 @@ input[type="checkbox"]:disabled {
 
 .switch:checked::after {
   translate: calc(var(--ds-parts-switch-width) - var(--ds-parts-switch-knob) - 6px) 0;
-  box-shadow: none;
+  background: var(--tw-knob);
 }
 
 /* ---------- 고르기 묶음 ---------- */
@@ -618,7 +618,7 @@ input[type="checkbox"]:disabled {
 
 .seg-item input:focus-visible + span,
 .chip-toggle input:focus-visible + .chip-toggle-face {
-  outline: var(--ds-size-focus) solid var(--accent2);
+  outline: var(--ds-size-focus) solid var(--tw-focus);
   outline-offset: 1px;
 }
 
@@ -648,7 +648,10 @@ input[type="checkbox"]:disabled {
 }
 
 /* 막대의 채운 쪽과 빈 쪽은 손잡이의 테두리 그림을 양옆으로 늘여 그려요(값을 따로 넘기지 않아도 따라가요) */
+/* 누르는 높이는 보이는 막대보다 커요. 아래 설명 줄이나 다음 칸이 덮지 않게 위에 둬요 */
 .range {
+  position: relative;
+  z-index: 1;
   --tw-track: linear-gradient(90deg, var(--accent-icon) 50%, var(--line2) 0) 0 1 / calc(50% - 2px) 100vw / 0 100vw;
   appearance: none;
   width: 100%;
@@ -680,6 +683,16 @@ input[type="checkbox"]:disabled {
   background: var(--tw-knob);
   border-image: var(--tw-track);
   box-shadow: inset 0 0 0 var(--ds-size-hair) var(--line2);
+}
+
+/* 초점 테는 막대가 아니라 덩어리에 둘러요(이름 · 값 글자에 닿지 않게) */
+.field:has(> .range:focus-visible) {
+  outline: var(--ds-size-focus) solid var(--tw-focus);
+  outline-offset: 1px;
+}
+
+.field > .range:focus-visible {
+  outline-color: transparent;
 }
 
 /* ---------- 결과 줄 · 파일 놓는 자리 ---------- */
@@ -734,7 +747,7 @@ input[type="checkbox"]:disabled {
 }
 
 .dropzone:has(.dropzone-input:focus-visible) {
-  outline: var(--ds-size-focus) solid var(--accent2);
+  outline: var(--ds-size-focus) solid var(--tw-focus);
   outline-offset: 1px;
 }
 
@@ -883,6 +896,7 @@ input[type="checkbox"]:disabled {
 .topbar {
   --tw-icon: var(--tw-strip-text);
   --tw-icon-piece: var(--tw-strip-icon);
+  --tw-focus: var(--tw-strip-icon);
   position: relative;
   z-index: 30;
   flex: none;
@@ -909,10 +923,6 @@ input[type="checkbox"]:disabled {
 
 .topbar .btn-icon.btn-danger {
   color: var(--tw-strip-bad);
-}
-
-.topbar :focus-visible {
-  outline-color: var(--tw-strip-icon);
 }
 
 .topbar-left,
@@ -1073,10 +1083,16 @@ input[type="checkbox"]:disabled {
   }
 }
 
+/* 제품 이름은 로고가 대신하고, 상태 글이 잘리지 않게 자리를 내줘요 */
+@media (max-width: 700px) {
+  .brand-title {
+    display: none;
+  }
+}
+
 /* 좁은 화면의 띠는 두 줄: 단추 줄 / 보는 중 줄 */
 @media (max-width: 560px) {
   .topbar {
-    --tw-strip-line: 26px;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
     grid-template-rows: var(--topbar-h) var(--tw-strip-line);
@@ -1091,7 +1107,6 @@ input[type="checkbox"]:disabled {
     justify-content: flex-end;
   }
 
-  .brand-title,
   .tb-sep {
     display: none;
   }
@@ -1214,7 +1229,8 @@ input[type="checkbox"]:disabled {
 .msg-avatar::after {
   content: "";
   position: absolute;
-  inset: calc(-1 * (var(--ds-lining) + var(--ds-frame-line)));
+  /* 얼굴 칸은 크기가 여럿이라 누르는 칸에서 모자란 만큼만 채워요 */
+  inset: calc(min(0px, (var(--avatar-size) - var(--tw-hit)) / 2) - var(--ds-frame-line));
 }
 
 /* 내 글은 사진을 올렸을 때만 사진 자리를 써요 */
@@ -1394,7 +1410,7 @@ input[type="checkbox"]:disabled {
 .msg-copy::after {
   content: "";
   position: absolute;
-  inset: calc(-1 * var(--ds-lining)) 0;
+  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair))) 0;
   background: var(--accent-icon);
   -webkit-mask: var(--ip) center / var(--tw-icon-small) no-repeat;
   mask: var(--ip) center / var(--tw-icon-small) no-repeat;

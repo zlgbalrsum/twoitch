@@ -73,8 +73,8 @@ p {
 
 .skip-link {
   position: fixed;
-  top: 8px;
-  left: 8px;
+  top: var(--ds-space-md);
+  left: var(--ds-space-md);
   z-index: 200;
   padding: var(--ds-space-md) var(--ds-space-gap);
   border-radius: var(--ds-radius-control);
@@ -89,8 +89,9 @@ p {
   transform: none;
 }
 
-:is(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
-  outline: var(--ds-size-focus) solid var(--accent2);
+/* 초점 테의 색은 --tw-focus 하나(방송 띠 안에서는 띠가 바꿔 줘요). 입력칸은 안쪽 테가, 말 거는 칸은 상자 테가 있어서 빼요 */
+:is(button, a, input, select, textarea, summary, [tabindex]):where(:not(.control, .composer-input)):focus-visible {
+  outline: var(--ds-size-focus) solid var(--tw-focus);
   outline-offset: 1px;
 }
 
@@ -392,7 +393,7 @@ details[open] > .sub-summary::after {
   max-height: 100%;
   aspect-ratio: 16 / 9;
   object-fit: contain;
-  transition: filter 0.16s ease, transform 0.16s ease;
+  transition: filter var(--ds-motion-lift) ease, transform var(--ds-motion-lift) ease;
 }
 
 .preview-empty {
@@ -425,7 +426,7 @@ details[open] > .sub-summary::after {
   font-size: var(--ds-text-small);
   text-align: center;
   pointer-events: none;
-  transition: opacity 0.18s ease;
+  transition: opacity var(--ds-motion-lift) ease;
 }
 
 .preview-box[data-shield="hide"] .preview-shield-veil {
@@ -502,7 +503,7 @@ details[open] > .sub-summary::after {
   width: 0;
   border-radius: var(--tw-r-point);
   background: var(--accent-icon);
-  transition: width 0.25s ease;
+  transition: width var(--ds-motion-move) ease;
 }
 
 .meter-fill.is-over {
@@ -543,7 +544,7 @@ details[open] > .sub-summary::after {
   align-items: center;
   justify-content: space-between;
   gap: var(--ds-space-md);
-  padding: 10px var(--ds-space-gap);
+  padding: var(--ds-space-gap) var(--ds-space-gap);
   border: var(--ds-size-hair) solid var(--line);
   border-radius: var(--ds-radius-control);
   background: var(--deep);
@@ -562,7 +563,7 @@ details[open] > .sub-summary::after {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: var(--ds-space-xs) 10px;
+  gap: var(--ds-space-xs) var(--ds-space-gap);
 }
 
 .entry-search-row {
@@ -597,7 +598,7 @@ details[open] > .sub-summary::after {
   justify-content: space-between;
   gap: var(--ds-space-md);
   min-height: calc(var(--ds-size-control) + 2 * var(--ds-lining));
-  padding: var(--ds-space-xs) 10px;
+  padding: var(--ds-space-xs) var(--ds-space-gap);
   cursor: pointer;
 }
 
@@ -696,7 +697,7 @@ details[open] > .sub-summary::after {
   align-items: center;
   gap: var(--ds-space-md);
   min-width: 0;
-  padding: 6px var(--ds-space-md);
+  padding: var(--ds-space-sm) var(--ds-space-md);
   border: var(--ds-size-hair) solid var(--line);
   border-radius: var(--ds-radius-control);
   background: var(--deep);
@@ -783,7 +784,7 @@ details[open] > .sub-summary::after {
   align-items: center;
   gap: 2px;
   min-width: 0;
-  padding: 6px var(--ds-space-xs) var(--ds-space-xs);
+  padding: var(--ds-space-sm) var(--ds-space-xs) var(--ds-space-xs);
   border: var(--ds-size-hair) solid transparent;
   border-radius: var(--ds-radius-control);
   background: var(--deep);
@@ -980,7 +981,7 @@ details[open] > .sub-summary::after {
 }
 
 .pilot-cohosts-box.is-disabled {
-  opacity: 0.5;
+  opacity: var(--ds-state-disabled);
 }
 
 .pilot-num-grid,
@@ -1050,7 +1051,7 @@ details[open] > .sub-summary::after {
   flex: none;
   max-width: 160px;
   overflow: clip;
-  overflow-clip-margin: 6px;
+  overflow-clip-margin: var(--ds-space-sm);
   white-space: nowrap;
 }
 
@@ -1087,12 +1088,12 @@ details[open] > .sub-summary::after {
 .banner {
   flex: none;
   margin: var(--ds-space-md) var(--ds-space-gap) 0;
-  padding: 10px var(--ds-space-gap);
+  padding: var(--ds-space-gap) var(--ds-space-gap);
   border: var(--ds-size-hair) solid var(--accent-icon);
   border-radius: var(--ds-radius-card);
   background: var(--accent-soft);
   font-size: var(--ds-text-small);
-  line-height: 1.5;
+  line-height: var(--ds-leading-body);
 }
 
 .session-mismatch-banner,
@@ -1212,11 +1213,11 @@ details[open] > .sub-summary::after {
 
 .msg-system-pill {
   max-width: 100%;
-  padding: 2px 10px;
+  padding: 2px var(--ds-space-gap);
   border-radius: var(--ds-radius-control);
   color: var(--muted);
   font-size: var(--ds-text-tiny);
-  line-height: 1.5;
+  line-height: var(--ds-leading-body);
   text-align: center;
   overflow-wrap: anywhere;
 }
@@ -1302,12 +1303,20 @@ details[open] > .sub-summary::after {
   display: none;
 }
 
+/* 보이는 상자는 안쪽 조각이고, 단추는 누르는 칸 44 를 지켜요 */
 .scroll-bottom-btn {
   position: absolute;
   left: 50%;
-  bottom: calc(var(--composer-stack-h) + var(--ds-space-gap));
+  bottom: calc(var(--composer-stack-h) + var(--ds-space-gap) - var(--ds-lining));
   transform: translateX(-50%);
   z-index: 5;
+  padding: var(--ds-lining) 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.scroll-bottom-face {
   display: inline-flex;
   align-items: center;
   gap: var(--ds-space-sm);
@@ -1319,14 +1328,23 @@ details[open] > .sub-summary::after {
   box-shadow: var(--tw-btn-drop);
   color: var(--title);
   font-size: var(--ds-text-small);
-  cursor: pointer;
+  white-space: nowrap;
 }
 
-.scroll-bottom-btn:hover {
+.scroll-bottom-btn:hover .scroll-bottom-face {
   background: var(--panel2);
 }
 
-.scroll-bottom-btn[data-unread]:not([data-unread="0"])::after {
+.scroll-bottom-btn:focus-visible {
+  outline-color: transparent;
+}
+
+.scroll-bottom-btn:focus-visible .scroll-bottom-face {
+  outline: var(--ds-size-focus) solid var(--tw-focus);
+  outline-offset: 1px;
+}
+
+.scroll-bottom-face[data-unread]:not([data-unread="0"])::after {
   content: attr(data-unread);
   min-width: 18px;
   padding: 0 5px;
@@ -1365,7 +1383,7 @@ html[data-chat-style="vn"] .msg-user .msg-body {
 }
 
 html[data-chat-style="vn"] .msg-head {
-  padding: 6px var(--ds-space-gap) 0;
+  padding: var(--ds-space-sm) var(--ds-space-gap) 0;
   flex-direction: row;
   justify-content: space-between;
 }
@@ -1377,13 +1395,13 @@ html[data-chat-style="vn"] .msg-grouped .msg-head {
 
 html[data-chat-style="vn"] .msg-bubble,
 html[data-chat-style="vn"] .msg-user .msg-bubble {
-  padding: var(--ds-space-xs) var(--ds-space-gap) 10px;
+  padding: var(--ds-space-xs) var(--ds-space-gap) var(--ds-space-gap);
   border: 0;
   background: transparent;
 }
 
 html[data-chat-style="vn"] .msg-grouped .msg-bubble {
-  padding-top: 10px;
+  padding-top: var(--ds-space-gap);
 }
 
 html[data-chat-style="vn"] .msg-grouped:has(.btn-msg-regen:not([hidden])) .msg-head {
@@ -1398,11 +1416,11 @@ html[data-chat-style="vn"] .msg-grouped:has(.btn-msg-regen:not([hidden])) .msg-h
 
 html[data-chat-style="vn"] .msg-stickers,
 html[data-chat-style="vn"] .msg-edit-wrap {
-  padding: 0 var(--ds-space-gap) 10px;
+  padding: 0 var(--ds-space-gap) var(--ds-space-gap);
 }
 
 html[data-chat-style="vn"] .msg-bubble.msg-sticker-only {
-  padding: 6px var(--ds-space-gap) 10px;
+  padding: var(--ds-space-sm) var(--ds-space-gap) var(--ds-space-gap);
 }
 
 /* ---------- 채팅 스타일: 실황 ---------- */
@@ -1426,8 +1444,7 @@ html[data-chat-style="stream"] .msg-user {
 }
 
 html[data-chat-style="stream"] .msg-avatar {
-  width: 22px;
-  height: 22px;
+  --avatar-size: 22px;
   border-radius: var(--tw-r-point);
   font-size: var(--ds-text-tiny);
 }
@@ -1446,7 +1463,7 @@ html[data-chat-style="stream"] .msg-head {
   display: inline-flex;
   flex-direction: row;
   vertical-align: baseline;
-  margin-right: 6px;
+  margin-right: var(--ds-space-sm);
   min-height: 0;
 }
 
@@ -1477,6 +1494,15 @@ html[data-chat-style="stream"] .msg-grouped .msg-head {
   html[data-chat-style="stream"] .msg-grouped .msg-head {
     float: none;
     display: flex;
+  }
+
+  /* 도구가 다섯 개인 마지막 글도 이름과 한 줄에 서게 옆 안감을 줄여요 */
+  html[data-chat-style="stream"] .msg {
+    padding-inline: 0;
+  }
+
+  html[data-chat-style="stream"] .msg-head {
+    margin-right: 0;
   }
 }
 
@@ -1569,6 +1595,11 @@ html[data-chat-style="stream"] .msg-system {
   border-color: var(--accent-icon);
 }
 
+.composer-box:has(.composer-input:focus-visible) {
+  outline: var(--ds-size-focus) solid var(--tw-focus);
+  outline-offset: calc(-1 * var(--ds-frame-line));
+}
+
 /* 두 줄로 갈라 주는 선 */
 .composer-box::before {
   content: "";
@@ -1629,7 +1660,7 @@ html[data-chat-style="stream"] .msg-system {
 .sticker-popover {
   position: absolute;
   left: 0;
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + var(--ds-space-sm));
   z-index: 12;
   width: min(380px, 100%);
   max-height: min(320px, 50vh);
@@ -1709,7 +1740,7 @@ html[data-chat-style="stream"] .msg-system {
   margin-top: 2px;
   color: var(--muted);
   font-size: var(--ds-text-small);
-  line-height: 1.5;
+  line-height: var(--ds-leading-body);
   word-break: keep-all;
 }
 
@@ -1727,7 +1758,7 @@ html[data-chat-style="stream"] .msg-system {
   align-items: center;
   gap: var(--ds-space-gap);
   width: 100%;
-  padding: 10px var(--ds-space-gap);
+  padding: var(--ds-space-gap) var(--ds-space-gap);
   border: var(--ds-size-hair) solid var(--line);
   border-radius: var(--ds-radius-card);
   background: var(--panel);
@@ -1766,7 +1797,7 @@ html[data-chat-style="stream"] .msg-system {
   min-width: 0;
   color: var(--muted);
   font-size: var(--ds-text-small);
-  line-height: 1.5;
+  line-height: var(--ds-leading-body);
 }
 
 .step-body strong {
@@ -1803,7 +1834,7 @@ html[data-chat-style="stream"] .msg-system {
 
 .onboarding-step.is-done .step-body strong {
   color: var(--text);
-  font-weight: 400;
+  font-weight: var(--ds-weight-normal);
 }
 
 .onboarding-foot {
@@ -1821,7 +1852,7 @@ html[data-chat-style="stream"] .msg-system {
 
 .toast-stack {
   position: fixed;
-  top: calc(var(--topbar-h) + 8px);
+  top: calc(var(--topbar-h) + var(--ds-space-md));
   left: 50%;
   transform: translateX(-50%);
   z-index: 120;
@@ -1839,6 +1870,7 @@ html[data-chat-style="stream"] .msg-system {
 }
 
 .toast {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: var(--ds-space-sm);
@@ -1855,6 +1887,13 @@ html[data-chat-style="stream"] .msg-system {
   overflow-wrap: anywhere;
   cursor: pointer;
   pointer-events: auto;
+}
+
+/* 안감: 보이는 높이는 그대로 두고 손가락 화면에서만 44 까지 눌려요 */
+.toast::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * (var(--ds-lining) * 2 + var(--ds-frame-line))) 0;
 }
 
 /* 종류는 앞의 선 아이콘 하나로만 알려요. 면이나 테두리를 색으로 칠하지 않아요. */
@@ -1935,7 +1974,7 @@ html[data-chat-style="stream"] .msg-system {
   border-radius: var(--ds-radius-control);
   background: var(--deep);
   font-size: var(--ds-text-tiny);
-  line-height: 1.6;
+  line-height: var(--ds-leading-help);
 }
 
 .pilot-log-list > .hint {
@@ -2015,7 +2054,7 @@ html[data-chat-style="stream"] .msg-system {
   justify-content: center;
   min-width: 0;
   min-height: 0;
-  padding: 10px var(--ds-space-gap);
+  padding: var(--ds-space-gap) var(--ds-space-gap);
   container-type: size;
 }
 
@@ -2056,7 +2095,7 @@ html[data-dock-aspect="fill"] .stage-frame {
 
 .stage-placeholder {
   max-width: min(440px, 88%);
-  padding: 10px var(--ds-space-gap);
+  padding: var(--ds-space-gap) var(--ds-space-gap);
   text-align: center;
   pointer-events: none;
 }
@@ -2064,7 +2103,7 @@ html[data-dock-aspect="fill"] .stage-frame {
 .stage-guide {
   color: var(--muted);
   font-size: var(--ds-text-small);
-  line-height: 1.5;
+  line-height: var(--ds-leading-body);
   word-break: keep-all;
 }
 
@@ -2102,7 +2141,7 @@ html[data-dock-aspect="fill"] .stage-frame {
 }
 
 .layout-theater .chat-scroll {
-  padding-top: 10px;
+  padding-top: var(--ds-space-gap);
 }
 
 .layout-theater .onboarding-wrap {
@@ -2121,7 +2160,7 @@ html[data-dock-aspect="fill"] .stage-frame {
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(var(--sidebar-w), calc(100% - 44px));
+    width: min(var(--sidebar-w), calc(100% - var(--ds-size-tap)));
     margin: 0;
     border-width: 0 0 0 var(--ds-frame-line);
     border-radius: 0;
@@ -2150,7 +2189,7 @@ html[data-dock-aspect="fill"] .stage-frame {
 @media (max-width: 560px) {
   /* 알림은 띠 두 줄과 화자 칩 줄 아래에서 시작해요 */
   .app:not(.layout-theater) ~ .toast-stack {
-    top: calc(var(--topbar-h) + 26px + var(--ds-size-tap) + var(--ds-space-gap));
+    top: calc(var(--topbar-h) + var(--tw-strip-line) + var(--ds-size-tap) + var(--ds-space-gap) + var(--ds-space-xs));
   }
 
   /* 찾는 동안에는 찾는 줄이 화자 칩 자리까지 써요 */
