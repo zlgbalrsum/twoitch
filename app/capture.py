@@ -13,11 +13,6 @@ from typing import Any
 from PIL import Image
 
 try:
-    import numpy as np
-except ImportError:  # pragma: no cover
-    np = None  # type: ignore[assignment]
-
-try:
     import mss
 except ImportError:  # pragma: no cover
     mss = None  # type: ignore[assignment]
@@ -390,17 +385,11 @@ def capture_client_rgb(hwnd: int, max_width: int = 960) -> Image.Image | None:
 def frame_signature(img: Image.Image) -> Any:
     """변화량 비교용 64x36 그레이스케일 시그니처를 반환합니다."""
     small = img.convert("L").resize((64, 36), Image.Resampling.BILINEAR)
-    if np is not None:
-        return np.asarray(small, dtype=np.float32)
     return tuple(small.tobytes())
 
 
 def mean_diff(a: Any, b: Any) -> float:
     """두 프레임 시그니처의 평균 절대 차이(0~255)를 반환합니다."""
-    if np is not None and isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
-        if a.shape != b.shape or a.size == 0:
-            return 255.0
-        return float(np.mean(np.abs(a - b)))
     if a is None or b is None:
         return 255.0
     seq_a = a.ravel().tolist() if hasattr(a, "ravel") else a
@@ -442,10 +431,6 @@ def scene_change(a: Any, b: Any) -> float:
 
 def frame_std(a: Any) -> float:
     """프레임 시그니처의 밝기 표준편차를 반환합니다 (단색 화면 판별)."""
-    if np is not None and isinstance(a, np.ndarray):
-        if a.size == 0:
-            return 0.0
-        return float(np.std(a))
     if a is None:
         return 0.0
     seq = a.ravel().tolist() if hasattr(a, "ravel") else a
