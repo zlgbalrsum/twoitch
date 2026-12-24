@@ -26,6 +26,7 @@ ALLOWED_ACTION_TYPES = set(PILOT_ACTION_TYPES)
 ALLOWED_SCROLL_DIRECTIONS = {"up", "down"}
 ALLOWED_KEYS = {"space", "enter", "escape", "up", "down", "left", "right"}
 BLOCKED_PROCESS_NAMES = {
+    "투위치.exe",  # 파이썬을 품은 묶음판의 검은 창
     "msedge.exe",
     "msedgewebview2.exe",
     "chrome.exe",
@@ -55,6 +56,46 @@ BLOCKED_PROCESS_NAMES = {
     "systemsettings.exe",
     "code.exe",
     "antigravity.exe",
+    # 메신저 · 메일 — 잘못 누르면 남에게 글이 나가요.
+    "kakaotalk.exe",
+    "discord.exe",
+    "discordptb.exe",
+    "discordcanary.exe",
+    "slack.exe",
+    "telegram.exe",
+    "line.exe",
+    "whatsapp.exe",
+    "whatsapp.root.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "skype.exe",
+    "signal.exe",
+    "wechat.exe",
+    "weixin.exe",
+    "qq.exe",
+    "zoom.exe",
+    "nateonmain.exe",
+    "outlook.exe",
+    "olk.exe",
+    "thunderbird.exe",
+    # 게임 상점 · 실행기 — 결제와 지우기 단추가 있어요. 게임 자체는 다른 프로그램이라 막히지 않아요.
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+    "battle.net.exe",
+    "galaxyclient.exe",
+    "eadesktop.exe",
+    "origin.exe",
+    "ubisoftconnect.exe",
+    "upc.exe",
+    "riotclientservices.exe",
+    "riotclientux.exe",
+    "riot client.exe",
+    "xboxpcapp.exe",
+    "winstore.app.exe",
+    "stove.exe",
+    "nexonplug.exe",
+    "hoyoplay.exe",
 }
 HARD_DESTRUCTIVE_KEYWORDS = (
     "결제",
@@ -371,7 +412,7 @@ def overlay_coord_grid(img_bytes: bytes, quality: int = 80) -> bytes:
     if not img_bytes:
         return img_bytes
     try:
-        with Image.open(io.BytesIO(img_bytes)) as opened:
+        with Image.open(io.BytesIO(img_bytes), formats=("JPEG", "PNG")) as opened:
             w, h = opened.size
             if w < MIN_GRID_IMAGE_PX or h < MIN_GRID_IMAGE_PX:
                 return img_bytes

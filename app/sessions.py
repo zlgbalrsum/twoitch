@@ -340,8 +340,20 @@ class SessionStore:
                 "updated_at": _now_iso(),
             }
             _atomic_write_json(self._session_path(sid), data)
-            self._upsert_index_locked(_make_summary(data))
+            self._list_new_room_locked(data)
             return copy.deepcopy(data)
+
+    def _list_new_room_locked(self, data: dict[str, Any]) -> None:
+        """새 방을 목록에 올립니다. 못 올리면 목록에 없는 방 파일이 남지 않게 치워요."""
+        try:
+            self._upsert_index_locked(_make_summary(data))
+        except BaseException:
+            for path in (self._session_path(data["id"]), self._archive_path(data["id"])):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     def duplicate_session(self, sid: str, title_suffix: str = " (복사)") -> dict[str, Any] | None:
         """기존 대화방 세션을 새 ID로 복제해 원자적으로 저장합니다 (원본 미존재 시 None)."""
@@ -392,8 +404,37 @@ class SessionStore:
                 shutil.copy2(self._archive_path(norm), self._archive_path(new_sid))
             except FileNotFoundError:
                 pass
-            self._upsert_index_locked(_make_summary(data))
+            self._list_new_room_locked(data)
             return copy.deepcopy(data)
+
+    def why_unreadable(self, sid: str) -> str:
+        """load_session 이 None 을 준 까닭을 사람이 읽을 글로 돌려줍니다. 파일이 없으면 빈 글, 깨졌으면 사본도 남깁니다."""
+        try:
+            path = self._session_path(sid)
+        except ValueError:
+            return ""
+        if not path.is_file():
+            return ""
+        try:
+            with self._lock:
+                raw = _read_json(path)
+        except OSError:
+            return "대화방 파일이 잠겨 있어요. 다른 프로그램이 열고 있는지 확인해 주세요."
+        except ValueError:
+            raw = None
+        return "" if isinstance(raw, dict) else self._keep_broken(path)
+
+    def _keep_broken(self, path: Path) -> str:
+        where = "사본은 남기지 못했어요"
+        try:
+            copy_path = self._dir / "broken" / f"{path.stem}.{path.stat().st_mtime_ns}.json"
+            copy_path.parent.mkdir(exist_ok=True)
+            if not copy_path.exists():
+                shutil.copy2(path, copy_path)
+            where = f"사본은 자료 폴더의 sessions\\broken\\{copy_path.name} 에 있어요"
+        except OSError:
+            pass
+        return f"대화방 파일이 깨져 읽지 못했어요. 원본은 그대로 두었고, {where}."
 
     def load_session(self, sid: str) -> dict[str, Any] | None:
         """지정 ID의 세션 전체 데이터를 읽습니다. 없거나 손상되면 None을 반환합니다."""

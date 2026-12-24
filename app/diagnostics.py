@@ -6,6 +6,8 @@ import shutil
 from typing import Any
 import uuid
 
+from . import vault_text
+from .capture import FLAT_STD_LIMIT, blank_tip, is_dark, window_failed_text
 from .config import is_local_url
 
 _PROVIDER_LABELS = {
@@ -29,6 +31,9 @@ def _check_llm(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
     prov = str(cfg.get("provider") or "")
     label = _PROVIDER_LABELS.get(prov, prov)
     model = str(cfg.get(_MODEL_FIELDS.get(prov, "")) or "").strip()
+    stop = store.key_stop(prov)
+    if stop:
+        return _check("llm", "AI 연결", "error", stop["text"], vault_text.WHERE_CHAT)
     if not store.has_credentials(prov):
         slot = {"openai_compat": "openai", "gemini_native": "gemini", "vertex_sa": "vertex_sa"}.get(prov, "")
         if slot in store.to_public_dict()["held_keys"]:
@@ -55,9 +60,17 @@ def _check_window(state: dict[str, Any], capture_mod: Any) -> dict[str, str]:
     if capture_mod.is_window_minimized(hwnd):
         return _check("window", title, "warn", "골라 둔 창이 최소화돼 있어 볼 수 없어요.", "창을 다시 띄워 주세요.")
     if not state.get("running"):
-        return _check("window", title, "warn", "창은 골랐지만 감시가 꺼져 있어요.", "시작 버튼을 눌러 주세요.")
-    if capture_mod.capture_client_rgb(hwnd, 320) is None:
+        return _check("window", title, "warn", "창은 골랐지만 보기가 꺼져 있어요.", "시작 버튼을 눌러 주세요.")
+    img = capture_mod.capture_client_rgb(hwnd, 320)
+    failed = window_failed_text() if img is None else ""
+    if failed:
+        return _check("window", title, "error", f"{failed}.", "게임 창을 다시 띄워 보세요. 겹친 창까지 찍혀도 괜찮을 때만 「찍는 방식」을 「화면 자리」로 바꿔 주세요.")
+    if img is None:
         return _check("window", title, "error", "창 화면을 읽지 못했어요.", "다른 창에 완전히 가려졌는지 보고, 전체 화면 게임이면 테두리 없는 창 모드로 바꿔 주세요.")
+    sig = capture_mod.frame_signature(img)
+    if capture_mod.frame_std(sig) < FLAT_STD_LIMIT:
+        look = "검게만" if is_dark(sig) else "한 가지 색으로만"
+        return _check("window", title, "error", f"창 화면이 {look} 보여요.", "로딩 중이 아니라면 게임 설정에서 테두리 없는 창 모드로 바꿔 주세요." + blank_tip())
     return _check("window", title, "ok", "창 화면을 잘 읽고 있어요.")
 
 
@@ -68,7 +81,8 @@ def _check_calls(state: dict[str, Any], cfg: dict[str, Any]) -> dict[str, str]:
     if sent >= limit:
         return _check("calls", "호출 한도", "error", text, "호출 횟수를 초기화하거나 한도를 늘려 주세요.")
     if state.get("paused"):
-        return _check("calls", "호출 한도", "warn", text + " 지금은 일시정지 상태예요.", "F9나 일시정지 버튼으로 다시 시작해 주세요.")
+        key = (state.get("hotkey_names") or {}).get("pause")
+        return _check("calls", "호출 한도", "warn", text + " 지금은 일시정지 상태예요.", f"{f'{key} 키나 ' if key else ''}일시정지 버튼으로 다시 시작해 주세요.")
     return _check("calls", "호출 한도", "ok", text)
 
 
@@ -107,6 +121,9 @@ def _check_tts(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
     if prov == "browser":
         return _check("tts", title, "ok", "브라우저 내장 음성을 써요.")
     needs_key = prov == "elevenlabs" or (prov == "openai_tts" and not is_local_url(cfg.get("openai_tts_base_url")))
+    stop = store.tts_key_stop(prov)
+    if stop:
+        return _check("tts", title, "error", stop["text"], vault_text.WHERE_VOICE)
     if needs_key and not store.get_tts_api_key(prov):
         return _check("tts", title, "error", "음성 서비스 API 키가 없어요.", "음성 (TTS) 설정에서 키를 저장해 주세요.")
     if prov == "elevenlabs" and not (cfg.get("tts_default_voice") or cfg.get("tts_voice_map")):
@@ -115,9 +132,14 @@ def _check_tts(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def _check_hotkeys(state: dict[str, Any]) -> dict[str, str]:
-    dead = [k.upper() for k, on in (state.get("hotkeys") or {}).items() if not on]
+    names = {action: name for action, name in (state.get("hotkey_names") or {}).items() if name}
+    if not names:
+        return _check("hotkeys", "단축키", "ok", "단축키를 모두 꺼 뒀어요.")
+    if not state.get("hotkeys_wanted"):
+        return _check("hotkeys", "단축키", "ok", f"보기나 대리 플레이를 시작하면 {' · '.join(names.values())} 키를 잡아요.")
+    dead = [name for action, name in names.items() if not (state.get("hotkeys") or {}).get(action)]
     if dead:
-        return _check("hotkeys", "단축키", "warn", f"{', '.join(dead)} 단축키를 쓸 수 없어요.", "다른 프로그램이 같은 키를 쓰고 있을 수 있어요.")
+        return _check("hotkeys", "단축키", "warn", f"{', '.join(dead)} 단축키를 쓸 수 없어요.", "다른 프로그램이 같은 키를 쓰고 있을 수 있어요. 설정의 「단축키」에서 다른 키를 골라 주세요.")
     return _check("hotkeys", "단축키", "ok", "단축키를 쓸 수 있어요.")
 
 

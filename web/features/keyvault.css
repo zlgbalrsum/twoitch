@@ -1,0 +1,20 @@
+/* 키 보관함. 색은 theme.css, 크기는 design-shared.css 의 이름만 써요. */
+.keyvault-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-xs) var(--ds-space-sm);
+}
+
+.keyvault-line .control {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 100%;
+}
+
+.keyvault-names {
+  margin: 0;
+  padding-inline-start: var(--ds-space-card);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

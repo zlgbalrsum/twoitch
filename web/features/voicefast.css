@@ -1,0 +1,5 @@
+/* 목소리 빨리 나오기. 색은 theme.css, 크기는 design-shared.css 의 이름만 써요. */
+.voicefast {
+  display: grid;
+  gap: var(--ds-space-xs);
+}

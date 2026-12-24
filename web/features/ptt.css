@@ -1,0 +1,24 @@
+/* 누르고 말하기. 색은 theme.css, 크기는 design-shared.css 의 이름만 써요. 키 고르는 줄은 hotkeys.css 와 같은 꼴이에요. */
+.ptt-lamp {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--ds-space-sm);
+}
+
+.ptt-lamp[hidden] {
+  display: none;
+}
+
+.ptt-lamp::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tw-strip-icon);
+}
+
+.ptt-lamp[data-doing="listening"]::before {
+  background: var(--tw-strip-bad);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tw-strip-bad) 26%, transparent);
+}

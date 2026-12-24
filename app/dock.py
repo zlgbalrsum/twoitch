@@ -615,13 +615,32 @@ class WindowDocker:
             if self._is_link_or_junction(sf) or self._is_link_or_junction(sf.parent):
                 return
             sf.parent.mkdir(parents=True, exist_ok=True)
-            items = [{"hwnd": int(h), "exe": self._safe_process_name(h)} for h in hwnds]
+            items = []
+            for h in hwnds:
+                orig = (self._orig_game if self._active and h == self._game_hwnd else self._pending_release.get(h)) or {}
+                items.append({
+                    "hwnd": int(h),
+                    "exe": self._safe_process_name(h),
+                    "rect": list(orig["rect"]) if orig.get("rect") else None,
+                    "zoomed": bool(orig.get("zoomed")),
+                })
             data: dict[str, Any] = dict(items[0])
             if items[1:]:
                 data["more"] = items[1:]
             atomic_write_text(sf, json.dumps(data, ensure_ascii=False) + "\n")
         except Exception:
             pass
+
+    @staticmethod
+    def _saved_place(hwnd: int, item: dict[str, Any]) -> dict[str, Any] | None:
+        """갑자기 꺼지기 전에 적어 둔 원래 자리를 읽습니다. 이상한 값이면 자리는 안 건드려요."""
+        rect = item.get("rect")
+        if not isinstance(rect, list) or len(rect) != 4 or not all(type(v) is int and abs(v) < 32000 for v in rect):
+            rect = None
+        elif rect[2] - rect[0] < 50 or rect[3] - rect[1] < 50:
+            rect = None
+        zoomed = item.get("zoomed") is True
+        return {"hwnd": hwnd, "rect": tuple(rect) if rect else None, "zoomed": zoomed} if rect or zoomed else None
 
     def _clear_state_file_locked(self) -> None:
         sf = self._state_file
@@ -637,7 +656,7 @@ class WindowDocker:
             pass
 
     def _recover_stale_topmost(self) -> None:
-        """이전 비정상 종료로 남은 dock_state.json의 창 TOPMOST를 안전하게 해제합니다."""
+        """이전 비정상 종료로 남은 dock_state.json의 창 TOPMOST를 풀고 원래 자리로 돌려놓습니다."""
         sf = self._state_file
         if sf is None or not self._is_windows():
             return
@@ -664,7 +683,7 @@ class WindowDocker:
                     cur_exe = self._safe_process_name(hwnd)
                     if (not saved_exe) or (cur_exe and cur_exe == saved_exe):
                         with self._lock:
-                            self._release_window_locked(hwnd, None)
+                            self._release_window_locked(hwnd, self._saved_place(hwnd, item))
             except Exception:
                 pass
         with self._lock:

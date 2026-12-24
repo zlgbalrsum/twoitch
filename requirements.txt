@@ -1,10 +1,13 @@
-# 필수 패키지 (Python 3.10 이상)
-mss>=9.0.0
-Pillow>=10.0.0
-requests>=2.31.0
+# 필수 패키지 (Python 3.11 이상)
+mss>=10.2,<11
+Pillow>=13.0.0
+requests>=2.33.0
+urllib3>=2.8.0
 
 # 선택 항목 (직접 설치하지 않아도 정상 동작해요)
-# - numpy: 화면 변화량 계산 속도를 높여 줘요. 없어도 Pillow로 자동 동작해요.
-#   예: pip install numpy>=1.26.0
+# - 「찍는 방식 · 창만」: 깔 것이 없어요. 윈도우 10 1903 이상에 들어 있는 기능을 써요.
+#   더 오래된 윈도우에서는 「화면 자리」만 쓸 수 있어요.
+# - 「누르고 말하기」: install-deps.bat 이 깔지 물어봐요. 부품과 판은 app/deps.py 의 OPTIONAL 에 있어요.
+#   안 깔아도 나머지는 그대로 동작해요.
 # - Node.js: Vertex (서비스 계정) 직접 서명 모드에서만 필요해요.
 #   OpenAI 호환·Gemini 공식 탭이나 Cloudflare 중계서버는 Node.js 없이 동작해요.

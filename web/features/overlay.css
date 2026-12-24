@@ -1,0 +1,10 @@
+/* 방송용 자막 화면. 색은 theme.css, 크기는 design-shared.css 의 이름만 써요. */
+.overlay-more {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tw-gap-out);
+}
+
+.overlay-steps {
+  padding-left: 1.4em;
+}

@@ -1,0 +1,14 @@
+/* 방송 채팅 읽기. 색은 theme.css, 크기는 design-shared.css 의 이름만 써요. */
+.livechat-more {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tw-gap-out);
+}
+
+.livechat-more[hidden] {
+  display: none;
+}
+
+.livechat-steps {
+  padding-left: 1.4em;
+}

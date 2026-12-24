@@ -13,6 +13,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3 import HTTPConnectionPool, HTTPSConnectionPool
 
+from .config import is_local_url
+
 _CANCEL_POLL_SEC = 0.1
 _MAX_IDLE_WORKERS = 4
 
@@ -179,6 +181,23 @@ class _CancellableAdapter(HTTPAdapter):
         manager = super().proxy_manager_for(proxy, **kwargs)
         manager.pool_classes_by_scheme = {"http": _HttpPool, "https": _HttpsPool}
         return manager
+
+
+class AppSession(requests.Session):
+    """PC 의 프록시 설정은 바깥 주소에만 쓰고, .netrc 값이 사용자가 넣은 키를 덮지 못하게 하는 세션."""
+
+    def prepare_request(self, request: requests.Request) -> requests.PreparedRequest:
+        kept, self.trust_env = self.trust_env, False  # 이 단계에서 trust_env 가 하는 일은 .netrc 읽기뿐이에요.
+        try:
+            return super().prepare_request(request)
+        finally:
+            self.trust_env = kept
+
+    def merge_environment_settings(self, url: Any, proxies: Any, stream: Any, verify: Any, cert: Any) -> Any:
+        settings = super().merge_environment_settings(url, proxies, stream, verify, cert)
+        if is_local_url(url):
+            settings["proxies"] = {}
+        return settings
 
 
 def mount_cancellable(session: requests.Session) -> None:

@@ -1,0 +1,1577 @@
+/* 투위치 공용 부품. 값은 design-shared.css(--ds-*)와 theme.css(--tw-* · 짧은 이름)에서만 가져와요.
+   보이는 높이는 34 하나, 누르는 칸은 44 예요. 손가락 화면에서는 모자란 만큼을 투명한 안감(--ds-lining)이 채워요. */
+
+/* ---------- 단추 ---------- */
+.btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ds-space-sm);
+  height: var(--ds-size-control);
+  min-width: var(--ds-size-tap);
+  max-width: 100%;
+  margin-block: var(--ds-lining);
+  padding: 0 var(--ds-space-gap);
+  border: var(--ds-size-hair) solid var(--line2);
+  border-radius: var(--ds-radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--ds-text-body);
+  font-weight: var(--ds-weight-normal);
+  line-height: var(--ds-leading-tight);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--ds-motion-lift), translate var(--ds-motion-press);
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 안감: 보이지 않지만 눌러져요 */
+.btn::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair))) calc(-1 * var(--ds-size-hair));
+}
+
+.btn:hover:where(:not(:disabled)) {
+  background: var(--panel2);
+}
+
+.btn:disabled,
+.control:disabled,
+.pill-btn:disabled,
+.link-btn:disabled {
+  opacity: var(--ds-state-disabled);
+  cursor: not-allowed;
+}
+
+.btn-xs {
+  font-size: var(--ds-text-small);
+}
+
+.btn-primary {
+  border-color: transparent;
+  background: var(--accent);
+  box-shadow: var(--tw-btn-drop);
+  color: var(--on-accent);
+  font-weight: var(--ds-weight-bold);
+}
+
+.btn-primary:hover:where(:not(:disabled)) {
+  background: var(--tw-main-press);
+}
+
+.btn-primary:active:not(:disabled) {
+  translate: 0 1px;
+}
+
+/* 위험색은 글자와 아이콘에만 써요 */
+.btn-danger,
+.btn.is-confirming {
+  color: var(--red);
+}
+
+.btn.btn-danger:disabled {
+  color: var(--text);
+}
+
+.btn.is-confirming {
+  background: var(--red-soft);
+  font-weight: var(--ds-weight-bold);
+}
+
+.btn-success {
+  color: var(--green);
+}
+
+.btn-ghost {
+  border-color: transparent;
+  background: transparent;
+}
+
+.btn:is(.active, [aria-pressed="true"]),
+.btn.btn-warn-active {
+  border-color: var(--accent-icon);
+  background: var(--accent-soft);
+  color: var(--title);
+  font-weight: var(--ds-weight-bold);
+}
+
+/* 아이콘만 보이는 단추: 상자가 없어요. 글자는 읽기 도구에만 남겨요 */
+.btn-icon {
+  flex: none;
+  width: var(--ds-size-control);
+  min-width: 0;
+  margin-inline: var(--ds-lining);
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--tw-icon);
+  font-size: 0;
+  gap: 0;
+}
+
+.btn-icon > .tw-icon {
+  --tw-icon-size: var(--tw-icon-box);
+}
+
+.btn-icon::after {
+  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair)));
+}
+
+.btn-icon:is(.active, [aria-pressed="true"], [aria-expanded="true"]),
+.btn-icon.btn-warn-active {
+  border-color: transparent;
+  background: var(--accent-soft);
+}
+
+.btn-icon.btn-danger,
+.btn-icon.is-confirming {
+  color: var(--red);
+}
+
+.btn-icon kbd {
+  display: none;
+}
+
+.flex-1 {
+  flex: 1 1 0;
+}
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tw-gap-in) var(--ds-space-sm);
+}
+
+.link-btn {
+  position: relative;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent2);
+  font-size: var(--ds-text-small);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 3px;
+}
+
+.link-btn::after {
+  content: "";
+  position: absolute;
+  inset: calc(-2 * var(--ds-lining)) 0;
+}
+
+.link-btn:hover:where(:not(:disabled)) {
+  text-decoration-color: currentColor;
+}
+
+/* ---------- 칩 ---------- */
+.pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tw-gap-in) var(--ds-space-sm);
+}
+
+.pill-btn,
+.speaker-chip,
+.chip-toggle-face {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ds-space-sm);
+  min-width: var(--ds-size-tap);
+  min-height: var(--tw-chip);
+  max-width: 100%;
+  margin-block: var(--ds-lining);
+  padding: 0 var(--ds-space-gap);
+  border: var(--ds-size-hair) solid var(--line2);
+  border-radius: var(--ds-radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--ds-text-small);
+  line-height: var(--ds-leading-tight);
+  cursor: pointer;
+  transition: background-color var(--ds-motion-lift);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pill-btn {
+  overflow-wrap: anywhere;
+}
+
+.pill-btn::after,
+.speaker-chip::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair))) calc(-1 * var(--ds-size-hair));
+}
+
+.pill-btn:hover:where(:not(:disabled)),
+.speaker-chip:hover,
+.chip-toggle:hover .chip-toggle-face {
+  background: var(--panel2);
+}
+
+.pill-btn:is(.is-active, .active, [aria-pressed="true"]),
+.speaker-chip:is([aria-pressed="true"], .active),
+.chip-toggle input:checked + .chip-toggle-face {
+  border-color: var(--accent-icon);
+  background: var(--accent-soft);
+  color: var(--title);
+  font-weight: var(--ds-weight-bold);
+}
+
+.pill-btn.is-confirming {
+  border-color: var(--red);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.chip-toggle {
+  position: relative;
+  display: inline-flex;
+  cursor: pointer;
+}
+
+.chip-toggle input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.chip-toggle-face {
+  white-space: nowrap;
+}
+
+.chip-toggle.is-off {
+  opacity: var(--ds-state-disabled);
+}
+
+/* 누르는 것이 아닌 짧은 표시 */
+.meta-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  min-height: 20px;
+  padding: 0 var(--ds-space-md);
+  border-radius: var(--ds-radius-control);
+  background: var(--panel2);
+  color: var(--muted);
+  font-size: var(--ds-text-tiny);
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+/* ---------- 입력칸 ----------
+   입력칸에는 안감을 붙일 수 없어서, 보이지 않는 위아래 테두리로 누르는 칸을 채워요.
+   보이는 선은 안쪽 그림자(--tw-ring)예요. */
+.control {
+  --tw-ring: inset 0 0 0 var(--ds-size-hair) var(--line2);
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: calc(var(--ds-size-control) + 2 * var(--ds-lining));
+  padding: 0 var(--ds-space-gap);
+  border: 0 solid transparent;
+  border-block-width: var(--ds-lining);
+  border-radius: var(--ds-radius-control) / calc(var(--ds-radius-control) + var(--ds-lining));
+  background-color: var(--field);
+  background-clip: padding-box;
+  box-shadow: var(--tw-ring);
+  color: var(--text);
+  font-size: var(--ds-text-body);
+  line-height: var(--ds-leading-tight);
+}
+
+.control:focus,
+.control:focus-visible {
+  --tw-ring: inset 0 0 0 var(--ds-size-focus) var(--tw-focus);
+  outline: var(--ds-size-focus) solid transparent;
+}
+
+.control::placeholder,
+.composer-input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.composer-input::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+select.control {
+  appearance: none;
+  padding-right: var(--ds-size-control);
+  /* 화살표는 빗금 둘을 맞댄 것이라 글자 흐린 색을 그대로 따라가요 */
+  --tw-chevron: transparent calc(50% - 0.9px), var(--muted) 0 calc(50% + 0.9px), transparent 0;
+  background-image: linear-gradient(45deg, var(--tw-chevron)), linear-gradient(-45deg, var(--tw-chevron));
+  background-repeat: no-repeat;
+  background-position: right 16px top calc(50% + 1px), right 11px top calc(50% + 1px);
+  background-size: 5px 5px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+/* 여러 줄 목록(모델 목록)은 고르는 칸이 아니라 펼친 목록이라 화살표 없이 줄 수만큼 커요 */
+select.control[size]:not([size="1"]) {
+  height: auto;
+  padding: var(--ds-space-xs) var(--ds-space-sm);
+  background-image: none;
+}
+
+/* 고대비 화면은 그림자로 그린 테와 그러데이션 화살표를 지우니 진짜 테와 브라우저 기본 화살표로 바꿔요 */
+@media (forced-colors: active) {
+  .control {
+    border: var(--ds-size-hair) solid ButtonText;
+  }
+
+  select.control:not([size]) {
+    appearance: auto;
+    padding-right: var(--ds-space-xs);
+  }
+}
+
+select.control option {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.control-compact,
+.control.mono {
+  font-size: var(--ds-text-small);
+}
+
+textarea.control,
+.textarea {
+  height: auto;
+  min-height: calc(var(--ds-size-control) * 2 + 2 * var(--ds-lining));
+  padding: var(--ds-space-sm) var(--ds-space-gap);
+  line-height: var(--ds-leading-body);
+  resize: vertical;
+}
+
+input[type="number"].control {
+  padding-right: var(--ds-space-xs);
+}
+
+.file-control {
+  width: 100%;
+  min-width: 0;
+  font-size: var(--ds-text-small);
+  color: var(--muted);
+}
+
+.file-control::file-selector-button {
+  height: var(--ds-size-control);
+  margin: var(--ds-lining) var(--ds-space-md) var(--ds-lining) 0;
+  padding: 0 var(--ds-space-gap);
+  border: var(--ds-size-hair) solid var(--line2);
+  border-radius: var(--ds-radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.input-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-sm);
+  min-width: 0;
+}
+
+.input-row > .control {
+  flex: 1 1 0;
+}
+
+.input-row > .btn {
+  flex: none;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tw-gap-in);
+  min-width: 0;
+}
+
+.field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--ds-space-md);
+  min-width: 0;
+}
+
+.field-label {
+  color: var(--muted);
+  font-size: var(--ds-text-small);
+  font-weight: var(--ds-weight-bold);
+}
+
+.hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--ds-text-small);
+  overflow-wrap: anywhere;
+}
+
+.hint.mono {
+  font-size: var(--ds-text-tiny);
+}
+
+.hint.is-err,
+.is-err {
+  color: var(--red);
+}
+
+.hint.is-warn,
+.is-warn {
+  color: var(--lemon-ink);
+}
+
+.hint.is-ok,
+.is-ok {
+  color: var(--green);
+}
+
+.divider {
+  height: var(--ds-size-hair);
+  background: var(--line);
+}
+
+/* ---------- 도장 체크 ----------
+   끈 칸은 파선 「찍을 자리」, 켠 칸은 조금 삐뚤게 찍힌 도장이에요. */
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-md);
+  min-height: calc(var(--ds-size-control) + 2 * var(--ds-lining));
+  color: var(--text);
+  font-size: var(--ds-text-body);
+  line-height: var(--ds-leading-tight);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+input[type="checkbox"]:not(.switch, .chip-toggle input) {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: var(--ds-parts-check-size);
+  height: var(--ds-parts-check-size);
+  margin: 0;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, var(--field) 90%, transparent 94%);
+  cursor: pointer;
+}
+
+input[type="checkbox"]:not(.switch, .chip-toggle input)::before,
+input[type="checkbox"]:not(.switch, .chip-toggle input)::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  background: var(--muted);
+  -webkit-mask: var(--m-seat) center / contain no-repeat;
+  mask: var(--m-seat) center / contain no-repeat;
+}
+
+input[type="checkbox"]:not(.switch, .chip-toggle input)::after {
+  visibility: hidden;
+  background: var(--accent-icon);
+  -webkit-mask-image: var(--m-stamp);
+  mask-image: var(--m-stamp);
+}
+
+input[type="checkbox"]:not(.switch, .chip-toggle input):checked::before {
+  visibility: hidden;
+}
+
+input[type="checkbox"]:not(.switch, .chip-toggle input):checked::after {
+  visibility: visible;
+  animation: stampIn var(--ds-motion-move) ease-out;
+}
+
+input[type="checkbox"]:disabled {
+  opacity: var(--ds-state-disabled);
+  cursor: not-allowed;
+}
+
+@keyframes stampIn {
+  0% { scale: 1.5; opacity: 0; }
+  60% { scale: 0.92; opacity: 1; }
+  100% { scale: 1; }
+}
+
+/* ---------- 스위치 ----------
+   끈 것은 테와 손잡이가 흐린 글자색, 켠 것은 대표 보라에 흰 손잡이예요. */
+.switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: var(--ds-parts-switch-width);
+  height: var(--ds-parts-switch-height);
+  margin: 0;
+  border: var(--ds-size-hair) solid var(--tw-off);
+  border-radius: var(--ds-radius-round);
+  background: var(--panel2);
+  cursor: pointer;
+  transition: background-color var(--ds-motion-lift);
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: var(--ds-parts-switch-knob);
+  height: var(--ds-parts-switch-knob);
+  border-radius: 50%;
+  background: var(--tw-off);
+  transition: translate var(--ds-motion-lift), background-color var(--ds-motion-lift);
+}
+
+.switch:checked {
+  border-color: transparent;
+  background: var(--accent);
+}
+
+.switch:checked::after {
+  translate: calc(var(--ds-parts-switch-width) - var(--ds-parts-switch-knob) - 6px) 0;
+  background: var(--tw-knob);
+}
+
+/* ---------- 고르기 묶음 ---------- */
+.seg {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--tw-gap-in) var(--ds-space-sm);
+}
+
+.seg-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.seg-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.seg-item {
+  position: relative;
+  display: block;
+  min-width: 0;
+  padding-block: var(--ds-lining);
+  cursor: pointer;
+}
+
+.seg-item input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.seg-item span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--ds-size-control);
+  padding: 0 var(--ds-space-xs);
+  border: var(--ds-size-hair) solid var(--line2);
+  border-radius: var(--ds-radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--ds-text-body);
+  line-height: var(--ds-leading-tight);
+  text-align: center;
+  word-break: keep-all;
+  transition: background-color var(--ds-motion-lift);
+}
+
+.seg-item:hover span {
+  background: var(--panel2);
+}
+
+.seg-item input:checked + span {
+  border-color: var(--accent-icon);
+  background: var(--accent-soft);
+  color: var(--title);
+  font-weight: var(--ds-weight-bold);
+}
+
+.seg-item input:focus-visible + span,
+.chip-toggle input:focus-visible + .chip-toggle-face {
+  outline: var(--ds-size-focus) solid var(--tw-focus);
+  outline-offset: 1px;
+}
+
+/* ---------- 미는 막대: 이름 · 값 · 막대가 한 덩어리 ---------- */
+.field:has(> .range) {
+  gap: 0;
+  padding: var(--ds-space-xs) var(--ds-space-gap);
+  border-radius: var(--ds-radius-control);
+  background: var(--panel2);
+}
+
+.field:has(> .range) > .field-head > .field-label {
+  color: var(--text);
+  font-size: var(--ds-text-body);
+  font-weight: var(--ds-weight-normal);
+}
+
+.range-val {
+  color: var(--title);
+  font-size: var(--ds-text-body);
+  font-weight: var(--ds-weight-bold);
+}
+
+.range-val.mono {
+  font-family: inherit;
+  letter-spacing: inherit;
+}
+
+/* 막대의 채운 쪽과 빈 쪽은 손잡이의 테두리 그림을 양옆으로 늘여 그려요(값을 따로 넘기지 않아도 따라가요) */
+/* 누르는 높이는 보이는 막대보다 커요. 아래 설명 줄이나 다음 칸이 덮지 않게 위에 둬요 */
+.range {
+  position: relative;
+  z-index: 1;
+  --tw-track: linear-gradient(90deg, var(--accent-icon) 50%, var(--line2) 0) 0 1 / calc(50% - 2px) 100vw / 0 100vw;
+  appearance: none;
+  width: 100%;
+  height: var(--tw-hit);
+  margin: calc((var(--tw-icon-small) - var(--tw-hit)) / 2) 0;
+  overflow: hidden;
+  background: transparent;
+  cursor: pointer;
+}
+
+.range::-webkit-slider-thumb {
+  appearance: none;
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--tw-knob);
+  box-shadow: inset 0 0 0 var(--ds-size-hair) var(--line2);
+  border-image: var(--tw-track);
+}
+
+.range::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--tw-knob);
+  border-image: var(--tw-track);
+  box-shadow: inset 0 0 0 var(--ds-size-hair) var(--line2);
+}
+
+/* 초점 테는 막대가 아니라 덩어리에 둘러요(이름 · 값 글자에 닿지 않게) */
+.field:has(> .range:focus-visible) {
+  outline: var(--ds-size-focus) solid var(--tw-focus);
+  outline-offset: 1px;
+}
+
+.field > .range:focus-visible {
+  outline: none;
+}
+
+/* 고대비 화면은 바탕색과 그림자를 지워서 손잡이가 사라져요. 시스템 색으로 직접 칠해요 */
+@media (forced-colors: active) {
+  .range {
+    --tw-track: linear-gradient(90deg, Highlight 50%, ButtonText 0) 0 1 / calc(50% - 2px) 100vw / 0 100vw;
+  }
+
+  .range::-webkit-slider-thumb {
+    forced-color-adjust: none;
+    background: ButtonText;
+    box-shadow: none;
+  }
+
+  .range::-moz-range-thumb {
+    forced-color-adjust: none;
+    background: ButtonText;
+    box-shadow: none;
+  }
+}
+
+/* ---------- 결과 줄 · 파일 놓는 자리 ---------- */
+.inline-result {
+  padding: var(--ds-space-sm) var(--ds-space-gap);
+  border: var(--ds-size-hair) solid var(--line2);
+  border-radius: var(--ds-radius-control);
+  background: var(--deep);
+  color: var(--text);
+  font-size: var(--ds-text-small);
+  overflow-wrap: anywhere;
+}
+
+.inline-result.is-ok {
+  color: var(--green);
+}
+
+.inline-result.is-err {
+  color: var(--red);
+}
+
+.inline-result.is-warn {
+  color: var(--lemon-ink);
+}
+
+.dropzone {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 68px;
+  padding: var(--ds-space-gap);
+  border: var(--ds-size-hair) dashed var(--line2);
+  border-radius: var(--ds-radius-control);
+  background: var(--deep);
+  text-align: center;
+  cursor: pointer;
+  transition: background-color var(--ds-motion-lift);
+}
+
+.dropzone:hover,
+.dropzone.is-dragover {
+  border-color: var(--accent-icon);
+  background: var(--accent-soft);
+}
+
+.dropzone-title {
+  color: var(--text);
+  font-size: var(--ds-text-small);
+}
+
+.dropzone:has(.dropzone-input:focus-visible) {
+  outline: var(--ds-size-focus) solid var(--tw-focus);
+  outline-offset: 1px;
+}
+
+.dropzone-sub {
+  color: var(--muted);
+  font-size: var(--ds-text-tiny);
+}
+
+.dropzone-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* ---------- 탭 ---------- */
+.settings-tabs {
+  flex: 1 1 auto;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  min-width: 0;
+  height: var(--ds-size-tap);
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--ds-text-small);
+  line-height: var(--ds-leading-tight);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--ds-motion-lift);
+}
+
+.settings-tab:hover {
+  background: var(--panel2);
+}
+
+.settings-tab[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--title);
+  font-weight: var(--ds-weight-bold);
+}
+
+/* 할 일이 남은 탭의 점 */
+.settings-tab[data-attn="1"]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: calc(50% + 12px);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* ---------- 창 틀 ----------
+   진한 테두리와 딱딱한 그림자. 떠 있는 것과 창이 모두 같은 꼴이에요. */
+.sidebar,
+.modal-card,
+.composer-box,
+.sticker-popover {
+  border: var(--tw-win-line);
+  border-radius: var(--ds-radius-window);
+  background: var(--panel);
+  box-shadow: var(--tw-win-drop);
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--tw-page);
+  background: var(--scrim);
+}
+
+.modal-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tw-gap-out);
+  width: min(440px, 100%);
+  max-height: min(640px, 100%);
+  padding: 0 var(--tw-card) var(--tw-card);
+}
+
+/* 제목줄: 이름 뒤에 가로줄 셋 */
+.modal-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-md);
+  min-height: var(--tw-head);
+  margin-inline: calc(-1 * var(--tw-card));
+  padding: 0 var(--ds-space-xs) 0 var(--tw-card);
+  border-bottom: var(--tw-win-line);
+}
+
+.modal-title {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-md);
+  min-width: 0;
+  font-size: var(--ds-text-window-title);
+  line-height: var(--ds-leading-tight);
+  white-space: nowrap;
+}
+
+.modal-title::after {
+  content: "";
+  flex: 1 1 12px;
+  height: 13px;
+  background: var(--tw-stripes);
+  opacity: 0.85;
+}
+
+.modal-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-xs);
+}
+
+/* ---------- 방송 띠 ---------- */
+.topbar {
+  --tw-icon: var(--tw-strip-text);
+  --icon-light: var(--tw-strip-icon);
+  --icon-depth: var(--tw-strip-live);
+  --tw-focus: var(--tw-strip-icon);
+  position: relative;
+  z-index: 30;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-gap);
+  min-height: var(--topbar-h);
+  padding: 0 calc(var(--tw-page) - var(--ds-lining)) 0 var(--tw-page);
+  border-bottom: var(--tw-win-line);
+  background: var(--head);
+  color: var(--tw-strip-text);
+}
+
+.topbar .btn-icon:hover:where(:not(:disabled)) {
+  background: color-mix(in srgb, var(--tw-strip-text) 14%, transparent);
+}
+
+.topbar .btn-icon:is(.active, [aria-pressed="true"], [aria-expanded="true"]),
+.topbar .btn-icon.btn-warn-active {
+  background: color-mix(in srgb, var(--tw-strip-icon) 30%, transparent);
+  color: var(--tw-strip-text);
+}
+
+.topbar .btn-icon.btn-danger {
+  color: var(--tw-strip-bad);
+}
+
+.topbar-left,
+.topbar-right {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.topbar-left {
+  flex: 1 1 auto;
+  gap: var(--ds-space-gap);
+}
+
+.topbar-right {
+  flex: none;
+  gap: var(--tw-gap-in);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-md);
+  flex: none;
+}
+
+.brand-logo {
+  flex: none;
+  display: block;
+  width: 28px;
+  height: 28px;
+  overflow: visible;
+}
+
+.brand-logo-bg {
+  fill: var(--accent);
+}
+
+.brand-logo-play {
+  fill: var(--on-accent);
+}
+
+.brand-live-ring {
+  fill: var(--head);
+}
+
+.brand-live-dot {
+  fill: var(--tw-strip-muted);
+}
+
+.brand-logo.is-live .brand-live-dot {
+  fill: var(--tw-strip-live);
+}
+
+.brand-title {
+  color: var(--tw-strip-text);
+  font-size: var(--ds-text-window-title);
+  line-height: var(--ds-leading-tight);
+  white-space: nowrap;
+}
+
+.tb-sep {
+  flex: none;
+  width: var(--ds-size-hair);
+  height: 20px;
+  margin: 0 var(--ds-space-xs);
+  background: color-mix(in srgb, var(--tw-strip-text) 30%, transparent);
+}
+
+/* 보는 중 불빛 */
+.status-pill {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-md);
+  min-width: 0;
+  min-height: 28px;
+  padding: 0 var(--ds-space-gap);
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--tw-strip-text) 10%, transparent);
+  color: var(--tw-strip-text);
+  font-size: var(--ds-text-small);
+  font-weight: var(--ds-weight-bold);
+  line-height: var(--ds-leading-tight);
+}
+
+/* 보고 있는 창 이름: 자리가 나는 폰의 둘째 줄에만 나와요 */
+.status-target {
+  display: none;
+}
+
+.status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-dot {
+  --icon-depth: var(--tw-strip-muted);
+  flex: none;
+  display: flex;
+}
+
+/* 쿨다운 · 안정 대기도 보는 중이라 같은 초록 불빛이에요 */
+.status-pill:is([data-status="watching"], [data-status="running"], [data-status="active"], [data-status="cooldown"], [data-status="settling"]) .status-dot {
+  --icon-depth: var(--tw-strip-live);
+}
+
+.status-pill[data-status="paused"] .status-dot {
+  --icon-depth: var(--tw-strip-icon);
+}
+
+.status-pill[data-status="busy"] .status-dot {
+  --icon-depth: var(--tw-strip-icon);
+  animation: dotPulse 1s ease-in-out infinite;
+}
+
+:root[data-icon-motion="off"] .status-dot {
+  animation: none;
+}
+
+.status-pill:is([data-status="error"], [data-status="disconnected"]) .status-dot {
+  --icon-depth: var(--tw-strip-bad);
+}
+
+@keyframes dotPulse {
+  50% { opacity: 0.35; }
+}
+
+.counter-badge.mono {
+  flex: none;
+  color: var(--tw-strip-muted);
+  font-family: var(--font);
+  font-size: var(--ds-text-small);
+  letter-spacing: var(--tracking);
+  white-space: nowrap;
+}
+
+.counter-badge.is-limit {
+  color: var(--tw-strip-bad);
+  font-weight: var(--ds-weight-bold);
+}
+
+/* 폭이 줄면 「지금 보기」는 아이콘만 남아요 */
+@media (max-width: 860px) {
+  .tb-capture {
+    width: var(--ds-size-tap);
+    padding: 0;
+    gap: 0;
+  }
+
+  .tb-capture > .tw-icon {
+    --tw-icon-size: var(--tw-icon-box);
+  }
+
+  .tb-capture .btn-label {
+    display: none;
+  }
+}
+
+/* 제품 이름은 로고가 대신하고, 상태 글이 잘리지 않게 자리를 내줘요 */
+@media (max-width: 700px) {
+  .brand-title {
+    display: none;
+  }
+}
+
+/* 한 줄 띠가 가장 좁을 때는 음성을 읽는 동안만 단축키 안내를 접어 상태 글에 자리를 줘요(? 글쇠로는 그대로 열려요) */
+@media (width > 560px) and (width <= 640px) {
+  .topbar:has(#btnTtsStop:not([hidden])) :is(.tb-sep, .btn-shortcuts) {
+    display: none;
+  }
+
+  .topbar:has(#btnTtsStop:not([hidden])),
+  .topbar:has(#btnTtsStop:not([hidden])) .topbar-left {
+    gap: var(--ds-space-sm);
+  }
+}
+
+/* 좁은 화면의 띠는 두 줄: 단추 줄 / 보는 중 줄 */
+@media (max-width: 560px) {
+  .topbar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: var(--topbar-h) var(--tw-strip-line);
+    gap: 0;
+  }
+
+  .topbar-left {
+    display: contents;
+  }
+
+  .topbar-right {
+    justify-content: flex-end;
+  }
+
+  .tb-sep {
+    display: none;
+  }
+
+  .status-pill,
+  .counter-badge {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+
+  /* 자리가 모자라면 창 이름부터 줄어요 */
+  .status-text {
+    flex: 0 1 auto;
+  }
+
+  .status-target:not([hidden]) {
+    display: block;
+    flex: 0 1000 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--tw-strip-muted);
+    font-weight: var(--ds-weight-normal);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .status-pill {
+    min-height: var(--tw-strip-line);
+    margin: 0 calc(var(--ds-lining) - var(--tw-page)) 0 calc(-1 * var(--tw-page));
+    padding: 0 96px 0 var(--tw-page);
+    border-top: var(--ds-size-hair) solid color-mix(in srgb, var(--tw-strip-text) 16%, transparent);
+    border-radius: 0;
+    background: none;
+  }
+
+  .counter-badge {
+    align-self: center;
+    justify-self: end;
+    margin-right: var(--ds-lining);
+  }
+
+  /* 음성 넘기기 · 정지는 읽는 동안만 나와서 둘째 줄에 서요 */
+  .topbar:has(#btnTtsStop:not([hidden])) {
+    --tw-strip-line: var(--ds-size-tap);
+  }
+
+  #btnTtsStop,
+  #btnTtsSkip {
+    position: absolute;
+    bottom: 0;
+    right: calc(var(--tw-page) + 70px);
+    margin-bottom: calc((var(--ds-size-tap) - var(--ds-size-control)) / 2);
+  }
+
+  #btnTtsSkip {
+    right: calc(var(--tw-page) + 70px + var(--ds-size-tap));
+  }
+
+  .topbar:has(#btnTtsStop:not([hidden])) .status-pill {
+    padding-right: 180px;
+  }
+}
+
+@media (max-width: 400px) {
+  .topbar-right .btn-shortcuts {
+    display: none;
+  }
+
+  .msg-sec {
+    display: none;
+  }
+}
+
+/* ---------- 말풍선 ---------- */
+.msg {
+  display: flex;
+  gap: var(--ds-space-md);
+  min-width: 0;
+}
+
+.msg.is-new {
+  animation: msgIn var(--ds-motion-lift) ease-out;
+}
+
+@keyframes msgIn {
+  from { opacity: 0; }
+}
+
+.msg-user {
+  justify-content: flex-end;
+}
+
+.msg-avatar {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--avatar-size);
+  height: var(--avatar-size);
+  padding: 0;
+  border: var(--tw-win-line);
+  border-radius: var(--ds-radius-control);
+  background: var(--panel);
+  color: var(--title);
+  font-size: var(--ds-text-small);
+  font-weight: var(--ds-weight-bold);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.msg-avatar .avatar-img,
+.msg-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: calc(var(--ds-radius-control) - var(--ds-frame-line));
+}
+
+.msg-avatar::after {
+  content: "";
+  position: absolute;
+  /* 얼굴 칸은 크기가 여럿이라 누르는 칸에서 모자란 만큼만 채워요 */
+  inset: calc(min(0px, (var(--avatar-size) - var(--tw-hit)) / 2) - var(--ds-frame-line));
+}
+
+/* 내 글은 사진을 올렸을 때만 사진 자리를 써요 */
+.msg-user .msg-avatar-user:not(.has-avatar-img) {
+  display: none;
+}
+
+.msg-grouped .msg-avatar {
+  height: 0;
+  visibility: hidden;
+}
+
+.msg-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--ds-space-row);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.msg-ai .msg-body {
+  flex: 1 1 auto;
+}
+
+.msg-user .msg-body {
+  align-items: flex-end;
+}
+
+.msg-head {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-md);
+  min-width: 0;
+  max-width: 100%;
+  min-height: 20px;
+}
+
+.msg-ai .msg-head {
+  align-self: stretch;
+}
+
+.msg-ai .msg-tools {
+  margin-left: auto;
+}
+
+.msg-user .msg-head {
+  flex-direction: row-reverse;
+}
+
+.msg-meta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--ds-space-sm);
+  min-width: 0;
+}
+
+.msg-speaker {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--spk-color, var(--title));
+  font-size: var(--ds-text-body);
+  font-weight: var(--ds-weight-bold);
+  line-height: var(--ds-leading-tight);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-user .msg-speaker {
+  color: var(--muted);
+  font-size: var(--ds-text-small);
+  font-weight: var(--ds-weight-normal);
+}
+
+.msg-ts,
+.msg-edited,
+.img-badge {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--ds-text-small);
+  white-space: nowrap;
+}
+
+.msg-ts {
+  font-variant-numeric: tabular-nums;
+}
+
+.img-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  align-self: center;
+}
+
+.img-badge > .tw-icon {
+  --tw-icon-size: 14px;
+}
+
+.msg-grouped .msg-meta {
+  display: none;
+}
+
+.msg-grouped .msg-head {
+  min-height: 0;
+  height: 0;
+  align-self: flex-end;
+  z-index: 1;
+}
+
+/* 도구가 늘 보이는 이어진 글(마지막 글의 다시 말하기)은 글을 가리지 않게 제 줄을 써요 */
+.msg-grouped:has(.btn-msg-regen:not([hidden])) .msg-head {
+  height: auto;
+  min-height: var(--ds-size-control);
+}
+
+.msg-grouped:has(.btn-msg-regen:not([hidden])) .msg-tools {
+  outline: 0;
+  background: transparent;
+}
+
+/* 글 도구: 글마다 있어요. 마우스를 올리거나 글쇠로 들어가면 보이고, 손가락 화면에서는 늘 보여요 */
+.msg-tools {
+  display: flex;
+  align-items: center;
+  flex: none;
+  margin-block: -7px;
+  opacity: 0;
+  transition: opacity var(--ds-motion-press);
+}
+
+.msg:hover .msg-tools,
+.msg:focus-within .msg-tools,
+.msg.is-editing .msg-tools {
+  opacity: 1;
+}
+
+.msg-grouped .msg-tools {
+  border-radius: var(--ds-radius-control);
+  background: var(--panel);
+  outline: var(--ds-size-hair) solid var(--line2);
+}
+
+.msg-copy {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  min-width: var(--ds-size-control);
+  height: var(--ds-size-control);
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--tw-icon);
+  font-size: 0;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.msg-copy::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair))) 0;
+}
+
+.msg-copy:hover:where(:not(:disabled)) {
+  background: var(--panel2);
+}
+
+.msg-copy:disabled {
+  opacity: var(--ds-state-disabled);
+  cursor: not-allowed;
+}
+
+.msg-copy.is-copied {
+  color: var(--green);
+}
+
+.btn-msg-tts:is(.is-playing, .playing) {
+  background: var(--accent-soft);
+}
+
+.btn-msg-delete:hover:where(:not(:disabled)),
+.btn-msg-delete.is-confirming {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+/* 확인을 묻는 동안만 글자가 같이 나와요 */
+.btn-msg-delete.is-confirming {
+  gap: var(--ds-space-xs);
+  padding: 0 var(--ds-space-md) 0 var(--ds-space-sm);
+  font-size: var(--ds-text-tiny);
+}
+
+.btn-msg-delete.is-confirming {
+  font-weight: var(--ds-weight-bold);
+}
+
+.msg:has(.btn-msg-delete.is-confirming) .msg-tools,
+.msg:has(.btn-msg-tts.is-playing) .msg-tools,
+.msg:has(.btn-msg-regen:not([hidden])) .msg-tools {
+  opacity: 1;
+}
+
+/* 도구 줄은 끝까지 가고, 글과 고치는 칸은 읽기 좋은 폭에서 멈춰요 */
+html[data-chat-style="bubble"] .msg-body > :not(.msg-head) {
+  max-width: min(100%, 620px);
+}
+
+.msg-bubble {
+  max-width: 100%;
+  padding: var(--bubble-py) var(--bubble-px);
+  border: var(--ds-size-hair) solid var(--line2);
+  border-radius: var(--r-msg);
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--chat-font);
+  font-size: var(--msg-font);
+  line-height: var(--msg-line);
+  letter-spacing: var(--tracking);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+
+/* 말하는 쪽 모서리만 뾰족해요 */
+.msg-ai:not(.msg-grouped) .msg-bubble {
+  border-top-left-radius: var(--tw-r-point);
+}
+
+.msg-user .msg-bubble {
+  border-top-right-radius: var(--tw-r-point);
+  background: var(--me-face);
+}
+
+.msg.is-search-focus .msg-bubble {
+  outline: var(--ds-size-focus) solid var(--accent-icon);
+  outline-offset: 1px;
+}
+
+.msg-draft .msg-bubble {
+  border-style: dashed;
+}
+
+.msg-draft .msg-bubble:empty::before {
+  content: "…";
+  color: var(--muted);
+}
+
+.msg-draft .msg-bubble::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  background: var(--accent-icon);
+  vertical-align: -2px;
+  animation: dotPulse 1s steps(2) infinite;
+}
+
+.msg-draft .msg-speaker {
+  color: var(--spk-color, var(--muted));
+}
+
+.msg-bubble.msg-sticker-only {
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+}
+
+/* 손가락 화면: 도구가 늘 보이고 폭도 44 예요 */
+@media (pointer: coarse) {
+  .msg-tools {
+    opacity: 1;
+  }
+
+  .msg-copy {
+    min-width: var(--ds-size-tap);
+  }
+
+  .msg-head {
+    flex-wrap: wrap;
+    row-gap: var(--ds-space-md);
+  }
+
+  .msg-grouped .msg-head {
+    align-self: stretch;
+    height: auto;
+    min-height: var(--ds-size-control);
+  }
+
+  .msg-grouped .msg-tools {
+    outline: 0;
+    background: transparent;
+  }
+}
+
+/* 고대비 화면은 바탕색을 지워서 고른 자리가 안 보여요. 시스템의 「고름」 색으로 직접 칠해요 */
+@media (forced-colors: active) {
+  :is(
+    .settings-tab[aria-selected="true"],
+    :is(.btn, .pill-btn, .speaker-chip, .sticker-tile):is(.active, .is-active, [aria-pressed="true"]):not(:disabled),
+    .btn-icon[aria-expanded="true"]:not(:disabled),
+    :is(.seg-item, .chip-toggle) input:checked:not(:disabled) + *
+  ) {
+    forced-color-adjust: none;
+    border-color: Highlight !important;
+    background: Highlight !important;
+    color: HighlightText !important;
+    outline-color: CanvasText !important;
+  }
+
+  /* 꺼진 자리는 시스템이 흐린 색으로 칠하니 투명도까지 겹치지 않아요 */
+  :is(.btn, .control, .pill-btn, .link-btn, .msg-copy):disabled {
+    opacity: 1 !important;
+  }
+}

@@ -7,11 +7,15 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from collections.abc import Callable
+import contextlib
 import ctypes
 from ctypes import wintypes
+import errno
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -19,13 +23,18 @@ import threading
 import time
 import webbrowser
 
+from app import features, report, updates
+from app.features import keyvault
+from app.capture import list_windows
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
-from app.hotkeys import HotkeyManager
-from app.instance import InstanceLock
+from app.hotkeys import HotkeyManager, key_names
+from app.instance import InstanceLock, entry_url, read_running
 from app.server import (
     DEFAULT_PORT,
+    MAX_PORT_SCAN,
+    NoFreePort,
     THEME_CHROME_PALETTE,
     build_chromium_theme_prefs,
     create_server,
@@ -44,6 +53,7 @@ _SWP_NOACTIVATE = 0x0010
 _SWP_SHOWWINDOW = 0x0040
 _MIN_VISIBLE_OVERLAP_PX = 200
 _DPI_AWARE: bool = False
+_KEPT_HANDLERS: list[object] = []
 
 
 class _RECT(ctypes.Structure):
@@ -76,6 +86,28 @@ def _get_work_area() -> tuple[int, int, int, int] | None:
         return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
     except Exception:
         return None
+
+
+def _get_monitor_rects() -> list[tuple[int, int, int, int]]:
+    """켜져 있는 모니터마다 (left, top, right, bottom). 못 읽으면 빈 목록."""
+    if os.name != "nt":
+        return []
+    found: list[tuple[int, int, int, int]] = []
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(_RECT), wintypes.LPARAM)
+
+        def _cb(_mon: int, _dc: int, rect: "ctypes._Pointer[_RECT]", _lparam: int) -> bool:
+            r = rect.contents
+            found.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+            return True
+
+        user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(_RECT), cb_type, wintypes.LPARAM]
+        user32.EnumDisplayMonitors.restype = wintypes.BOOL
+        user32.EnumDisplayMonitors(None, None, cb_type(_cb), 0)
+    except Exception:
+        return []
+    return found
 
 
 def _get_primary_dpi_scale() -> float:
@@ -123,6 +155,7 @@ def _compute_clamp_rect(
     work: tuple[int, int, int, int],
     virtual: tuple[int, int, int, int] | None = None,
     scale: float = 1.0,
+    monitors: list[tuple[int, int, int, int]] | None = None,
 ) -> tuple[int, int, int, int] | None:
     """창이 화면 밖으로 벗어났으면 기본 작업영역 오른쪽 절반의 (x, y, w, h)를, 정상이면 None을 반환합니다."""
     rl, rt, rr, rb = rect
@@ -131,10 +164,15 @@ def _compute_clamp_rect(
     wl, wt, wr, wb = work
     if wr <= wl or wb <= wt:
         return None
-    vl, vt, vr, vb = virtual if (virtual is not None and virtual[2] > virtual[0] and virtual[3] > virtual[1]) else work
-    ov_w = max(0, min(rr, vr) - max(rl, vl))
-    ov_h = max(0, min(rb, vb) - max(rt, vt))
-    if ov_w >= _MIN_VISIBLE_OVERLAP_PX and ov_h >= _MIN_VISIBLE_OVERLAP_PX and vt <= rt < vb:
+    # 모니터가 계단 모양이면 전체를 감싼 네모 안에도 아무 모니터에 안 걸린 빈 구석이 있어, 모니터마다 따로 봐요.
+    outer = virtual if (virtual is not None and virtual[2] > virtual[0] and virtual[3] > virtual[1]) else work
+    seen = title_seen = False
+    for vl, vt, vr, vb in monitors or [outer]:
+        if min(rr, vr) - max(rl, vl) < _MIN_VISIBLE_OVERLAP_PX:
+            continue
+        seen = seen or min(rb, vb) - max(rt, vt) >= _MIN_VISIBLE_OVERLAP_PX
+        title_seen = title_seen or vt <= rt < vb
+    if seen and title_seen:
         return None
     eff_scale = max(1.0, min(4.0, float(scale or 1.0)))
     ww = wr - wl
@@ -243,7 +281,7 @@ def _ensure_app_window_onscreen(
                 if matches:
                     moved = False
                     for hwnd, rect in matches:
-                        target = _compute_clamp_rect(rect, work, virtual, scale=scale)
+                        target = _compute_clamp_rect(rect, work, virtual, scale=scale, monitors=_get_monitor_rects())
                         if target is not None:
                             nx, ny, nw, nh = target
                             if user32.SetWindowPos(
@@ -508,6 +546,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"시작 포트 (기본: {DEFAULT_PORT}, 점유 시 자동 탐색)")
     parser.add_argument("--no-browser", action="store_true", help="실행 시 브라우저 창을 자동으로 열지 않습니다.")
     parser.add_argument("--tab", action="store_true", help="전용 앱 창 대신 기본 브라우저 일반 탭으로 엽니다.")
+    parser.add_argument("--report", action="store_true", help="켜지 않고 문제 기록 파일(문제-기록.txt)만 만듭니다. 키 · 대사 · 화면은 넣지 않아요.")
     return parser.parse_args(argv)
 
 
@@ -527,6 +566,36 @@ def _enable_dpi_awareness() -> None:
         pass
 
 
+def _console_close_handler(cleanup: Callable[[], None]) -> Callable[[int], bool]:
+    """콘솔 창 닫기(2) · 로그아웃(5) · 윈도우 종료(6) 신호가 오면 cleanup 을 부릅니다. 윈도우가 5초쯤 기다려 줘요."""
+
+    def _handle(signal: int) -> bool:
+        if signal in (2, 5, 6):
+            cleanup()
+        return False
+
+    return _handle
+
+
+def _put_away(docker: WindowDocker, engine: WatcherEngine) -> None:
+    """콘솔이 닫힐 때 꼭 할 일: 모아 둔 답을 쓰고, 옮겨 둔 게임 창을 돌려놔요."""
+    try:
+        engine.save_unsaved()
+    finally:
+        docker.shutdown()
+
+
+def _watch_console_close(cleanup: Callable[[], None]) -> None:
+    if os.name != "nt":
+        return
+    try:
+        handler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(_console_close_handler(cleanup))
+        ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(handler, True)
+        _KEPT_HANDLERS.append(handler)  # 지워지면 신호가 왔을 때 죽어요.
+    except Exception:
+        pass
+
+
 def _use_safe_console() -> None:
     """출력을 파일로 돌리거나 옛 콘솔에서 켜도, 못 찍는 글자 때문에 꺼지지 않게 합니다."""
     for stream in (sys.stdout, sys.stderr):
@@ -538,16 +607,38 @@ def _use_safe_console() -> None:
                 pass
 
 
+def _tell_entry(entry: str, args: argparse.Namespace) -> None:
+    if args.tab or args.no_browser:
+        print(f"브라우저로 열 때는 이 주소를 써요. 열쇠가 들어 있으니 방송이나 다른 사람에게 보이지 마세요: {entry}")
+
+
 def _open_running_instance(lock: InstanceLock, args: argparse.Namespace) -> int:
     port = lock.find_running_port()
     if not port:
         print("투위치가 이미 켜져 있는데 응답이 없어요. 잠시 뒤 다시 켜거나, 먼저 켠 창을 닫아 주세요.")
         return 1
     url = f"http://127.0.0.1:{port}"
+    entry = entry_url(port, read_running(get_data_dir())[1])
     print(f"투위치가 이미 켜져 있어요: {url}")
+    _tell_entry(entry, args)
     if not args.no_browser:
-        open_app_window(url, get_data_dir(), prefer_tab=args.tab)
+        open_app_window(entry, get_data_dir(), prefer_tab=args.tab)
     return 0
+
+
+def _explain_start_error(exc: OSError, args: argparse.Namespace) -> str:
+    if isinstance(exc, NoFreePort):
+        return (
+            f"[켜지 못했어요] 내 PC 의 포트 {args.port}~{args.port + MAX_PORT_SCAN} 을 다른 프로그램이 모두 쓰고 있어요.\n"
+            "PC 를 다시 켜거나, 명령 창에서 run.bat --port 19000 처럼 다른 번호로 켜 주세요."
+        )
+    full = getattr(exc, "winerror", None) == 112 or exc.errno == errno.ENOSPC
+    todo = (
+        "디스크에 빈자리가 없어요. 자리를 비운 뒤 다시 켜 주세요."
+        if full
+        else "이 폴더가 읽기 전용이거나, 백신 · 동기화 프로그램이 막고 있거나, 같은 이름의 파일이 있는지 봐 주세요."
+    )
+    return f"[켜지 못했어요] 자료 폴더에 저장하지 못해요: {get_data_dir()}\n{todo}\n자세한 까닭: {exc}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -555,25 +646,57 @@ def main(argv: list[str] | None = None) -> int:
     _enable_dpi_awareness()
     args = parse_args(argv)
     lock = InstanceLock(get_data_dir())
+    if args.report:
+        made = report.write(get_data_dir(), lock.find_running_port(wait_sec=0))
+        print(f"문제 기록을 만들었어요: {made}")
+        print("이 파일을 AI 나 도와줄 사람에게 보여 주세요.")
+        return 0
     if not lock.acquire():
         return _open_running_instance(lock, args)
     try:
         return _run(args, lock)
+    except OSError as exc:
+        if getattr(args, "started", False):
+            raise  # 잘 켜진 뒤에 난 오류예요.
+        print(_explain_start_error(exc, args))
+        return 1
     finally:
         lock.release()
 
 
+_VIEWER_POLL_SEC = 1.0
+
+
+def _tell_new_version(store: ConfigStore, engine: WatcherEngine, stopped: threading.Event) -> None:
+    """새 판이 있으면 콘솔에 한 줄 적고, 화면이 열리면 안내도 한 번 띄웁니다."""
+    if not store.get_config().get("update_check", True):
+        return
+    found = updates.newer_version(store.path.parent)
+    if not found:
+        return
+    text = f"투위치 새 판 {found} 이 나왔어요. 처음 받은 곳(GitHub 의 Releases)에서 내려받을 수 있어요."
+    print(text)
+    while not stopped.wait(_VIEWER_POLL_SEC):
+        if engine.has_viewer():
+            engine.emit_notice(text, "info")
+            return
+
+
 def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
     store = ConfigStore()
+    keyvault.start(store)
     engine = WatcherEngine(store, port=args.port)
     docker = WindowDocker(state_file=store.path.parent / "dock_state.json")
     hotkeys = HotkeyManager(
         on_f8=lambda: engine.capture_now(),
         on_f9=lambda: engine.set_paused(None),
     )
+    started = False
+    _watch_console_close(lambda: _put_away(docker, engine))
     server = None
     timer: threading.Timer | None = None
     stop_clamp = threading.Event()
+    access_key = secrets.token_urlsafe(24)  # 켤 때마다 새로 만드는 로컬 열쇠
     try:
         server, port = create_server(
             store,
@@ -581,19 +704,28 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
             preferred_port=args.port,
             logs_dir=store.path.parent / "logs",
             docker=docker,
+            access_key=access_key,
         )
-        lock.publish_port(port)
-        hk_status = hotkeys.start()
-        engine.set_hotkeys_status(hk_status)
+        started = args.started = True
+        lock.publish_port(port, access_key)
+        with contextlib.suppress(OSError):  # 창을 못 골라도 켜지는 데는 지장이 없어요.
+            engine.suggest_window(list_windows())
+        features.bind(engine, store, hotkeys)
+        engine.attach_hotkeys(hotkeys)
+        threading.Thread(target=_tell_new_version, args=(store, engine, stop_clamp), name="new-version", daemon=True).start()
         url = f"http://127.0.0.1:{port}"
+        entry = entry_url(port, access_key)
         print(f"투위치 서버를 시작했어요: {url}")
-        print(f"전역 단축키 — F8(즉시 반응): {'사용 가능' if hk_status['f8'] else '등록 안 됨'} / F9(일시정지): {'사용 가능' if hk_status['f9'] else '등록 안 됨'}")
+        _tell_entry(entry, args)
+        names = key_names(store.get_config())
+        keys = " · ".join(f"{names[k]}({what})" for k, what in (("capture", "즉시 반응"), ("pause", "일시정지")) if names[k])
+        print(f"전역 단축키 — {keys}는 보기나 대리 플레이를 하는 동안만 써요." if keys else "전역 단축키는 모두 꺼 뒀어요.")
         print("종료하려면 이 창에서 Ctrl+C를 누르세요.")
         if not args.no_browser:
 
             def _launch_browser() -> None:
                 cur_theme = str(store.get_config().get("theme") or "folklore")
-                mode = open_app_window(url, store.path.parent, prefer_tab=args.tab, theme=cur_theme)
+                mode = open_app_window(entry, store.path.parent, prefer_tab=args.tab, theme=cur_theme)
                 if mode == "app" and not stop_clamp.is_set():
                     clamp_thread = threading.Thread(
                         target=_ensure_app_window_onscreen,
@@ -617,12 +749,16 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
             docker.shutdown()
         except Exception:
             pass
+        engine.attach_hotkeys(None)
         hotkeys.stop()
         engine.stop()
         engine.shutdown()
         if server is not None:
             server.server_close()
-        print("투위치를 종료했어요.")
+        if started:
+            if engine.spent_text():
+                print(engine.spent_text())
+            print("투위치를 종료했어요.")
     return 0
 
 

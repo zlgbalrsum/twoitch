@@ -17,6 +17,26 @@ except ImportError:  # pragma: no cover
     msvcrt = None  # type: ignore[assignment]
 
 
+def key_cookie(port: int, key: str) -> str:
+    """화면이 서버에 보여 주는 로컬 열쇠. 쿠키는 포트를 가리지 않아서 이름에 포트를 넣어요."""
+    return f"twoitch_key_{port}={key}"
+
+
+def entry_url(port: int, key: str) -> str:
+    """열쇠를 한 번 실어 여는 주소. 서버가 쿠키로 바꾸고 주소에서는 지워요."""
+    return f"http://127.0.0.1:{port}" + (f"/?k={key}" if key else "")
+
+
+def read_running(data_dir: Path) -> tuple[int, str]:
+    """켜져 있는 투위치가 적어 둔 (포트, 로컬 열쇠). 없으면 (0, "")."""
+    try:
+        info = json.loads((Path(data_dir) / "running.json").read_text(encoding="utf-8"))
+        port = int(info["port"])
+        return (port, str(info.get("key") or "")) if 0 < port < 65536 else (0, "")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return 0, ""
+
+
 class InstanceLock:
     """프로세스가 끝나면(강제 종료 포함) 운영체제가 저절로 풀어 주는 파일 잠금."""
 
@@ -43,11 +63,11 @@ class InstanceLock:
         self._file = handle
         return True
 
-    def publish_port(self, port: int) -> None:
+    def publish_port(self, port: int, key: str = "") -> None:
         if self._file is None:
             return
         try:
-            atomic_write_json(self._info_path, {"port": int(port), "pid": os.getpid()}, durable=False)
+            atomic_write_json(self._info_path, {"port": int(port), "pid": os.getpid(), "key": key}, durable=False)
         except OSError:
             pass
 
@@ -57,13 +77,13 @@ class InstanceLock:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while True:
             try:
-                info = json.loads(self._info_path.read_text(encoding="utf-8"))
-                port = int(info["port"])
-                if 0 < port < 65536:
-                    with opener.open(f"http://127.0.0.1:{port}/api/sessions", timeout=1.0) as resp:
+                port, key = read_running(self._info_path.parent)
+                if port:
+                    ask = urllib.request.Request(f"http://127.0.0.1:{port}/api/sessions", headers={"Cookie": key_cookie(port, key)})
+                    with opener.open(ask, timeout=1.0) as resp:
                         if json.loads(resp.read()).get("ok") is True:
                             return port
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, ValueError, AttributeError):
                 pass
             if time.monotonic() >= deadline:
                 return 0

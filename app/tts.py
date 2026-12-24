@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -11,15 +12,16 @@ import re
 import stat
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 import urllib.parse
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 from . import llm_client
 from . import models as models_table
 from .config import is_local_url
-from .netutil import describe_http_error, describe_network_error, response_json, response_text
+from .netutil import AppSession, describe_http_error, describe_network_error, response_json, response_text
 from .storage import atomic_write_bytes
 
 _MAX_TTS_TEXT_CHARS = 500
@@ -52,9 +54,15 @@ _OPENAI_TTS_PRESET_VOICES: tuple[str, ...] = (
 
 _CACHE_LOCK = threading.Lock()
 _IN_FLIGHT: dict[str, dict[str, Any]] = {}
+_STREAM_READ_BYTES = 4096  # 128kbps mp3 로 약 0.25초. 크게 읽으면 그만큼 찰 때까지 첫 소리가 늦어져요.
+_SLICE_BYTES = 65536
+_AUDIO_HEAD_BYTES = 513  # _is_audio 가 앞 512바이트를 봐요. 그보다 많아야 글자가 중간에 잘린 것으로 봐 줘요.
+_MAX_IDLE_SESSIONS = 4
+_IDLE_SESSIONS: list[tuple[Any, Any]] = []
 _HTTP_LOCAL = threading.local()
 _ORIG_REQUESTS_GET = requests.get
 _ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_SESSION = requests.Session
 
 
 def get_effective_tts_speed(provider: Any, speed: Any) -> float:
@@ -87,7 +95,7 @@ def _get_http_session() -> requests.Session:
             sess.close()
         except Exception:
             pass
-    sess = factory()
+    sess = AppSession() if factory is _ORIG_REQUESTS_SESSION else factory()
     _HTTP_LOCAL.session = sess
     _HTTP_LOCAL.factory = factory
     return sess
@@ -207,14 +215,19 @@ def _is_audio(data: bytes, content_type: str = "") -> bool:
     return any(ch < " " and ch not in "\t\r\n" for ch in text)
 
 
+def _not_audio(data: bytes, label: str, secrets: list[str]) -> TTSError:
+    # 자르기 전에 가려야 키가 자른 자리에 걸쳐도 앞토막이 안 남아요.
+    body = llm_client.redact(data[:4096].decode("utf-8", errors="replace"), secrets).strip()[:200]
+    return TTSError(f"{label} 서버가 음성 대신 다른 내용을 보냈어요. 주소와 모델을 확인해 주세요. ({body})", 502)
+
+
 def _read_audio(resp: requests.Response, label: str, secrets: list[str]) -> bytes:
     """음성 본문을 읽습니다. 200으로 온 오류 글·안내 페이지는 음성으로 굳히지 않고 오류로 알립니다."""
     hdrs = getattr(resp, "headers", None)
     raw_ct = (hdrs.get("content-type") or hdrs.get("Content-Type")) if hasattr(hdrs, "get") else ""
     audio = _read_bounded_audio(resp, label)
     if audio and not _is_audio(audio, raw_ct if isinstance(raw_ct, str) else ""):
-        body = audio[:800].decode("utf-8", errors="replace").strip()[:200]
-        raise TTSError(llm_client.redact(f"{label} 서버가 음성 대신 다른 내용을 보냈어요. 주소와 모델을 확인해 주세요. ({body})", secrets), 502)
+        raise _not_audio(audio, label, secrets)
     return audio
 
 
@@ -247,6 +260,17 @@ def strip_text_for_tts(text: str) -> str:
     out = _MARKDOWN_RE.sub("", out)
     out = _WHITESPACE_RE.sub(" ", out).strip()
     return _cut_at_boundary(out, _MAX_TTS_TEXT_CHARS)
+
+
+_ELEVENLABS_FAST_RE = re.compile(r"(?:^|_)(?:flash|turbo|conversational)(?:_|$)")
+
+
+def is_fast_elevenlabs_model(model_id: str) -> bool:
+    """첫 소리가 빨리 나오게 만든 모델인지 이름으로 가립니다 (Flash · Turbo · 대화용).
+
+    ElevenLabs 모델 안내가 「low latency」로 적은 계열이에요 (v3 대화용은 가운데 값 약 165ms · 2026-12-24 확인). 직접 잰 값은 아니에요.
+    """
+    return bool(_ELEVENLABS_FAST_RE.search(str(model_id or "").strip().lower()))
 
 
 def _elevenlabs_model_rank(model_id: str) -> tuple[int, str]:
@@ -320,7 +344,10 @@ def list_tts_models(
                     langs.append(str(lg["language_id"]).strip())
                 elif isinstance(lg, str) and lg.strip():
                     langs.append(lg.strip())
-            models.append({"id": mid, "name": name, "languages": langs})
+            fast = is_fast_elevenlabs_model(mid)
+            if fast:
+                name += " · 빠름 · 영어만" if langs == ["en"] else " · 빠름"
+            models.append({"id": mid, "name": name, "languages": langs, "fast": fast})
         models.sort(key=lambda x: _elevenlabs_model_rank(x["id"]))
         return {"ok": True, "provider": "elevenlabs", "source": "remote", "models": models, "warning": ""}
 
@@ -334,7 +361,7 @@ def list_tts_models(
                 "provider": "openai_tts",
                 "source": "preset",
                 "models": [],
-                "warning": "OpenAI 읽어 주기 모델은 모두 끝났어요. 다른 음성 서비스를 골라 주세요.",
+                "warning": f"OpenAI 읽어 주기 모델은 모두 끝났어요. {models_table.VOICE_INSTEAD}로 바꿔 주세요.",
             }
         if not key and not is_local_url(base):
             return {
@@ -390,7 +417,7 @@ def list_tts_models(
                     "models": presets,
                     "warning": "조회된 모델이 없어 기본 목록을 표시해요.",
                 }
-            return {"ok": True, "provider": "openai_tts", "source": "remote", "models": combined, "warning": ""}
+            return {"ok": True, "provider": "openai_tts", "source": "remote", "models": combined, "warning": models_table.voice_ending({**cfg, "tts_enabled": True, "tts_provider": prov, "openai_tts_base_url": base})}
         except Exception as exc:
             return {
                 "ok": True,
@@ -707,18 +734,35 @@ def _prune_cache_locked(cache_dir: Path) -> None:
             pass
 
 
-def synthesize_speech(
+@dataclass(frozen=True)
+class _Job:
+    """대사 하나를 합성할 준비가 끝난 꼴. 한 번에 받든 흘려 받든 같은 것을 씁니다."""
+
+    spec: dict[str, Any]
+    key: str
+    secrets: list[str]
+    content_type: str
+    cache_dir: Path
+    cache_file: Path
+    raw_cache_file: Path
+    timeout: int
+
+    @property
+    def wait_limit(self) -> float:
+        return max(5.0, float(self.timeout) + 5.0)
+
+
+def _prepare_job(
     cfg: dict[str, Any],
     data_dir: Path | str,
     text: str,
-    speaker: str = "",
-    voice_id: str = "",
-    lang: str = "",
-    provider: str = "",
-    api_key: str = "",
-    timeout: int = 30,
-) -> tuple[bytes, str, bool]:
-    """텍스트를 음성 바이트로 합성하고 (bytes, content_type, cache_hit)를 반환합니다."""
+    speaker: str,
+    voice_id: str,
+    lang: str,
+    provider: str,
+    api_key: str,
+    timeout: int,
+) -> _Job:
     clean = strip_text_for_tts(text)
     if not clean:
         raise TTSError("낭독할 텍스트가 없어요.", 400)
@@ -758,7 +802,6 @@ def synthesize_speech(
 
     speed = get_effective_tts_speed(prov, cfg.get("tts_speed", 1.0))
     key = str(api_key or "").strip()
-    secrets = [key] if key else []
 
     ext = "wav" if prov == "voicevox" else "mp3"
     content_type = "audio/wav" if prov == "voicevox" else "audio/mpeg"
@@ -832,172 +875,381 @@ def synthesize_speech(
     if cache_file.parent != cache_base:
         raise TTSError("올바르지 않은 캐시 경로예요.", 500)
 
-    flight_key = str(cache_file)
-    wait_limit = max(5.0, float(timeout) + 5.0)
-    my_flight: dict[str, Any] | None = None
-    while True:
-        wait_flight: dict[str, Any] | None = None
-        with _CACHE_LOCK:
-            if not _is_link_or_junction(raw_cache_file) and cache_file.is_file():
+    return _Job(
+        spec=cache_spec,
+        key=key,
+        secrets=[key] if key else [],
+        content_type=content_type,
+        cache_dir=cache_dir,
+        cache_file=cache_file,
+        raw_cache_file=raw_cache_file,
+        timeout=timeout,
+    )
+
+
+def _claim(job: _Job) -> tuple[bytes | None, dict[str, Any], bool]:
+    """(저장해 둔 음성, 합성 자리, 그 자리가 내 것인지). 같은 대사는 자리를 먼저 잡은 쪽만 서버를 부릅니다."""
+    flight_key = str(job.cache_file)
+    with _CACHE_LOCK:
+        if not _is_link_or_junction(job.raw_cache_file) and job.cache_file.is_file():
+            try:
+                data = job.cache_file.read_bytes()
+            except OSError:
+                data = b""
+            if _is_audio(data):
                 try:
-                    data = cache_file.read_bytes()
-                    if _is_audio(data):
-                        os.utime(cache_file, None)
-                        return data, content_type, True
+                    os.utime(job.cache_file, None)
+                except OSError:
+                    pass  # 쓴 시각을 못 적어도 음성은 멀쩡해요. 다시 부르면 값이 또 나가요.
+                return data, {}, False
+        now_m = time.monotonic()
+        existing = _IN_FLIGHT.get(flight_key)
+        if existing is not None and not existing["event"].is_set() and now_m > float(existing.get("deadline", 0.0)):
+            _IN_FLIGHT.pop(flight_key, None)
+            existing = None
+        if existing is not None:
+            return None, existing, False
+        flight: dict[str, Any] = {
+            "event": threading.Event(),
+            "audio": None,
+            "error": None,
+            "deadline": now_m + 2 * job.wait_limit + 5.0,  # 연결과 첫 답이 저마다 timeout 까지 걸릴 수 있어요.
+            "cond": threading.Condition(),
+            "buf": bytearray(),
+            "moved": 0.0,
+        }
+        _IN_FLIGHT[flight_key] = flight
+        return None, flight, True
+
+
+def _settle(job: _Job, flight: dict[str, Any], audio: bytes | None, error: BaseException | None) -> None:
+    """합성을 끝맺습니다. 끝까지 받은 음성만 저장하고, 기다리던 쪽을 모두 깨웁니다."""
+    try:
+        if audio is not None:
+            with _CACHE_LOCK:
+                try:
+                    atomic_write_bytes(job.cache_file, audio, durable=False)
+                    _prune_cache_locked(job.cache_dir)
                 except OSError:
                     pass
-            now_m = time.monotonic()
-            existing = _IN_FLIGHT.get(flight_key)
-            if existing is not None and not existing["event"].is_set() and now_m > float(existing.get("deadline", 0.0)):
-                _IN_FLIGHT.pop(flight_key, None)
-                existing = None
-            if existing is not None:
-                wait_flight = existing
-            else:
-                my_flight = {
-                    "event": threading.Event(),
-                    "audio": None,
-                    "error": None,
-                    "deadline": now_m + wait_limit + 5.0,
-                }
-                _IN_FLIGHT[flight_key] = my_flight
-                break
-        wait_flight["event"].wait(timeout=wait_limit)
-        if wait_flight["event"].is_set():
-            if wait_flight["error"] is not None:
-                err = wait_flight["error"]
-                if isinstance(err, TTSError):
-                    raise TTSError(str(err), err.status_code) from None
-                raise TTSError(llm_client.redact(str(err) or "TTS 합성이 중단되었어요.", secrets), 502) from None
-            if wait_flight["audio"] is not None:
-                return wait_flight["audio"], content_type, True
+    finally:
+        with _CACHE_LOCK:
+            if _IN_FLIGHT.get(str(job.cache_file)) is flight:
+                _IN_FLIGHT.pop(str(job.cache_file), None)
+        with flight["cond"]:
+            flight["audio"] = audio
+            flight["error"] = error if error is not None or audio is not None else TTSError("TTS 합성이 중단되었어요.", 502)
+            if audio is not None:
+                flight["buf"] = audio
+            flight["event"].set()
+            flight["cond"].notify_all()
+
+
+def _flight_error(err: BaseException, secrets: list[str]) -> TTSError:
+    if isinstance(err, TTSError):
+        return TTSError(str(err), err.status_code)
+    return TTSError(llm_client.redact(str(err) or "TTS 합성이 중단되었어요.", secrets), 502)
+
+
+def _as_tts_error(exc: Exception, job: _Job) -> TTSError:
+    if isinstance(exc, TTSError):
+        return exc
+    # 본문을 받다가 멈춘 시간 초과는 requests 가 ConnectionError 로 싸서 줘요.
+    if isinstance(exc, requests.Timeout) or (exc.args and isinstance(exc.args[0], ReadTimeoutError)):
+        return TTSError(f"TTS 응답 시간이 초과됐어요 ({job.timeout}초).", 504)
+    if isinstance(exc, requests.RequestException):
+        return TTSError(llm_client.redact(f"TTS 네트워크 오류: {describe_network_error(exc)} ({exc})", job.secrets), 502)
+    return TTSError(llm_client.redact(f"TTS 처리 중 오류가 발생했어요: {exc}", job.secrets), 502)
+
+
+def _request_audio(job: _Job, *, stream: bool = False) -> tuple[Any, str]:
+    """합성을 부탁하고 (아직 본문을 안 읽은 응답, 서비스 이름)을 돌려줍니다."""
+    if job.spec["provider"] == "elevenlabs":
+        tail = "/stream" if stream else ""
+        url = f"{_ELEVENLABS_BASE}/v1/text-to-speech/{urllib.parse.quote(job.spec['voice'], safe='')}{tail}?output_format=mp3_44100_128"
+        payload: dict[str, Any] = {
+            "text": job.spec["text"],
+            "model_id": job.spec["model"],
+            "voice_settings": {
+                "stability": job.spec["stability"],
+                "similarity_boost": job.spec["similarity"],
+                "style": job.spec["style"],
+                "use_speaker_boost": job.spec["boost"],
+                "speed": job.spec["speed"],
+            },
+            "apply_text_normalization": job.spec["norm"],
+        }
+        if job.spec["lang"]:
+            payload["language_code"] = job.spec["lang"]
+        resp = _http_post(
+            url,
+            headers={"xi-api-key": job.key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+            json=payload,
+            timeout=job.timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        if 300 <= resp.status_code < 400:
+            _close_resp(resp)
+            raise TTSError("ElevenLabs 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+        if resp.status_code >= 400:
+            err_txt = _extract_http_error(resp, job.secrets)
+            _close_resp(resp)
+            raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
+        return resp, "ElevenLabs"
+    elif job.spec["provider"] == "openai_tts":
+        headers = {"Content-Type": "application/json"}
+        if job.key:
+            headers["Authorization"] = f"Bearer {job.key}"
+        payload = {
+            "model": job.spec["model"],
+            "input": job.spec["text"],
+            "voice": job.spec["voice"],
+            "response_format": "mp3",
+            "speed": job.spec["speed"],
+        }
+        resp = _http_post(
+            f"{job.spec['base']}/audio/speech",
+            headers=headers,
+            json=payload,
+            timeout=job.timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        if 300 <= resp.status_code < 400:
+            _close_resp(resp)
+            raise TTSError("OpenAI TTS 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+        if resp.status_code >= 400:
+            err_txt = _extract_http_error(resp, job.secrets)
+            _close_resp(resp)
+            raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
+        return resp, "OpenAI TTS"
+    else:
+        q_resp = _http_post(
+            f"{job.spec['base']}/audio_query",
+            params={"text": job.spec["text"], "speaker": job.spec["voice"]},
+            timeout=job.timeout,
+            allow_redirects=False,
+        )
+        if 300 <= q_resp.status_code < 400:
+            raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+        if q_resp.status_code >= 400:
+            raise TTSError(f"VOICEVOX 쿼리 실패 ({q_resp.status_code}): {_extract_http_error(q_resp, job.secrets)}", q_resp.status_code)
+        query_obj = response_json(q_resp)
+        if not isinstance(query_obj, dict):
+            raise TTSError("VOICEVOX 쿼리 응답 형식이 올바르지 않아요.", 502)
+        query_obj["speedScale"] = job.spec["speed"]
+        s_resp = _http_post(
+            f"{job.spec['base']}/synthesis",
+            params={"speaker": job.spec["voice"]},
+            json=query_obj,
+            timeout=job.timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        if 300 <= s_resp.status_code < 400:
+            _close_resp(s_resp)
+            raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
+        if s_resp.status_code >= 400:
+            err_txt = _extract_http_error(s_resp, job.secrets)
+            _close_resp(s_resp)
+            raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {err_txt}", s_resp.status_code)
+        return s_resp, "VOICEVOX"
+
+
+def synthesize_speech(
+    cfg: dict[str, Any],
+    data_dir: Path | str,
+    text: str,
+    speaker: str = "",
+    voice_id: str = "",
+    lang: str = "",
+    provider: str = "",
+    api_key: str = "",
+    timeout: int = 30,
+) -> tuple[bytes, str, bool]:
+    """텍스트를 음성 바이트로 합성하고 (bytes, content_type, cache_hit)를 반환합니다."""
+    job = _prepare_job(cfg, data_dir, text, speaker, voice_id, lang, provider, api_key, timeout)
+    while True:
+        cached, flight, mine = _claim(job)
+        if cached is not None:
+            return cached, job.content_type, True
+        if mine:
+            break
+        waited_from = time.monotonic()
+        while not flight["event"].wait(timeout=job.wait_limit) and float(flight.get("moved", 0.0)) > waited_from:
+            waited_from = time.monotonic()  # 흘려 받는 중이라 아직 오고 있으면 더 기다려요.
+        if flight["event"].is_set():
+            if flight["error"] is not None:
+                raise _flight_error(flight["error"], job.secrets) from None
+            if flight["audio"] is not None:
+                return flight["audio"], job.content_type, True
         else:
             with _CACHE_LOCK:
-                if _IN_FLIGHT.get(flight_key) is wait_flight and not wait_flight["event"].is_set() and time.monotonic() > float(wait_flight.get("deadline", 0.0)):
-                    _IN_FLIGHT.pop(flight_key, None)
+                if _IN_FLIGHT.get(str(job.cache_file)) is flight and time.monotonic() > float(flight.get("deadline", 0.0)):
+                    _IN_FLIGHT.pop(str(job.cache_file), None)
             raise TTSError(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", 504)
 
+    audio: bytes | None = None
+    error: BaseException | None = None
     try:
         try:
-            if prov == "elevenlabs":
-                url = f"{_ELEVENLABS_BASE}/v1/text-to-speech/{urllib.parse.quote(vid, safe='')}?output_format=mp3_44100_128"
-                payload: dict[str, Any] = {
-                    "text": clean,
-                    "model_id": cache_spec["model"],
-                    "voice_settings": {
-                        "stability": cache_spec["stability"],
-                        "similarity_boost": cache_spec["similarity"],
-                        "style": cache_spec["style"],
-                        "use_speaker_boost": cache_spec["boost"],
-                        "speed": speed,
-                    },
-                    "apply_text_normalization": cache_spec["norm"],
-                }
-                if resolved_lang in ("ja", "ko", "en"):
-                    payload["language_code"] = resolved_lang
-                resp = _http_post(
-                    url,
-                    headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
-                    json=payload,
-                    timeout=timeout,
-                    allow_redirects=False,
-                    stream=True,
-                )
-                if 300 <= resp.status_code < 400:
-                    _close_resp(resp)
-                    raise TTSError("ElevenLabs 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
-                if resp.status_code >= 400:
-                    err_txt = _extract_http_error(resp, secrets)
-                    _close_resp(resp)
-                    raise TTSError(f"ElevenLabs 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
-                audio = _read_audio(resp, "ElevenLabs", secrets)
-            elif prov == "openai_tts":
-                headers = {"Content-Type": "application/json"}
-                if key:
-                    headers["Authorization"] = f"Bearer {key}"
-                payload = {
-                    "model": cache_spec["model"],
-                    "input": clean,
-                    "voice": cache_spec["voice"],
-                    "response_format": "mp3",
-                    "speed": speed,
-                }
-                resp = _http_post(
-                    f"{cache_spec['base']}/audio/speech",
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout,
-                    allow_redirects=False,
-                    stream=True,
-                )
-                if 300 <= resp.status_code < 400:
-                    _close_resp(resp)
-                    raise TTSError("OpenAI TTS 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
-                if resp.status_code >= 400:
-                    err_txt = _extract_http_error(resp, secrets)
-                    _close_resp(resp)
-                    raise TTSError(f"OpenAI TTS 합성 실패 ({resp.status_code}): {err_txt}", resp.status_code)
-                audio = _read_audio(resp, "OpenAI TTS", secrets)
-            else:
-                q_resp = _http_post(
-                    f"{cache_spec['base']}/audio_query",
-                    params={"text": clean, "speaker": cache_spec["voice"]},
-                    timeout=timeout,
-                    allow_redirects=False,
-                )
-                if 300 <= q_resp.status_code < 400:
-                    raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
-                if q_resp.status_code >= 400:
-                    raise TTSError(f"VOICEVOX 쿼리 실패 ({q_resp.status_code}): {_extract_http_error(q_resp, secrets)}", q_resp.status_code)
-                query_obj = response_json(q_resp)
-                if not isinstance(query_obj, dict):
-                    raise TTSError("VOICEVOX 쿼리 응답 형식이 올바르지 않아요.", 502)
-                query_obj["speedScale"] = speed
-                s_resp = _http_post(
-                    f"{cache_spec['base']}/synthesis",
-                    params={"speaker": cache_spec["voice"]},
-                    json=query_obj,
-                    timeout=timeout,
-                    allow_redirects=False,
-                    stream=True,
-                )
-                if 300 <= s_resp.status_code < 400:
-                    _close_resp(s_resp)
-                    raise TTSError("VOICEVOX 리디렉션 응답(3xx)은 보안상 차단되었어요.", 502)
-                if s_resp.status_code >= 400:
-                    err_txt = _extract_http_error(s_resp, secrets)
-                    _close_resp(s_resp)
-                    raise TTSError(f"VOICEVOX 합성 실패 ({s_resp.status_code}): {err_txt}", s_resp.status_code)
-                audio = _read_audio(s_resp, "VOICEVOX", secrets)
-        except TTSError:
-            raise
-        except requests.Timeout as exc:
-            raise TTSError(llm_client.redact(f"TTS 응답 시간이 초과됐어요 ({timeout}초).", secrets), 504) from exc
-        except requests.RequestException as exc:
-            raise TTSError(llm_client.redact(f"TTS 네트워크 오류: {describe_network_error(exc)} ({exc})", secrets), 502) from exc
+            resp, label = _request_audio(job)
+            data = _read_audio(resp, label, job.secrets)
         except Exception as exc:
-            raise TTSError(llm_client.redact(f"TTS 처리 중 오류가 발생했어요: {exc}", secrets), 502) from exc
-
-        if not audio:
+            err = _as_tts_error(exc, job)
+            if err is exc:
+                raise
+            raise err from exc
+        if not data:
             raise TTSError("TTS 서버가 빈 오디오를 반환했어요.", 502)
-
-        with _CACHE_LOCK:
-            try:
-                atomic_write_bytes(cache_file, audio, durable=False)
-                _prune_cache_locked(cache_dir)
-            except OSError:
-                pass
-
-        assert my_flight is not None
-        my_flight["audio"] = audio
-        return audio, content_type, False
+        audio = data
+        return audio, job.content_type, False
     except BaseException as exc:
-        if my_flight is not None:
-            my_flight["error"] = exc
+        error = exc
         raise
     finally:
-        if my_flight is not None:
-            with _CACHE_LOCK:
-                if _IN_FLIGHT.get(flight_key) is my_flight:
-                    _IN_FLIGHT.pop(flight_key, None)
-            my_flight["event"].set()
+        _settle(job, flight, audio, error)
+
+
+# --- 흘려 받기 ---
+def _borrow_session() -> None:
+    """받는 스레드는 대사마다 새로 떠요. 앞 대사가 쓰던 연결을 이어 써야 첫 소리가 안 늦어져요."""
+    factory = requests.Session
+    with _CACHE_LOCK:
+        while _IDLE_SESSIONS:
+            made_by, sess = _IDLE_SESSIONS.pop()
+            if made_by is factory:
+                _HTTP_LOCAL.session, _HTTP_LOCAL.factory = sess, made_by
+                return
+
+
+def _return_session() -> None:
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        return
+    with _CACHE_LOCK:
+        if len(_IDLE_SESSIONS) < _MAX_IDLE_SESSIONS:
+            _IDLE_SESSIONS.append((_HTTP_LOCAL.factory, sess))
+            return
+    sess.close()
+
+
+def _pump(job: _Job, flight: dict[str, Any]) -> None:
+    """서버가 주는 대로 모아 두는 스레드. 듣는 쪽이 느리거나 떠나도 끝까지 받아 저장합니다 (이미 값을 낸 음성이라서)."""
+    audio: bytes | None = None
+    error: BaseException | None = None
+    resp: Any = None
+    buf: bytearray = flight["buf"]
+    try:
+        _borrow_session()
+        resp, label = _request_audio(job, stream=True)
+        ctype = str(resp.headers.get("content-type") or "")
+        held = bytearray()
+        shown = False
+
+        def show() -> None:
+            nonlocal shown
+            if not _is_audio(bytes(held), ctype):
+                raise _not_audio(bytes(held), label, job.secrets)
+            shown = True
+            with flight["cond"]:
+                buf.extend(held)
+                flight["cond"].notify_all()
+            held.clear()
+
+        for chunk in resp.iter_content(chunk_size=_STREAM_READ_BYTES):
+            if not chunk:
+                continue
+            if len(buf) + len(held) + len(chunk) > _MAX_AUDIO_BYTES:
+                raise TTSError(f"{label} 응답 크기가 25MB 제한을 초과했어요.", 502)
+            flight["moved"] = time.monotonic()
+            flight["deadline"] = flight["moved"] + job.wait_limit + 5.0
+            if shown:
+                with flight["cond"]:
+                    buf.extend(chunk)
+                    flight["cond"].notify_all()
+                continue
+            held.extend(chunk)
+            if len(held) >= _AUDIO_HEAD_BYTES:
+                show()
+        if not shown:
+            if not held:
+                raise TTSError("TTS 서버가 빈 오디오를 반환했어요.", 502)
+            show()
+        audio = bytes(buf)
+    except Exception as exc:
+        err = _as_tts_error(exc, job)
+        error = TTSError(llm_client.redact(str(err), job.secrets), err.status_code)
+    finally:
+        try:
+            if resp is not None:
+                _close_resp(resp)
+            _return_session()
+        finally:
+            _settle(job, flight, audio, error)
+
+
+def _slices(data: bytes) -> Iterator[bytes]:
+    for pos in range(0, len(data), _SLICE_BYTES):
+        yield data[pos : pos + _SLICE_BYTES]
+
+
+def _follow(job: _Job, flight: dict[str, Any]) -> Iterator[bytes]:
+    """모이는 음성을 처음부터 따라가며 내놓습니다. 여럿이 같은 자리를 함께 따라가도 돼요."""
+    pos = 0
+    while True:
+        with flight["cond"]:
+            moved = flight["cond"].wait_for(lambda: len(flight["buf"]) > pos or flight["event"].is_set(), timeout=job.wait_limit)
+            chunk = bytes(flight["buf"][pos : pos + _SLICE_BYTES])
+            failed = flight["error"]
+        if failed is not None and (not pos or not chunk):  # 아직 안 들려줬으면 반쪽 대신 오류부터 알려요.
+            raise _flight_error(failed, job.secrets)
+        if chunk:
+            pos += len(chunk)
+            yield chunk
+        elif not moved:
+            raise TTSError(f"TTS 응답 시간이 초과됐어요 ({job.timeout}초).", 504)
+        else:
+            return
+
+
+def stream_speech(
+    cfg: dict[str, Any],
+    data_dir: Path | str,
+    text: str,
+    speaker: str = "",
+    voice_id: str = "",
+    lang: str = "",
+    provider: str = "",
+    api_key: str = "",
+    timeout: int = 30,
+) -> tuple[Iterator[bytes], str, bool]:
+    """음성을 오는 대로 내놓습니다. (조각 생성기, content_type, cache_hit) — 인자와 저장 자리는 synthesize_speech 와 같아요.
+
+    첫 조각이 온 뒤에 돌아오므로 키 · 주소 · 잔액 같은 오류는 여기서 바로 TTSError 로 나요.
+    중간에 끊기면 받은 데까지 내놓은 뒤 생성기가 TTSError 를 내고, 그 음성은 저장하지 않아요.
+    생성기를 다 안 읽고 버려도 나머지는 뒤에서 마저 받아 저장해요 (다시 들을 때 값이 안 들게).
+    VOICEVOX 는 한 번에 만들어 주는 서버라 다 받은 뒤 나눠 내놓아요.
+    """
+    job = _prepare_job(cfg, data_dir, text, speaker, voice_id, lang, provider, api_key, timeout)
+    if job.spec["provider"] == "voicevox":
+        audio, ctype, hit = synthesize_speech(cfg, data_dir, text, speaker, voice_id, lang, provider, api_key, timeout)
+        return _slices(audio), ctype, hit
+    cached, flight, mine = _claim(job)
+    if cached is not None:
+        return _slices(cached), job.content_type, True
+    if mine:
+        try:
+            threading.Thread(target=_pump, args=(job, flight), name="tts-stream", daemon=True).start()
+        except BaseException as exc:
+            _settle(job, flight, None, exc)
+            raise
+    rest = _follow(job, flight)
+    first = next(rest)
+
+    def chunks() -> Iterator[bytes]:
+        yield first
+        yield from rest
+
+    return chunks(), job.content_type, not mine

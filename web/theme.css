@@ -1,0 +1,203 @@
+/* 투위치 고유 색과 꾸밈. 색은 이 파일 한 곳에서만 정해요(창 제목줄과 로고 색도 app/appearance.py 가 여기서 읽어 가요).
+   읽는 차례: design-shared.css(뼈대 값 · 자동 생성) → theme.css(색) → icons.css(아이콘 색 · 크기) → parts.css(부품) → style.css(화면).
+   크기 · 간격 · 모서리 · 글자 단계 · 움직임은 design-shared.css 의 --ds-* 를 그대로 써요. 여기서 다시 정하지 않아요. */
+
+/* ---------- 밤(처음) ---------- */
+:root {
+  color-scheme: dark;
+  /* 바탕과 면 */
+  --tw-desk: #1c1730;
+  --tw-paper: #2a1d44;
+  --tw-soft: #342652;
+  --tw-field: #22183a;
+  --tw-sel: #45326c;
+  /* 글자 */
+  --tw-text: #ded9ee;
+  --tw-muted: #b4accc;
+  --tw-title: #f1edfb;
+  /* 대표 보라: 면에는 원색, 글자와 아이콘에는 읽히는 밝기로 */
+  --tw-main: var(--ds-color-accent);
+  --tw-main-press: #7d29e6;
+  --tw-on-main: #ffffff;
+  --tw-main-text: #c9a8ff;
+  --tw-main-icon: #b18ef6;
+  --tw-on-icon: #140e24;
+  /* 짝 색(둘째 화자 · 다 됨) */
+  --tw-pair: #62d6a9;
+  /* 선 · 진한 테두리 · 딱딱한 그림자 */
+  --tw-line: rgba(196, 180, 242, 0.17);
+  --tw-line2: rgba(196, 180, 242, 0.34);
+  --tw-edge: #8172a9;
+  --tw-drop: #0b0616;
+  --tw-icon: #ece7f8;
+  /* 방송 띠 */
+  --tw-strip: #140e24;
+  --tw-strip-text: #ece7f8;
+  --tw-strip-muted: #b4accc;
+  /* 위험 */
+  --tw-bad: #f2958d;
+  --tw-bad-face: #562d2d;
+  --tw-veil: rgba(2, 7, 14, 0.6);
+  /* 직접 고른 이름 색을 읽히게 맞출 때 견주는 면: 그 판에서 글자가 가장 안 읽히는 면이에요(app.js 가 읽어요) */
+  --tw-name-ground: var(--panel);
+}
+
+/* ---------- 낮 ---------- */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --tw-desk: #ebe8f4;
+  --tw-paper: #fefeff;
+  --tw-soft: #f4f3f7;
+  --tw-field: #ffffff;
+  --tw-sel: #ebe6fb;
+  --tw-text: #332d44;
+  --tw-muted: #5a546c;
+  --tw-title: #512891;
+  --tw-main-text: #7a2fe6;
+  --tw-main-icon: var(--ds-color-accent);
+  --tw-on-icon: #ffffff;
+  --tw-pair: #0b7453;
+  --tw-line: #dfdce7;
+  --tw-line2: #c5c0d5;
+  --tw-edge: #2c1d49;
+  --tw-drop: #2c1d49;
+  --tw-icon: #2a2240;
+  --tw-strip: #281a43;
+  --tw-strip-text: #f0ecfa;
+  --tw-strip-muted: #cfc6e6;
+  --tw-bad: #b3302e;
+  --tw-bad-face: #fde0de;
+  --tw-veil: rgba(17, 29, 49, 0.42);
+  --tw-name-ground: var(--bg);
+}
+
+/* ---------- 낮밤이 같은 것 ---------- */
+:root {
+  --tw-knob: #ffffff;
+  /* 방송 띠는 낮에도 짙어서 그 위의 색은 한 벌이에요 */
+  --tw-strip-icon: #b18ef6;
+  --tw-strip-live: #62d6a9;
+  --tw-strip-bad: #f2958d;
+
+  /* 초점 테와 끈 스위치 */
+  --tw-focus: var(--accent2);
+  --tw-off: var(--muted);
+
+  /* 꾸밈 */
+  --tw-r-point: 3px;                                            /* 말풍선의 뾰족한 모서리 */
+  --tw-dots: 11%;                                               /* 바탕 점무늬의 진하기(0% 면 없음) */
+  --tw-win-line: var(--ds-frame-line) solid var(--tw-edge);
+  --tw-win-drop: var(--ds-frame-drop-x) var(--ds-frame-drop-y) 0 var(--tw-drop);
+  --tw-btn-drop: 0 2px 0 var(--tw-drop);
+  --tw-stripes: repeating-linear-gradient(180deg, var(--tw-edge) 0 1.2px, transparent 1.2px 5.9px);
+
+  /* 칸의 크기: 보이는 높이는 하나(칩만 마우스 화면에서 낮아요). 누르는 칸 44 는 투명한 안감이 지켜요 */
+  --tw-chip: var(--ds-size-control);
+  --tw-hit: var(--ds-size-tap);                                 /* 막대처럼 안감을 못 붙이는 것의 누르는 높이 */
+  --tw-icon-box: var(--ds-icon-box);
+  --tw-icon-small: 20px;
+  /* 세로 간격은 두 값: 묶음 안 / 묶음 사이. 손가락 화면은 안감이 틈을 만들어서 그만큼 덜 띄워요 */
+  --tw-gap-in: max(0px, var(--ds-space-row) - 2 * var(--ds-lining));
+  --tw-gap-out: var(--ds-row-gap);
+  --tw-page: var(--ds-space-page);
+  --tw-card: var(--ds-space-card);
+  --tw-head: var(--ds-frame-head);
+  --tw-strip-line: 26px;                                        /* 좁은 화면 띠의 둘째 줄 */
+  --tw-sidebar: 440px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root {
+    --tw-chip: var(--ds-size-control-pc);
+    --tw-hit: var(--ds-size-control-pc);
+  }
+}
+
+/* 좁은 화면 */
+@media (max-width: 700px) {
+  :root {
+    --tw-page: 14px;
+    --tw-card: 14px;
+    --tw-head: var(--ds-frame-head-phone);
+    --tw-win-drop: var(--ds-frame-drop-x-phone) var(--ds-frame-drop-y-phone) 0 var(--tw-drop);
+  }
+}
+
+/* ---------- 짧은 이름 ----------
+   custom-theme.css 로 바꿀 수 있는 이름이에요(themes/custom.example.css). 화면 규칙은 이 이름을 써요. */
+:root {
+  --bg: var(--tw-desk);
+  --panel: var(--tw-paper);
+  --panel2: var(--tw-soft);
+  --deep: var(--tw-soft);
+  --field: var(--tw-field);
+  --head: var(--tw-strip);
+  --text: var(--tw-text);
+  --ink: var(--tw-text);
+  --title: var(--tw-title);
+  --muted: var(--tw-muted);
+  --line: var(--tw-line);
+  --line2: var(--tw-line2);
+  --edge: var(--tw-edge);
+  --accent: var(--tw-main);
+  --accent2: var(--tw-main-text);
+  --accent-icon: var(--tw-main-icon);
+  --icon-light: var(--accent-icon);                             /* 아이콘의 보라 모눈 */
+  --icon-depth: var(--green);                                   /* 아이콘의 초록 불: 정말 켜져 있을 때만 */
+  --accent-soft: var(--tw-sel);
+  --on-accent: var(--tw-on-main);
+  --lemon: var(--tw-main-icon);
+  --lemon-ink: var(--tw-main-text);
+  --on-lemon: var(--tw-on-icon);
+  --lemon-soft: var(--tw-sel);
+  --red: var(--tw-bad);
+  --red-soft: var(--tw-bad-face);
+  --green: var(--tw-pair);
+  --green-soft: var(--tw-sel);
+  --scrim: var(--tw-veil);
+  --me-face: var(--tw-sel);
+
+  /* 화자 이름 색 여섯: 보라 · 초록 · 글자색을 섞어요 */
+  --tw-spk-1: var(--tw-main-text);
+  --tw-spk-2: var(--tw-pair);
+  --tw-spk-3: var(--tw-title);
+  --tw-spk-4: color-mix(in srgb, var(--tw-main-text) 55%, var(--tw-text));
+  --tw-spk-5: color-mix(in srgb, var(--tw-pair) 55%, var(--tw-text));
+  --tw-spk-6: var(--tw-muted);
+
+  --topbar-h: var(--tw-head);
+  --sidebar-w: var(--tw-sidebar);
+  --chat-max: 800px;
+  --theater-ratio: 64%;
+  --composer-stack-h: 96px;
+
+  --font: var(--ds-font-ui);
+  --font-mono: var(--ds-font-mono);
+  --tracking: var(--ds-font-tracking-em);
+  --chat-font: var(--font);
+  --msg-font: var(--ds-text-body);
+  --msg-line: var(--ds-leading-body);
+  --r-msg: var(--ds-radius-card);
+  --chat-gap: var(--ds-space-block);
+  --bubble-py: var(--ds-space-sm);
+  --bubble-px: var(--ds-space-gap);
+  --avatar-size: var(--ds-size-control);
+}
+
+/* ---------- 채팅 글 설정(꾸미기 탭에서 고른 것) ---------- */
+html[data-font-size="sm"] { --msg-font: var(--ds-text-small); }
+html[data-font-size="lg"] { --msg-font: calc(var(--ds-text-body) + 2px); }
+html[data-font-size="xl"] { --msg-font: calc(var(--ds-text-body) + 4px); }
+html[data-font-family="malgun"] { --chat-font: "Malgun Gothic", sans-serif; }
+html[data-font-family="serif"] { --chat-font: "RIDIBatang", "리디바탕", "KoPubWorldBatang", "MaruBuri", "Noto Serif KR", "Batang", Georgia, serif; }
+html[data-font-family="gungsuh"] { --chat-font: "Gungsuh", "Batang", serif; }
+html[data-font-family="rounded"] { --chat-font: "NanumSquareRound", "Jua", "Gulim", "Malgun Gothic", sans-serif; }
+html[data-font-family="mono"] { --chat-font: "D2Coding", Consolas, "GulimChe", monospace; }
+html[data-font-family="custom"] { --chat-font: var(--font-custom, var(--font)); }
+html[data-line-height="tight"] { --msg-line: 1.35; }
+html[data-line-height="relaxed"] { --msg-line: var(--ds-leading-reading); }
+html[data-tracking="tight"] { --tracking: calc(var(--ds-font-tracking-em) - 0.015em); }
+html[data-tracking="wide"] { --tracking: 0em; }
+html[data-bubble-radius="sharp"] { --r-msg: var(--tw-r-point); }
+html[data-bubble-radius="round"] { --r-msg: var(--ds-radius-sheet); }
+html[data-density="compact"] { --chat-gap: var(--ds-space-row); --bubble-py: var(--ds-space-xs); --bubble-px: var(--ds-space-md); --avatar-size: 28px; }

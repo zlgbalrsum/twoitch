@@ -1,0 +1,67 @@
+/* 방송 자막 화면. 색은 theme.css 의 이름만 써요. OBS 안의 브라우저가 옛 판이어도 되게 color-mix 는 쓰지 않아요. */
+:root {
+  color-scheme: normal; /* 어두운 판으로 두면 브라우저가 투명한 바탕을 검게 칠할 수 있어요 */
+  --size: 32px;
+}
+
+html,
+body {
+  background: transparent;
+}
+
+#lines {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: flex-start;
+  gap: calc(var(--size) * 0.35);
+  height: 100%;
+  padding: calc(var(--size) * 0.5);
+  overflow: hidden;
+}
+
+.line {
+  position: relative;
+  isolation: isolate;
+  flex: none;
+  max-width: 100%;
+  padding: calc(var(--size) * 0.3) calc(var(--size) * 0.55) calc(var(--size) * 0.38);
+  color: var(--tw-strip-text);
+  font-size: var(--size);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+  white-space: pre-line;
+  animation: line-in var(--ds-motion-move) ease-out;
+  transition: opacity var(--ds-motion-flip) ease-in;
+}
+
+/* 뒤의 게임이 조금 비치는 판. 글자는 비치지 않게 판만 따로 깔아요 */
+.line::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border: var(--tw-win-line);
+  border-radius: calc(var(--size) * 0.3);
+  background: var(--tw-strip);
+  opacity: 0.86;
+}
+
+.line.is-gone {
+  opacity: 0;
+}
+
+.name {
+  display: block;
+  color: var(--tw-strip-icon);
+  font-size: 0.72em;
+  font-weight: var(--ds-weight-bold);
+}
+
+@keyframes line-in {
+  from {
+    opacity: 0;
+    transform: translateY(calc(var(--size) * 0.3));
+  }
+}

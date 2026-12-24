@@ -1,0 +1,57 @@
+/* 투위치 아이콘의 색과 크기. 그림과 움직임 숫자는 icons.js, 그리고 트는 코드는 icon-motion.js 예요.
+   먹선은 글자색을 따라가고, 모눈 조각은 --icon-light(보라) · --icon-depth(초록 불)로 칠해요. */
+/* 체크 상자의 도장 모양(누르는 그림이 아니라 칸의 꼴이라 여기 있어요) */
+:root {
+  --m-seat: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-1 -1 22 22'%3E%3Ccircle cx='10' cy='10' r='9' fill='none' stroke='black' stroke-width='1.1' stroke-dasharray='2.4 1.64'/%3E%3C/svg%3E");
+  --m-stamp: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-1 -1 22 22'%3E%3Cmask id='m'%3E%3Ccircle cx='10' cy='10' r='9.6' fill='white'/%3E%3Ccircle cx='10' cy='10' r='7.9' fill='none' stroke='black' stroke-width='.85'/%3E%3Cpath d='M6.2 10.3 8.9 12.9 13.8 7.4' fill='none' stroke='black' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/mask%3E%3Cg transform='rotate(-12 10 10)'%3E%3Ccircle cx='10' cy='10' r='9.6' mask='url(%23m)'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+.tw-icon {
+  flex: none;
+  display: block;
+  width: var(--tw-icon-size, var(--tw-icon-small));
+  height: var(--tw-icon-size, var(--tw-icon-small));
+  overflow: visible;   /* 움직일 때 칸 밖으로 조금 나가요 */
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.tw-icon.is-tiny {
+  stroke-width: 2.5;
+}
+
+.tw-icon .i-F { fill: currentColor; stroke: none; }
+.tw-icon .i-P { fill: var(--icon-light); stroke: none; }
+.tw-icon .i-G { fill: var(--icon-depth); stroke: none; }
+.tw-icon .i-glow { fill: var(--icon-light); }
+
+/* 켜졌을 때만 보이는 불 · 움직일 때만 나오는 조각 */
+.tw-icon :is(.i-lit, .i-tr) {
+  opacity: 0;
+}
+
+:is([aria-pressed="true"], [aria-expanded="true"], [aria-busy="true"], .is-lit) > .tw-icon .i-lit {
+  opacity: 1;
+}
+
+:is([aria-pressed="true"], [aria-expanded="true"], [aria-busy="true"], .is-lit) > .tw-icon .i-glow {
+  fill: var(--icon-depth);
+}
+
+/* 한 색으로 칠하는 자리: 보라 단추 위 · 위험 단추 · 꺼진 단추 · 됐다는 표시 · 작은 표시 */
+:is(.btn-primary, .btn-danger, .is-confirming, .is-copied, .is-err, .is-error, .btn-msg-delete:hover, :disabled, .img-badge, .chip-toggle.is-off > *) > .tw-icon {
+  --icon-light: currentColor;
+  --icon-depth: currentColor;
+}
+
+/* 고대비 화면은 시스템 글자색 하나로 칠해요 */
+@media (forced-colors: active) {
+  .tw-icon {
+    --icon-light: currentColor;
+    --icon-depth: currentColor;
+  }
+}
