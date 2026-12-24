@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.8.3-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.8.4-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
 <img src="https://img.shields.io/badge/Python-3.10%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.10+">
 </p>
@@ -123,7 +123,6 @@
 - **장기 기억 자동 요약**: 설정한 간격(`memory_interval`, 기본 `20`)마다 최근 대화 창 밖의 이전 기록을 백그라운드에서 요약해 시스템 프롬프트에 반영합니다. 요약 문구는 직접 수정하거나 수동 요약할 수 있습니다.
 - **답장 알림음 및 고급 생성 설정**: 답장 알림음(`off` · `soft` · `pop`)과 음량(`0.0~1.0`), `temperature`(`0.0~2.0`), `top_p`(`0.0~1.0`, 비우면 미전송), `reasoning_effort`(`none` · `minimal` · `low` · `medium` · `high`, 현재 OpenAI 호환 공급자에 적용)를 설정할 수 있습니다.
 - **다국어 TTS (4종 지원)**: 브라우저 내장 음성(`browser`), **ElevenLabs**, **OpenAI 호환 TTS**, 로컬 **VOICEVOX**를 지원합니다. `tts_lang`을 `ja` · `ko` · `en`으로 설정하면 화면 대사와 함께 낭독용 `tts` 텍스트를 생성하며, 화자별 보이스 매핑(최대 120명)과 로컬 오디오 캐시(`%LOCALAPPDATA%\game-buddy\tts-cache\`, 최대 300개·150 MB LRU)를 사용합니다. 응답에서 낭독용 `tts`가 누락되거나 다른 언어로 작성되면 텍스트 전용 보정 호출 1회가 추가로 수행될 수 있습니다.
-- **공유용 ZIP 빌드**: `build-share.bat`을 실행하면 개인 키·로컬 설정·아바타·스티커·대화방·캐시를 제외한 배포용 ZIP을 `dist/`에 생성합니다.
 
 </details>
 
@@ -272,7 +271,7 @@
 
 ### 미확인 항목
 
-- 실제 외부 AI API(OpenAI, Gemini, Vertex AI) 및 Cloudflare Workers 중계서버와의 실통신은 `미확인`입니다(오프라인 모의 테스트만 수행했습니다).
+- OpenAI와 Gemini 공식 주소는 실제 답을 받아 확인했습니다. Vertex AI와 Cloudflare Workers 중계 서버와의 실통신은 `미확인`입니다.
 - 다른 PC에서의 Python 신규 설치 및 `install-deps.bat` 실행 흐름은 `미확인`입니다.
 - 독점 전체화면(Exclusive Fullscreen) 게임의 캡처 동작은 `미확인`입니다.
 - Windows 10 미만 환경에서의 동작은 `미확인`입니다.
@@ -281,13 +280,18 @@
 
 ## 04 바뀐 점
 
+### v3.8.4 변경 사항
+
+- **이용 조건**: 배포 ZIP에 들어 있던 옛 MIT 라이선스 글을 지금의 이용 조건(`LICENSE`)으로 바꿨습니다. 깡통 안에서만 쓸 수 있고, 깡통 안에서는 수정과 공유가 자유입니다. 이 판부터 적용됩니다.
+- **설명서**: ZIP 안의 `README.md`도 지금 글로 맞췄습니다. 프로그램 기능은 v3.8.3과 같습니다.
+
+<details>
+<summary><b>이전 판 — v3.8.3부터 v3.1.2까지</b></summary>
+<br>
+
 ### v3.8.3 변경 사항
 
 - **말이 써지는 모습**: 중계 서버나 로컬 서버의 모델이 대사 앞의 이름표(`text`)를 빠뜨리면, 말이 다 온 뒤에야 한꺼번에 나타나던 문제를 고쳤습니다. 이제 다른 답처럼 오는 대로 화면에 써집니다.
-
-<details>
-<summary><b>이전 판 — v3.8.2부터 v3.1.2까지</b></summary>
-<br>
 
 ### v3.8.2 변경 사항
 
@@ -361,7 +365,7 @@
 - **전용 앱 창 자동 로그인 방지**: 처음 켤 때 Edge가 PC의 Microsoft 계정으로 저절로 로그인하고 동기화 안내를 띄우지 않습니다.
 - **고른 게임 유지**: 감시를 멈추고 다른 게임을 고르면 이전 게임으로 되돌아가지 않습니다. 엉뚱한 창을 보내는 일을 막습니다.
 - **극장(도킹) 모드**: 앱 창을 옮기면 게임 창도 따라오고, 크기가 고정된 게임은 `16:9`와 `채우기`에서 가운데에 놓입니다. 게임이 꺼지면 안내 글도 바뀝니다.
-- **라이선스 파일**: 배포 ZIP에도 MIT 라이선스 전문(`LICENSE`)을 넣었습니다.
+- **라이선스 파일**: 배포 ZIP에도 라이선스 글(`LICENSE`)을 넣었습니다. 당시에는 MIT였고, v3.8.4부터는 [05 이용 안내](#05-이용-안내)의 조건입니다.
 
 ### v3.7.0 변경 사항
 
