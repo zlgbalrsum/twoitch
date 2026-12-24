@@ -9,6 +9,7 @@ import time
 from typing import Any, NamedTuple
 
 from .. import ptt
+from .. import vault_text
 from ..hotkeys import HoldKey, normalize
 
 WAYS = ("api", "local")  # 쓰는 AI 열쇠로(소리가 바깥으로 나가요) · PC 안에서
@@ -113,6 +114,9 @@ class _Talk:
             if why:
                 return why
         elif not self._store.has_credentials():
+            stop = self._store.key_stop()
+            if stop:
+                return f"{stop['text']} {vault_text.WHERE_CHAT}"
             return "AI 열쇠가 없어요. 「연결」 탭에서 먼저 저장해 주세요."
         with self._engine._lock:
             return self._no_room_locked(cfg, self._way)
@@ -169,6 +173,9 @@ class _Talk:
 
     def _hear_by_api(self, pcm: bytes) -> str:
         store, engine = self._store, self._engine
+        stopped = store.wait_for_key(store.key_stop)
+        if stopped:
+            raise self._stt.SttError(f"{stopped} {vault_text.WHERE_CHAT}")
         with store._lock:  # 연결과 그 연결의 열쇠를 한 짝으로 읽어요.
             cfg = store.get_config()
             vertex = cfg["provider"] == "vertex_sa"

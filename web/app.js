@@ -11270,6 +11270,7 @@
     },
     toast: showToast, // (글, "ok" | "info" | "warn" | "err")
     slot: (name) => document.querySelector(`[data-slot="${name}"]`),
+    reveal: revealPanel, // (설정 패널, 초점 둘 것) 옆창을 열고 그 탭의 그 자리로 가요
   });
 
   /* ---------- Bootstrap ---------- */

@@ -10,6 +10,8 @@ import re
 import threading
 from typing import Any
 
+from . import key_vault, vault_text
+
 # 키 칸마다 쓸 수 있는 회사. 주소에 맞는 키만 골라서(allowed) OpenAI 호환 칸에는 여러 회사가 올 수 있어요.
 _CHAT = ("openai", "gemini", "claude", "deepseek", "openrouter", "xai", "nanogpt", "custom")
 COMPANIES: dict[str, tuple[str, ...]] = {
@@ -30,6 +32,8 @@ _DEAD_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _VOICE = ("elevenlabs", "openai_tts")
+LABEL_MAX = 40
+_ID_RE = re.compile(r"[\w.:-]{1,80}")
 
 
 def is_key_refusal(status: Any, text: str = "", slot: str = "") -> bool:
@@ -43,7 +47,21 @@ def is_key_refusal(status: Any, text: str = "", slot: str = "") -> bool:
 
 
 def label_of(key: dict[str, Any]) -> str:
-    return " ".join(str(key.get("label") or key.get("name") or "이름 없는 키").split())[:40]
+    name = str(key.get("label") or key.get("name") or vault_text.NO_NAME)
+    if key.get("value"):
+        name = name.replace(key["value"], "[가림]")  # 이름표에 키를 적어 둔 때도 화면 · 설정 파일에 값이 안 남아요.
+    return " ".join(name.split())[:LABEL_MAX]
+
+
+def clean_picks(raw: Any, own: list[str]) -> dict[str, dict[str, str]]:
+    """칸마다 콕 집어 고른 보관함 키의 번호와 이름표. 값은 안 적어요. 직접 넣은 키를 고른 칸에는 두지 않아요."""
+    out: dict[str, dict[str, str]] = {}
+    for slot in SLOTS:
+        item = raw.get(slot) if isinstance(raw, dict) and slot not in own else None
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and _ID_RE.fullmatch(item["id"]):
+            label = item.get("label")
+            out[slot] = {"id": item["id"], "label": label_of({"label": label if isinstance(label, str) else ""})}
+    return out
 
 
 class VaultKeys:
@@ -57,15 +75,13 @@ class VaultKeys:
     def state(self) -> str:
         return str(self._vault.state)
 
+    def _of(self, slot: str) -> list[dict[str, Any]]:
+        kind = "service-account" if slot == "vertex" else "key"
+        return [key for company in COMPANIES[slot] for key in self._vault.keys(company) if key.get("kind") == kind and key.get("value")]
+
     def pick(self, slot: str, url: str) -> dict[str, Any] | None:
         """그 칸의 주소로 보내도 되는 첫 키. 거절된 키는 뒤로 가고, 다 거절됐으면 첫 키를 refused 표시와 함께 줘요."""
-        kind = "service-account" if slot == "vertex" else "key"
-        fits = [
-            key
-            for company in COMPANIES[slot]
-            for key in self._vault.keys(company)
-            if key.get("kind") == kind and key.get("value") and self._vault.allowed(key, url)
-        ]
+        fits = [key for key in self._of(slot) if self._vault.allowed(key, url)]
         with self._lock:
             for key in fits:
                 key["refused"] = key["value"] in self._refused
@@ -73,6 +89,31 @@ class VaultKeys:
         if best is not None:
             self._remember(best["value"])  # 내준 키는 보관함에서 바로 빠져도 가려야 해요.
         return best
+
+    @staticmethod
+    def _ask(slot: str, url: str, pick: dict[str, str]) -> dict[str, Any]:
+        kind = "service-account" if slot == "vertex" else "key"
+        # 주소를 모르면 어디로도 안 보내요(이음 부품은 빈 주소를 「안 가림」으로 봐요).
+        return {"pick": f"vault:{pick['id']}", "company": COMPANIES[slot], "kind": kind, "url": url, "fits": lambda key: bool(url and key["value"]), "label": pick["label"]}
+
+    def pinned(self, slot: str, url: str, pick: dict[str, str]) -> tuple[dict[str, Any] | None, str, bool]:
+        """콕 집은 키를 (키, 못 받는 까닭, 기다리면 올 수도 있나)로. 규칙은 이음 부품의 decide 한 곳에 있어요."""
+        view = {"state": self.state, "keys": [key for c in _ALL for key in self._vault.keys(c)], "removed": self._vault.removed()}
+        ask = self._ask(slot, url, pick)
+        got = key_vault.decide(view, ask)
+        waits = bool(got.get("wait"))
+        if waits:
+            got = key_vault.decide(view, ask, waited=True)
+        key = got["key"]
+        if key is not None:
+            with self._lock:
+                key["refused"] = key["value"] in self._refused
+            self._remember(key["value"])
+        return key, got.get("stop", ""), waits
+
+    def wait(self, slot: str, url: str, pick: dict[str, str]) -> None:
+        """그 키가 올 때까지, 길어도 key_vault.WAIT 만큼 기다려요."""
+        self._vault.choose(**self._ask(slot, url, pick))
 
     def refuse(self, secret: str) -> None:
         values = {key["value"] for key in self._matches(secret)}

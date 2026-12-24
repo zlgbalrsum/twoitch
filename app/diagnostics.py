@@ -6,6 +6,7 @@ import shutil
 from typing import Any
 import uuid
 
+from . import vault_text
 from .capture import FLAT_STD_LIMIT, blank_tip, is_dark
 from .config import is_local_url
 
@@ -30,6 +31,9 @@ def _check_llm(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
     prov = str(cfg.get("provider") or "")
     label = _PROVIDER_LABELS.get(prov, prov)
     model = str(cfg.get(_MODEL_FIELDS.get(prov, "")) or "").strip()
+    stop = store.key_stop(prov)
+    if stop:
+        return _check("llm", "AI 연결", "error", stop["text"], vault_text.WHERE_CHAT)
     if not store.has_credentials(prov):
         slot = {"openai_compat": "openai", "gemini_native": "gemini", "vertex_sa": "vertex_sa"}.get(prov, "")
         if slot in store.to_public_dict()["held_keys"]:
@@ -114,6 +118,9 @@ def _check_tts(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
     if prov == "browser":
         return _check("tts", title, "ok", "브라우저 내장 음성을 써요.")
     needs_key = prov == "elevenlabs" or (prov == "openai_tts" and not is_local_url(cfg.get("openai_tts_base_url")))
+    stop = store.tts_key_stop(prov)
+    if stop:
+        return _check("tts", title, "error", stop["text"], vault_text.WHERE_VOICE)
     if needs_key and not store.get_tts_api_key(prov):
         return _check("tts", title, "error", "음성 서비스 API 키가 없어요.", "음성 (TTS) 설정에서 키를 저장해 주세요.")
     if prov == "elevenlabs" and not (cfg.get("tts_default_voice") or cfg.get("tts_voice_map")):

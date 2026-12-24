@@ -33,6 +33,7 @@ from . import pilot as pilot_mod
 from . import report
 from . import speed
 from . import tts as tts_mod
+from . import vault_text
 from .config import ConfigStore
 from .hotkeys import HOTKEY_IDS, key_names
 from .pilot import (
@@ -1215,7 +1216,7 @@ class WatcherEngine:
         else:
             self._status = "watching"
             if not self._store.has_credentials(cfg.get("provider")):
-                self._status_text = "키가 없어 쉬는 중"
+                self._status_text = vault_text.STATUS if self._store.key_stop(cfg.get("provider")) else "키가 없어 쉬는 중"
             else:
                 self._status_text = self._blank_text or "보는 중"
 
@@ -1865,6 +1866,8 @@ class WatcherEngine:
 
     def _note_failure_locked(self, exc: Exception) -> str:
         """연달아 실패하면 감시를 일시정지하고, 멈췄으면 알릴 말을 돌려줍니다."""
+        if getattr(exc, "code", "") == vault_text.STOP_CODE:
+            return ""  # 보내지 않은 것이에요. 키를 다시 고르면 이어지게 보기는 켜 둬요.
         fatal = getattr(exc, "status_code", None) in _FATAL_LLM_STATUS
         self._consec_failures += 1
         if fatal and not self._running and self._pilot_active_locked():
@@ -2246,11 +2249,20 @@ class WatcherEngine:
         self.broadcast_state()
         return True
 
+    def _no_key_words(self, cfg: dict[str, Any]) -> str:
+        """보낼 키가 없을 때 알릴 말. 콕 집어 고른 키를 못 쓰는 때면 무엇이 왜 없고 어디서 다시 고르는지예요."""
+        stop = self._store.key_stop(cfg["provider"])
+        if stop:
+            return f"{stop['text']} {vault_text.WHERE_CHAT}"
+        if cfg["provider"] == "vertex_sa":
+            return "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요."
+        return "설정에서 API 키를 먼저 저장해 주세요."
+
     def regenerate_last_turn(self, way: str = "") -> dict[str, Any]:
         """마지막 연속 assistant 턴을 삭제하고 안전하게(is_pilot=False) 재실행합니다. way 가 비면 그 말에 골랐던 속도를 이어 써요."""
         cfg = self._store.get_config()
         if not self._store.has_credentials(cfg["provider"]):
-            msg = "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요." if cfg["provider"] == "vertex_sa" else "설정에서 API 키를 먼저 저장해 주세요."
+            msg = self._no_key_words(cfg)
             return {"ok": False, "status": 400, "error": msg}
         with self._lock:
             if self._limit_reached_locked(cfg):
@@ -2697,11 +2709,7 @@ class WatcherEngine:
     def trigger_summarize(self, manual: bool = True) -> dict[str, Any]:
         cfg = self._store.get_config()
         if not self._store.has_credentials(cfg["provider"]):
-            msg = (
-                "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요."
-                if cfg["provider"] == "vertex_sa"
-                else "설정에서 API 키를 먼저 저장해 주세요."
-            )
+            msg = self._no_key_words(cfg)
             if manual:
                 self.emit_notice(msg, "warn")
             return {"ok": True, "accepted": False, "reason": msg, "state": self.get_state()}
@@ -2786,6 +2794,7 @@ class WatcherEngine:
                 user_text = "Conversation turns to summarize:\n" + "\n".join(lines)
 
             provider = cfg["provider"]
+            self._store.wait_for_key(lambda: self._store.key_stop(provider, cfg))
             api_key = self._store.get_api_key(provider)
             vertex_sa = self._store.get_vertex_sa() if provider == "vertex_sa" else None
             vertex_proxy_key = self._store.get_vertex_proxy_key() if provider == "vertex_sa" else ""
@@ -2938,7 +2947,7 @@ class WatcherEngine:
             self.emit_notice(refused, "warn")
             return {"ok": True, "accepted": False, "reason": refused, "state": self.get_state()}
         if not self._store.has_credentials(cfg["provider"]):
-            msg = "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요." if cfg["provider"] == "vertex_sa" else "설정에서 API 키를 먼저 저장해 주세요."
+            msg = self._no_key_words(cfg)
             self.emit_notice(msg, "warn")
             return {"ok": True, "accepted": False, "reason": msg, "state": self.get_state()}
 
@@ -3179,7 +3188,7 @@ class WatcherEngine:
             )
 
         if job is None:
-            msg = "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요." if cfg["provider"] == "vertex_sa" else "설정에서 API 키를 먼저 저장해 주세요."
+            msg = self._no_key_words(cfg)
             self.emit_notice(msg, "warn")
             return {"ok": True, "accepted": False, "reason": msg, "message": user_msg}
 
@@ -3613,12 +3622,19 @@ class WatcherEngine:
                 pass
 
     def _call_llm(self, **kwargs: Any) -> str:
-        """AI 를 부릅니다. 키 보관함에서 온 키가 거절되면 보관함의 다음 키로 이어 보내요(거절된 요청에는 값이 안 나가요)."""
+        """AI 를 부릅니다. 키 보관함에서 온 키가 거절되면 보관함의 다음 키로 이어 보내요(거절된 요청에는 값이 안 나가요).
+
+        콕 집어 고른 키가 없으면 보내지 않고 멈춰요. 기다리던 반값 요청을 다시 보낼 때도 여기를 지나요.
+        """
         provider = str(kwargs["cfg"].get("provider") or "")
         slot = {"gemini_native": "gemini", "vertex_sa": "vertex"}.get(provider, "openai")
         while True:
             sa = kwargs.get("vertex_sa") or {}
             secret = str(sa.get("private_key") or "") if slot == "vertex" else str(kwargs.get("api_key") or "")
+            stop = self._store.key_stop(provider, kwargs["cfg"])
+            if stop:
+                self.broadcast_state()
+                raise default_llm.LLMError(f"{stop['text']} {vault_text.WHERE_CHAT}", code=vault_text.STOP_CODE)
             try:
                 reply = self._llm.call_llm(**kwargs)
                 if self._store.vault_accepted(secret):
@@ -3877,11 +3893,7 @@ class WatcherEngine:
 
     def _require_pilot_credentials(self, cfg: dict[str, Any]) -> None:
         if not self._store.has_credentials(cfg["provider"]):
-            msg = (
-                "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요."
-                if cfg["provider"] == "vertex_sa"
-                else "설정에서 API 키를 먼저 저장해 주세요."
-            )
+            msg = self._no_key_words(cfg)
             raise ValueError(msg)
 
     def _validate_pilot_window(self, hwnd: int) -> None:
@@ -5401,11 +5413,17 @@ class WatcherEngine:
                 elif is_blank:
                     self._pending = False
                 else:
-                    if not self._store.has_credentials(cfg["provider"]):
+                    stopped = self._store.key_stop(cfg["provider"])
+                    if stopped or not self._store.has_credentials(cfg["provider"]):
                         self._pending = False
                         if not self._warned_no_key:
                             self._warned_no_key = True
-                            notice_to_emit = ("인증 정보(API 키 또는 서비스 계정)가 없어 자동 전송을 건너뛰었어요. 설정에서 먼저 저장해 주세요.", "warn")
+                            notice_to_emit = (
+                                self._no_key_words(cfg)
+                                if stopped
+                                else "인증 정보(API 키 또는 서비스 계정)가 없어 자동 전송을 건너뛰었어요. 설정에서 먼저 저장해 주세요.",
+                                "warn",
+                            )
                     else:
                         if preview_jpeg is None:
                             need_encode_for_enqueue = True
@@ -5581,6 +5599,7 @@ class WatcherEngine:
             job_sid = job.get("session_id")
             job_session_epoch = job.get("session_epoch")
             job_cancel_epoch = job.get("cancel_epoch")
+            self._store.wait_for_key(self._store.key_stop)
             store_lock = getattr(self._store, "_lock", None)
             with (store_lock if store_lock is not None else contextlib.nullcontext()):
                 cfg = self._store.get_config()
@@ -6238,6 +6257,7 @@ class WatcherEngine:
                         if (
                             self._pilot_consec_errors >= _PILOT_MAX_CONSEC_ERRORS
                             or getattr(exc, "status_code", None) in _FATAL_LLM_STATUS
+                            or getattr(exc, "code", "") == vault_text.STOP_CODE
                         ):
                             self._pilot_auto_running = False
                             self._pilot_next_ts = 0.0
@@ -6251,6 +6271,8 @@ class WatcherEngine:
             try:
                 if job.get("got_lines"):
                     self.emit_notice(f"답이 중간에 끊겼어요: {err_text}", "error")
+                elif getattr(exc, "code", "") == vault_text.STOP_CODE:
+                    self.emit_notice(err_text, "warn")
                 else:
                     self.emit_notice(f"AI 호출에 실패했어요: {err_text}", "error")
                 if paused_note:

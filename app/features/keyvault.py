@@ -1,7 +1,9 @@
 """키 보관함 잇기. 이 PC 에 키 보관함 프로그램이 있으면 거기 등록한 키를 받아 써요. 없으면 아무 일도 안 하고 화면에도 안 보여요.
 
 고르는 규칙은 vault_keys.py, 칸마다의 순서는 config.py 의 ConfigStore 에 있어요. 고리 이름은 features/__init__.py 에 있어요.
-key_vault: 보관함에서 받을지. key_vault_own: 보관함 것 대신 이 앱에 직접 넣은 키를 쓰기로 고른 칸.
+key_vault: 이 PC 에서 보관함 키를 받을지. 끄면 이 PC 만 안 받고, 칸마다 골라 둔 것과 보관함의 키는 그대로예요.
+key_vault_own: 이 앱에 직접 넣은 키만 쓰기로 고른 칸. key_vault_pick: 보관함의 그 키만 쓰기로 고른 칸(번호와 이름표).
+둘 다 아닌 칸은 자동이에요. 고른 키를 못 쓰면 다른 키로 안 넘어가고 멈춰요. 글은 vault_text.py 에 있어요.
 """
 
 from __future__ import annotations
@@ -10,10 +12,9 @@ import os
 import threading
 from typing import Any
 
-from ..vault_keys import SLOTS
+from .. import vault_keys, vault_text
 
-DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": []}
-_FIRST_WAIT_MS = 6000  # 보관함이 막 켜지는 중이면 잠금을 푸는 데 3 ~ 4초 걸려요. 보관함이 없으면 기다리지 않아요.
+DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": [], "key_vault_pick": {}}
 
 _lock = threading.Lock()
 _store: Any = None
@@ -24,7 +25,8 @@ _vault: Any = None
 def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
     cfg["key_vault"] = raw.get("key_vault") is not False
     own = raw.get("key_vault_own")
-    cfg["key_vault_own"] = [slot for slot in SLOTS if slot in own] if isinstance(own, list) else []
+    cfg["key_vault_own"] = [slot for slot in vault_keys.SLOTS if slot in own] if isinstance(own, list) else []
+    cfg["key_vault_pick"] = vault_keys.clean_picks(raw.get("key_vault_pick"), cfg["key_vault_own"])
 
 
 def start(store: Any) -> None:
@@ -54,7 +56,7 @@ def on_config(cfg: dict[str, Any]) -> None:
             _vault = None
             return
         vault = _vault = key_vault.connect("twoitch")
-    vault.ready(_FIRST_WAIT_MS)
+    vault.ready(key_vault.WAIT)  # 보관함이 없으면 바로 돌아와요.
     with _lock:
         if _vault is vault:
             _store.attach_vault(vault)
@@ -74,4 +76,5 @@ def state_extra() -> dict[str, Any] | None:
     info = _store.vault_info()
     if info["state"] == "none" and _vault is None and os.path.isdir(key_vault.home_of()):
         info["state"] = "closed"  # 보관함은 있는데 이 앱에서 받기를 꺼 뒀어요.
+    info["words"] = vault_text.SCREEN
     return info

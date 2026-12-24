@@ -35,6 +35,7 @@ from . import config as config_mod
 from . import features
 from . import llm_client
 from . import tts as tts_mod
+from . import vault_text
 from .tts import TTSError
 from .appearance import (
     THEME_CHROME_PALETTE,
@@ -799,6 +800,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 else _DEFAULT_ELEVENLABS_BASE
             )
             allow_saved = same_url_origin(base_url, saved_base)
+        store = self.server.config_store
+        reuse = body.get("reuse_key") if isinstance(body.get("reuse_key"), bool) else None
+        if allow_saved and not self._resolve_tts_key(body, prov, allow_saved_key=False):
+            stopped = store.wait_for_key(lambda: store.tts_key_stop(prov, reuse=reuse, base_url=base_url))
+            if stopped:
+                raise ValueError(f"{stopped} {vault_text.WHERE_VOICE}")
         raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved, base_url=base_url)
         keyless = prov == "openai_tts" and is_local_url(base_url)  # 로컬 서버는 키 없이도 써요.
         if not allow_saved and not raw_key and not keyless and prov in ("openai_tts", "elevenlabs"):
@@ -1418,6 +1425,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             elif not same_v_origin:
                 raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 서비스 계정 JSON을 직접 입력해 주세요.")
             else:
+                self._require_picked_key(cfg["provider"], cfg)
                 sa_obj = self.server.config_store.get_vertex_sa()
             vpk = str(body.get("vertex_proxy_key") or "").strip()
             if not vpk and same_v_origin:
@@ -1438,6 +1446,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             same_origin = same_url_origin(req_base, saved_base)
             if not raw_key:
                 if same_origin:
+                    self._require_picked_key(cfg["provider"], cfg)
                     raw_key = self.server.config_store.get_api_key(cfg["provider"], cfg)
                 elif not (cfg["provider"] == "openai_compat" and is_local_url(req_base)):  # 로컬 서버는 키 없이 시험해요.
                     raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 API 키를 직접 입력해 주세요.")
@@ -1457,6 +1466,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if note:
             res["error"] = f"{res.get('error') or ''} {note}".strip()
             self.server.engine.broadcast_state()
+
+    def _require_picked_key(self, provider: str, cfg: dict[str, Any]) -> None:
+        """콕 집어 고른 키를 못 쓰면 다른 키로 묻지 않고 여기서 멈춰요."""
+        store = self.server.config_store
+        stopped = store.wait_for_key(lambda: store.key_stop(provider, cfg))
+        if stopped:
+            raise ValueError(f"{stopped} {vault_text.WHERE_CHAT}")
 
     def _post_models(self) -> None:
         body = self._read_json()
@@ -1483,13 +1499,16 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if not raw_key and prov in ("openai_compat", "gemini_native"):
             if allow_saved:
                 url_field = "gemini_base_url" if prov == "gemini_native" else "openai_base_url"
-                raw_key = self.server.config_store.get_api_key(prov, {**cfg, url_field: base_url or cfg[url_field]})
+                at = {**cfg, url_field: base_url or cfg[url_field]}
+                self._require_picked_key(prov, at)
+                raw_key = self.server.config_store.get_api_key(prov, at)
             elif not (prov == "openai_compat" and is_local_url(base_url)):  # 로컬 서버는 키 없이 조회해요.
                 raise ValueError("저장된 주소와 다른 base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
         vpk = str(body.get("vertex_proxy_key") or "").strip() or (raw_key if prov == "vertex_sa" else "")
         if not vpk and prov == "vertex_sa":
             if not allow_saved:
                 raise ValueError("저장된 주소와 다른 Vertex base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
+            self._require_picked_key(prov, {**cfg, "vertex_base_url": base_url or cfg["vertex_base_url"]})
             vpk = self.server.config_store.get_vertex_proxy_key()
         res = llm_client.list_models(
             cfg,
