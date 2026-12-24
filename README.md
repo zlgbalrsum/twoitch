@@ -7,9 +7,9 @@
 <p align="center">모든 PC 게임을 반반 화면이나 듀얼 모니터 브라우저 창으로 캐릭터와 함께 즐길 수 있는 로컬 동행 AI 프로그램입니다.</p>
 
 <p align="center">
-<a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-download-dark.png"><img src="docs/readme/button-download-light.png" alt="최신 다운로드" width="172"></picture></a>
+<a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-download-dark.png"><img src="docs/readme/button-download-light.png" alt="최신 다운로드" width="158"></picture></a>
 &nbsp;
-<a href="#02-설치--시작"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-install-dark.png"><img src="docs/readme/button-install-light.png" alt="설치 순서" width="140"></picture></a>
+<a href="#02-설치--시작"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-install-dark.png"><img src="docs/readme/button-install-light.png" alt="설치 순서" width="128"></picture></a>
 </p>
 
 <p align="center">
@@ -19,11 +19,11 @@
 </p>
 
 <p align="center">
-<a href="#01-소개--기능"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-01-dark.png"><img src="docs/readme/tab-01-light.png" alt="01 소개 · 기능" width="112"></picture></a>
-<a href="#02-설치--시작"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-02-dark.png"><img src="docs/readme/tab-02-light.png" alt="02 설치 · 시작" width="112"></picture></a>
-<a href="#03-보안--faq"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-03-dark.png"><img src="docs/readme/tab-03-light.png" alt="03 보안 · FAQ" width="112"></picture></a>
-<a href="#04-바뀐-점"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-04-dark.png"><img src="docs/readme/tab-04-light.png" alt="04 바뀐 점" width="112"></picture></a>
-<a href="#05-이용-안내"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-05-dark.png"><img src="docs/readme/tab-05-light.png" alt="05 이용 안내" width="112"></picture></a>
+<a href="#01-소개--기능"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-01-dark.png"><img src="docs/readme/tab-01-light.png" alt="01 소개 · 기능" width="102"></picture></a>
+<a href="#02-설치--시작"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-02-dark.png"><img src="docs/readme/tab-02-light.png" alt="02 설치 · 시작" width="102"></picture></a>
+<a href="#03-보안--faq"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-03-dark.png"><img src="docs/readme/tab-03-light.png" alt="03 보안 · FAQ" width="102"></picture></a>
+<a href="#04-바뀐-점"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-04-dark.png"><img src="docs/readme/tab-04-light.png" alt="04 바뀐 점" width="102"></picture></a>
+<a href="#05-이용-안내"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-05-dark.png"><img src="docs/readme/tab-05-light.png" alt="05 이용 안내" width="102"></picture></a>
 </p>
 
 <p align="center">
