@@ -65,12 +65,12 @@
   touch-action: none;
 }
 
-/* 그리는 동안만 안심 미리보기를 풀어요 */
-.preview-box.is-roi-drawing[data-shield] .preview-img {
+/* 「잠깐 풀고 그리기」를 고른 동안만 안심 미리보기를 풀어요 */
+.preview-box.is-roi-peek[data-shield] .preview-img {
   filter: none;
   transform: none;
 }
 
-.preview-box.is-roi-drawing[data-shield] .preview-shield-veil {
+.preview-box.is-roi-peek[data-shield] .preview-shield-veil {
   display: none;
 }

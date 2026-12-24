@@ -36,6 +36,7 @@
     make("p", "hint", {
       textContent: "체력 막대나 대사 칸에 네모를 치면, 화면 전체는 그대로여도 그 안이 바뀔 때 말을 걸어요. 자주 바뀌는 곳에 두면 AI 요금이 늘어요.",
     }),
+    make("p", "hint", { textContent: "네모는 언제 말을 걸지만 정해요. 고른 자리 밖을 포함한 화면 전체가 AI 로 가요." }),
     list,
     make("div", "btn-row", {}, drawBtn),
     status,
@@ -54,10 +55,12 @@
   let regions = [];
   let part = WHOLE; // 미리보기가 창 안쪽의 어디인가(창이 화면 밖으로 나가면 줄어요)
   let drawing = false;
+  let agreed = "none"; // 그리기 시작할 때의 안심 미리보기
   let start = null;
   let saving = Promise.resolve();
 
   const keyOf = (r) => [r.x, r.y, r.w, r.h].join();
+  const shield = () => box.dataset.shield || "none";
   const hasPicture = () => !img.hidden && img.naturalWidth > 0;
   const saved = () => TW.getConfig().watch_regions || [];
   const now = (data) => (data.features && data.features.roi) || {}; // 네모도 없고 창도 다 보이면 비어 있어요.
@@ -187,7 +190,7 @@
       tell("보기를 시작하고 「미리보기 표시」를 켜면 그릴 수 있어요.");
       return;
     }
-    if ((box.dataset.shield || "none") === "none") {
+    if (shield() === "none") {
       startDrawing();
       return;
     }
@@ -198,8 +201,10 @@
 
   function startDrawing() {
     drawing = true;
+    agreed = shield();
     ask.hidden = true;
     box.classList.add("is-roi-drawing");
+    box.classList.toggle("is-roi-peek", agreed !== "none");
     tell("미리보기 위를 끌어서 네모를 그려 주세요. Esc 를 누르면 그만둬요.");
     syncButton();
     place();
@@ -211,7 +216,7 @@
     start = null;
     draft.hidden = true;
     ask.hidden = true;
-    box.classList.remove("is-roi-drawing");
+    box.classList.remove("is-roi-drawing", "is-roi-peek");
     tell(text);
     syncButton();
     place();
@@ -276,6 +281,16 @@
   img.addEventListener("load", place);
   new MutationObserver(place).observe(img, { attributes: true, attributeFilter: ["hidden"] });
   new ResizeObserver(place).observe(box);
+  // 그리는 중에 안심 미리보기를 켜거나 바꾸면, 풀기로 한 것이 아니니 바로 가리고 그리기를 멈춰요.
+  new MutationObserver(() => {
+    if (!drawing || shield() === agreed) return;
+    if (shield() === "none") {
+      agreed = "none";
+      box.classList.remove("is-roi-peek");
+    } else {
+      stopDrawing("안심 미리보기로 가려서 그리기를 멈췄어요.");
+    }
+  }).observe(box, { attributes: true, attributeFilter: ["data-shield"] });
   TW.onConfig((cfg) => show(cfg.watch_regions));
   TW.onState((data) => {
     const next = now(data).part || WHOLE;
