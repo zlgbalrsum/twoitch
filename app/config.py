@@ -1685,7 +1685,7 @@ class ConfigStore:
     ) -> tuple[dict[str, Any] | None, str]:
         """보관함 키가 거절됐을 때 (이어서 쓸 다음 보관함 키, 알릴 말). 다른 계정에서 돈이 나가지 않게 이 앱에 든 키로는 안 넘어가요."""
         with self._lock:
-            if self._vault is None or not vault_keys.is_key_refusal(status, text):
+            if self._vault is None or not vault_keys.is_key_refusal(status, text, slot):
                 return None, ""
             key = self._vault.find(secret)
             if key is None:

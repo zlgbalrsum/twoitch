@@ -79,6 +79,8 @@ def _prepare(handler: Any) -> None:
     except tts.TTSError as exc:
         handler._send_tts_error(exc, key)
         return
+    if not hit:  # 저장해 둔 음성은 키를 안 써요.
+        handler._note_tts_ok(key)
     # 반응 시간표의 「목소리」는 소리를 틀 수 있을 때까지의 초예요. 흘려 받을 때는 첫 조각까지예요.
     handler.server.engine.note_voice_time(time.monotonic() - started, cached=hit)
     speed = tts.get_effective_tts_speed(prov, cfg.get("tts_speed", 1.0))

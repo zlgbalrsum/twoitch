@@ -819,6 +819,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 self.server.engine.broadcast_state()
         self._send_json({"ok": False, "error": error}, status=status)
 
+    def _note_tts_ok(self, raw_key: str) -> None:
+        """음성 서버가 이 키로 잘 답했을 때. 키 보관함의 거절 표시가 남아 있으면 풀고 화면에도 알려요."""
+        if raw_key and raw_key not in self._req_secrets and self.server.config_store.vault_accepted(raw_key):
+            self.server.engine.broadcast_state()
+
     # --- GET ---
     def do_GET(self) -> None:
         if not self._check_host():
@@ -1848,6 +1853,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except TTSError as exc:
             self._send_tts_error(exc, raw_key)
             return
+        if res.get("source") == "remote":  # 못 받아서 기본 목록을 준 때는 키가 통한 것이 아니에요.
+            self._note_tts_ok(raw_key)
         self._send_json(res)
 
     def _post_tts_voices(self) -> None:
@@ -1858,6 +1865,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except TTSError as exc:
             self._send_tts_error(exc, raw_key)
             return
+        if res.get("source") == "remote":  # 못 받아서 기본 목록을 준 때는 키가 통한 것이 아니에요.
+            self._note_tts_ok(raw_key)
         self._send_json(res)
 
     def _post_tts_voice_map_set(self) -> None:
@@ -1937,6 +1946,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except TTSError as exc:
             self._send_tts_error(exc, raw_key)
             return
+        if not hit:  # 저장해 둔 음성은 키를 안 써요.
+            self._note_tts_ok(raw_key)
         self.server.engine.note_voice_time(time.monotonic() - started, cached=bool(hit))
         resp_headers: dict[str, str] = {"X-TTS-Cache": "hit" if hit else "miss"}
         try:
