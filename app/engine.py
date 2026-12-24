@@ -1823,6 +1823,12 @@ class WatcherEngine:
         self.broadcast_state()
         return self.get_state()
 
+    def forget_screens(self) -> None:
+        """앞서 찍은 화면을 버리고, 찍는 중이거나 줄 서 있던 것도 못 쓰게 합니다."""
+        with self._lock:
+            self._watch_epoch += 1
+            self._forget_screens_locked()
+
     def _forget_screens_locked(self) -> None:
         """감시가 끝나면 찍어 둔 화면을 남기지 않습니다."""
         self._latest_preview = None

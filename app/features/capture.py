@@ -25,7 +25,11 @@ def bind(engine: Any, store: Any, hotkeys: Any) -> None:
 
 
 def on_config(cfg: dict[str, Any]) -> None:
+    before = capture.get_method()
     capture.set_method(str(cfg.get("capture_method") or "screen"))
+    if _engine is not None and before != "window" and capture.get_method() == "window":
+        # 「화면 자리」로 찍은 그림에는 겹친 다른 창이 들어 있을 수 있어요. 방식부터 바꾸고 버려야 그 틈에 찍힌 것도 걸러져요.
+        _engine.forget_screens()
 
 
 def _tell_window_failed() -> None:
