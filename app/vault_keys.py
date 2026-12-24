@@ -22,10 +22,23 @@ COMPANIES: dict[str, tuple[str, ...]] = {
 SLOTS: tuple[str, ...] = tuple(COMPANIES)
 _ALL = tuple(dict.fromkeys(c for companies in COMPANIES.values() for c in companies))
 _BAD_KEY_RE = re.compile(r"api_key_invalid|api key not valid|invalid_api_key|incorrect api key|invalid_grant|invalid_client", re.IGNORECASE)
+# 음성 서버의 403 에서 키 자체가 못 쓰게 됐다는 말만. 「API key 에 이 목소리 권한이 없다」 같은 말은 걸리지 않게 바로 이어진 말만 봐요.
+_DEAD = r"(?:invalid|incorrect|expired|revoked|disabled|deleted|leaked|suspended)"
+_DEAD_KEY_RE = re.compile(
+    rf"\b{_DEAD}\s+api[ _-]?key\b"
+    rf"|\bapi[ _-]?key(?:\s+(?:you\s+)?(?:provided|used|supplied))?(?::\s*\S+)?\s+(?:is|was|has\s+been)\s+(?:\w+ly\s+)?(?:reported\s+as\s+)?{_DEAD}\b",
+    re.IGNORECASE,
+)
+_VOICE = ("elevenlabs", "openai_tts")
 
 
-def is_key_refusal(status: Any, text: str = "") -> bool:
-    """회사가 키 때문에 거절한 답인지. Gemini 와 구글 계정은 틀린 키에 400 을 줘요."""
+def is_key_refusal(status: Any, text: str = "", slot: str = "") -> bool:
+    """회사가 키 때문에 거절한 답인지. Gemini 와 구글 계정은 틀린 키에 400 을 줘요.
+
+    음성의 403 은 그 목소리 · 모델 · 지역만 안 되는 때가 많아, 키가 못 쓰게 됐다고 말할 때만 거절로 봐요.
+    """
+    if status == 403 and slot in _VOICE:
+        return bool(_BAD_KEY_RE.search(text) or _DEAD_KEY_RE.search(text))
     return status in (401, 403) or (status == 400 and bool(_BAD_KEY_RE.search(text)))
 
 
