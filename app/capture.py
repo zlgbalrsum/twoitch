@@ -589,11 +589,19 @@ def _spot(img: Image.Image, rect: Region) -> bytes | None:
 
 
 def keep_unseen_spots(new: Any, before: Any) -> None:
-    """AI 에게 보낸 화면(new)에서 안 보인 네모에, 그 앞에 보낸 화면(before)의 모습을 이어 적습니다. AI 가 마지막으로 본 모습입니다."""
-    seen = getattr(before, "spots", {})
-    for rect, spot in getattr(new, "spots", {}).items():
+    """AI 에게 보낸 화면(new)에서 안 보인 네모에, 바로 앞에 보낸 화면의 모습을 이어 적습니다. AI 가 마지막으로 본 모습입니다.
+
+    before 는 앞서 보낸 화면들(오래된 것부터)입니다. 거기서 아직 모르던 네모는 이번에 보낸 모습으로 채웁니다.
+    """
+    spots = getattr(new, "spots", {})
+    seen = getattr(before[-1], "spots", {}) if before else {}
+    for rect, spot in spots.items():
         if spot is None:
-            new.spots[rect] = seen.get(rect)
+            spots[rect] = seen.get(rect)
+    for old in before:
+        for rect, spot in getattr(old, "spots", {}).items():
+            if spot is None:
+                old.spots[rect] = spots.get(rect)
 
 
 def _spots_change(new: Any, old: Any, shift: float = 0.0, sent: bool = False) -> float:

@@ -5347,8 +5347,7 @@ class WatcherEngine:
             if self._last_sent_sig is None:
                 self._recent_sent_sigs.clear()
             elif not self._recent_sent_sigs or self._recent_sent_sigs[-1] is not self._last_sent_sig:
-                if self._recent_sent_sigs:
-                    default_capture.keep_unseen_spots(self._last_sent_sig, self._recent_sent_sigs[-1])
+                default_capture.keep_unseen_spots(self._last_sent_sig, self._recent_sent_sigs)
                 self._recent_sent_sigs.append(self._last_sent_sig)
             # 방금 본 화면으로 되돌아온 것(메뉴를 열었다 닫기 등)은 새 장면으로 치지 않습니다.
             diff_vs_last_sent = min((self._capture.scene_change(sig, old) for old in self._recent_sent_sigs), default=100.0)

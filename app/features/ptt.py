@@ -67,19 +67,24 @@ class _Talk:
     def sync(self) -> None:
         while True:
             cfg = self._store.get_config()
-            self._picked = {name: cfg[name] for name in DEFAULTS}
+            picked = {name: cfg[name] for name in DEFAULTS}
             way = cfg["ptt_way"] if cfg["ptt_enabled"] else ""
-            if way != self._turn_way:
-                self._turn_way = way
-                self._turn += 1
             name = self._wanted(cfg)  # 잠금 밖에서 읽고, 그사이 바뀌었으면 한 번 더 돌아요.
             with self._sync_lock:
-                if name == self._held_name:
+                self._picked = picked
+                if way != self._turn_way:
+                    self._turn_way = way
+                    self._turn += 1
+                moved = name != self._held_name
+                if moved:
+                    self._key.stop()
+                    self._held_name = name
+                    self._held = self._key.start(name)
+            if not moved:
+                now = self._store.get_config()
+                if all(now[key] == value for key, value in picked.items()):
                     return
-                self._key.stop()
-                self._held_name = name
-                self._held = self._key.start(name)
-            if name:
+            elif name:
                 threading.Thread(target=ptt.warm_up, name="ptt-warm-up", daemon=True).start()
 
     def _down(self) -> None:
