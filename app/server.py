@@ -789,24 +789,30 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
     def _tts_request(self, body: dict[str, Any]) -> tuple[dict[str, Any], str, str, str]:
         """TTS 요청 공통 준비: (설정, 공급자, 요청 주소, 쓸 키). 저장된 주소와 다른 곳에는 저장된 키를 보내지 않습니다."""
-        cfg = self.server.config_store.get_config()
-        prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
         base_url = _http_url_field(body.get("base_url"))
-        allow_saved = True
-        if base_url and prov in ("openai_tts", "elevenlabs"):
+        store = self.server.config_store
+
+        def look() -> tuple[dict[str, Any], str, bool]:
+            cfg = store.get_config()
+            prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
+            if not base_url or prov not in ("openai_tts", "elevenlabs"):
+                return cfg, prov, True
             saved_base = (
                 str(cfg.get("openai_tts_base_url") or _DEFAULT_OPENAI_BASE).strip()
                 if prov == "openai_tts"
                 else _DEFAULT_ELEVENLABS_BASE
             )
-            allow_saved = same_url_origin(base_url, saved_base)
-        store = self.server.config_store
+            return cfg, prov, same_url_origin(base_url, saved_base)
+
+        cfg, prov, allow_saved = look()
         reuse = body.get("reuse_key") if isinstance(body.get("reuse_key"), bool) else None
         if allow_saved and not self._resolve_tts_key(body, prov, allow_saved_key=False):
             stopped = store.wait_for_tts_key(prov, reuse=reuse, base_url=base_url)
             if stopped:
                 raise ValueError(f"{stopped} {vault_text.WHERE_VOICE}")
-        raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved, base_url=base_url)
+        with store._lock:  # 기다리는 사이에 음성 연결을 바꿨을 수 있어, 주소와 그 주소의 키를 한 짝으로 다시 읽어요.
+            cfg, prov, allow_saved = look()
+            raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved, base_url=base_url)
         keyless = prov == "openai_tts" and is_local_url(base_url)  # 로컬 서버는 키 없이도 써요.
         if not allow_saved and not raw_key and not keyless and prov in ("openai_tts", "elevenlabs"):
             raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
@@ -1426,10 +1432,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 서비스 계정 JSON을 직접 입력해 주세요.")
             else:
                 self._require_picked_key(cfg["provider"], cfg)
-                sa_obj = self.server.config_store.get_vertex_sa()
+                sa_obj = self.server.config_store.get_vertex_sa(cfg)
             vpk = str(body.get("vertex_proxy_key") or "").strip()
             if not vpk and same_v_origin:
-                vpk = self.server.config_store.get_vertex_proxy_key()
+                vpk = self.server.config_store.get_vertex_proxy_key(cfg)
             res = llm_client.test_connection(cfg, "", vertex_sa=sa_obj, vertex_proxy_key=vpk)
             self._note_vault_refusal(res, "vertex", (sa_obj or {}).get("private_key", ""), cfg)
         else:
@@ -1508,8 +1514,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if not vpk and prov == "vertex_sa":
             if not allow_saved:
                 raise ValueError("저장된 주소와 다른 Vertex base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
-            self._require_picked_key(prov, {**cfg, "vertex_base_url": base_url or cfg["vertex_base_url"]})
-            vpk = self.server.config_store.get_vertex_proxy_key()
+            at = {**cfg, "vertex_base_url": base_url or cfg["vertex_base_url"]}
+            self._require_picked_key(prov, at)
+            vpk = self.server.config_store.get_vertex_proxy_key(at)
         res = llm_client.list_models(
             cfg,
             api_key=raw_key,

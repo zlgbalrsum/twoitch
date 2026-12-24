@@ -1826,6 +1826,12 @@ class WatcherEngine:
         self.broadcast_state()
         return self.get_state()
 
+    def forget_screens(self) -> None:
+        """앞서 찍은 화면을 버리고, 찍는 중이거나 줄 서 있던 것도 못 쓰게 합니다."""
+        with self._lock:
+            self._watch_epoch += 1
+            self._forget_screens_locked()
+
     def _forget_screens_locked(self) -> None:
         """감시가 끝나면 찍어 둔 화면을 남기지 않습니다."""
         self._latest_preview = None
@@ -2795,11 +2801,9 @@ class WatcherEngine:
             else:
                 user_text = "Conversation turns to summarize:\n" + "\n".join(lines)
 
+            self._store.wait_for_key()
+            cfg, api_key, vertex_sa, vertex_proxy_key = self._store.connection()  # 기다리는 사이에 연결을 바꿨으면 바꾼 연결로 보내요.
             provider = cfg["provider"]
-            self._store.wait_for_key(provider, cfg)
-            api_key = self._store.get_api_key(provider)
-            vertex_sa = self._store.get_vertex_sa() if provider == "vertex_sa" else None
-            vertex_proxy_key = self._store.get_vertex_proxy_key() if provider == "vertex_sa" else ""
             secrets = self._store.get_all_secrets()
             if api_key and api_key not in secrets:
                 secrets.append(api_key)
@@ -3149,6 +3153,7 @@ class WatcherEngine:
                         "pilot_from_auto": False,
                         "pilot_from_chat": True,
                         "pilot_epoch": self._pilot_epoch,
+                        "watch_epoch": watch_epoch,
                         "pilot_speaker": self._default_speaker_locked(pilot_mode=True),
                         "pilot_before_sig": pilot_before_sig,
                         "user_text": prompt_text,
@@ -3995,6 +4000,8 @@ class WatcherEngine:
             return {"ok": True, "accepted": False, "reason": return_early, "state": self.get_state()}
 
         self._adopt_pilot_window(h)
+        with self._lock:
+            watch_epoch = self._watch_epoch
         img, sig, preview_jpeg, send_jpeg = self._capture_pilot_frame(h, cfg)
         if img is None:
             err = "화면 캡처에 실패했어요. 게임 창이 화면에 보이고 최소화되어 있지 않은지 확인해 주세요."
@@ -4022,6 +4029,7 @@ class WatcherEngine:
                 abort_reason = "일시정지 상태에서는 대리 플레이를 실행할 수 없어요."
             elif (
                 self._pilot_epoch != start_epoch
+                or self._watch_epoch != watch_epoch  # 찍는 사이에 화면을 버리게 됐어요.
                 or self._active_session_id != start_sid
                 or self._session_epoch != start_session_epoch
             ):
@@ -4116,6 +4124,7 @@ class WatcherEngine:
                     "pilot_pipeline": bool(_pipeline),
                     "pilot_settle_ms": step_settle_ms,
                     "pilot_epoch": start_epoch,
+                    "watch_epoch": watch_epoch,
                     "pilot_speaker": self._default_speaker_locked(pilot_mode=True),
                     "pilot_before_sig": sig,
                     "user_text": prompt_text,
@@ -5399,11 +5408,13 @@ class WatcherEngine:
             if self._hurry_until is not None:
                 need_still = max(need_still, min(1.0, self._poll_interval))  # 자주 살필 때도 적어도 앞의 1초와는 견줘요.
             settled = stable_elapsed >= need_still
-            # 달리기 · 액션 · 영상처럼 끝내 안 멈추는 화면은 쿨다운만큼 기다렸다가 움직이는 채로 한 장 보내요.
+            # 달리기 · 액션 · 영상처럼 끝내 안 멈추는 화면은 정해 둔 간격(moving_sec)마다 움직이는 채로 한 장만 보내요. 요금이 말없이 늘지 않게 드물게 가요.
+            moving_sec = int(cfg["moving_sec"])
             keeps_moving = (
                 not settled
+                and moving_sec > 0
                 and self._pending_since is not None
-                and now - self._pending_since >= max(float(cfg["cooldown_sec"]), _MOVING_MIN_SEC) + float(cfg["stability_sec"])
+                and now - self._pending_since >= max(moving_sec, float(cfg["cooldown_sec"]), _MOVING_MIN_SEC) + float(cfg["stability_sec"])
             )
 
             if self._pending and (settled or keeps_moving) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
@@ -5602,14 +5613,9 @@ class WatcherEngine:
             job_session_epoch = job.get("session_epoch")
             job_cancel_epoch = job.get("cancel_epoch")
             self._store.wait_for_key()
-            store_lock = getattr(self._store, "_lock", None)
-            with (store_lock if store_lock is not None else contextlib.nullcontext()):
-                cfg = self._store.get_config()
-                provider = cfg["provider"]
-                api_key = self._store.get_api_key(provider)
-                vertex_sa = self._store.get_vertex_sa() if provider == "vertex_sa" else None
-                vertex_proxy_key = self._store.get_vertex_proxy_key() if provider == "vertex_sa" else ""
-                secrets = list(self._store.get_all_secrets())
+            cfg, api_key, vertex_sa, vertex_proxy_key = self._store.connection()
+            provider = cfg["provider"]
+            secrets = list(self._store.get_all_secrets())
             if api_key and api_key not in secrets:
                 secrets.append(api_key)
 
@@ -5620,9 +5626,9 @@ class WatcherEngine:
                     or (job_cancel_epoch is not None and job_cancel_epoch != self._gen_cancel_epoch)
                 ):
                     return
-                if is_pilot and (self._paused or job.get("pilot_epoch") != self._pilot_epoch):
-                    return
                 same_watch = job.get("watch_epoch", self._watch_epoch) == self._watch_epoch
+                if is_pilot and (self._paused or not same_watch or job.get("pilot_epoch") != self._pilot_epoch):
+                    return
                 if job.get("image_jpeg") and not is_pilot and (not same_watch or self._screen_off_reason_locked()):
                     # 줄 서 있는 사이 감시를 끄거나 일시정지했거나 다른 창으로 바꿨어요. 화면이 목적이던 요청은 그만두고, 채팅은 글만 보냅니다.
                     trigger = str(job.get("trigger") or "")

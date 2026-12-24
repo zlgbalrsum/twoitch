@@ -49,6 +49,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vertex_model": models.GEMINI_CHAT,
     "vertex_base_url": "",
     "cooldown_sec": 20,
+    "moving_sec": 180,  # 끝내 안 멈추는 화면(달리기 · 영상)을 저절로 보내는 간격. 0 은 안 보냄. 고를 값은 features/chatter.py
     "threshold": 4.5,
     "stability_sec": 1.2,
     "max_width": 960,
@@ -828,6 +829,7 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["vertex_base_url"] = "" if not v_url else _sanitize_url(v_url, "")
 
     cfg["cooldown_sec"] = _clamp_int(raw.get("cooldown_sec"), 3, 600, cfg["cooldown_sec"])
+    cfg["moving_sec"] = _clamp_int(raw.get("moving_sec"), 0, 3600, cfg["moving_sec"])
     cfg["threshold"] = round(_clamp_float(raw.get("threshold"), 0.5, 50.0, cfg["threshold"]), 2)
     cfg["stability_sec"] = round(_clamp_float(raw.get("stability_sec"), 0.0, 15.0, cfg["stability_sec"]), 2)
     cfg["max_width"] = _clamp_int(raw.get("max_width"), 320, 1920, cfg["max_width"])
@@ -1655,7 +1657,27 @@ class ConfigStore:
                 shared |= {self._key_origins.get("openai"), self._key_origins.get("tts_reuse")}
             if chat[0] != "auto" and dest and (dest in shared or (chat[0] == "vault" and self._voice_follows_locked(chat[2], cfg))):
                 return chat
-        return "auto", slot, {}
+        return "own" if self._unasked_locked(slot, cfg) else "auto", slot, {}
+
+    def _unasked_locked(self, slot: str, cfg: dict[str, Any]) -> bool:
+        """직접 넣은 키를 쓰던 칸인데 보관함 키로 바꿔도 되는지 아직 답을 못 들었는지. 답을 듣기 전에는 직접 넣은 키 그대로예요."""
+        agreed = cfg.get("key_vault_ok") or []
+        if slot in agreed or not self._own_key_locked(slot, cfg):
+            return False
+        shares = self._shares_chat_key_locked(slot, cfg) and key_origin(cfg, slot) == key_origin(cfg, "openai")
+        return not (shares and "openai" in agreed)  # 채팅과 같은 키를 같이 쓰는 음성은 채팅의 답을 따라요.
+
+    def _asking_locked(self) -> list[dict[str, str]]:
+        """보관함 키로 바꿀지 한 번 물어볼 칸들과, 바꾸면 쓸 보관함 키의 이름표."""
+        out = []
+        for slot, name in vault_text.SLOTS.items():
+            chosen = slot in self._config["key_vault_own"] or slot in self._config["key_vault_pick"]
+            if chosen or self._choice_locked(slot, self._config)[:2] != ("own", slot):
+                continue
+            got = self._decide_locked(slot, auto=True)
+            if got["from"] == "vault" and not got["key"]["refused"]:
+                out.append({"slot": slot, "name": name, "label": vault_keys.label_of(got["key"])})
+        return out
 
     def _voice_follows_locked(self, pick: dict[str, str], cfg: dict[str, Any]) -> bool:
         """채팅 주소만 다른 서버로 바뀌었을 때, 채팅에서 고른 보관함 키가 음성에도 쓰이던 키인지."""
@@ -1818,7 +1840,8 @@ class ConfigStore:
         return "https://api.elevenlabs.io/v1" if slot == "elevenlabs" else str(cfg.get(_KEY_URL_FIELDS[slot]) or "")
 
     def _choose_own_locked(self, cfg: dict[str, Any], slot: str, own: bool) -> None:
-        """직접 넣은 키를 쓸지 적어요. 보관함 키를 쓴 적도 줄 키도 없을 때 넣은 것은 고른 것이 아니라서, 나중에 등록하면 보관함 것을 써요."""
+        """직접 넣은 키를 쓸지 적어요. 보관함 키를 쓴 적도 줄 키도 없을 때 넣은 것은 고른 것이 아니라서, 나중에 등록하면 한 번 물어봐요."""
+        cfg["key_vault_ok"] = [s for s in cfg.get("key_vault_ok") or [] if s != slot or not own]
         picked = set(cfg.get("key_vault_own") or [])
         picks = dict(cfg.get("key_vault_pick") or {})
         if own and (picks.pop(slot, None) or cfg["key_vault_used"].get(slot) or self._decide_locked(slot, cfg, auto=True)["from"] == "vault"):
@@ -1836,12 +1859,18 @@ class ConfigStore:
                 pick["label"] = vault_keys.label_of(got["key"])
 
     def _forget_used_locked(self, cfg: dict[str, Any]) -> None:
-        """사람이 고른 것을 바꾼 칸은 전에 쓴 보관함 키를 잊어요. 새로 고른 것에서 다시 시작해요."""
+        """사람이 고른 것을 바꾼 칸의 쓴 기록을 이음 부품의 repick 대로 고쳐요. 콕 집었던 키는 자동으로 바꿔도 쓴 기록으로 남아요."""
         kept = dict(cfg["key_vault_used"])
         for slot in vault_keys.SLOTS:
-            was, now = (self._choice_locked(slot, c) for c in (self._config, cfg))
-            if (*was[:2], was[2].get("id")) != (*now[:2], now[2].get("id")):
-                kept.pop(slot, None)
+            (*_, pin), (*_, new) = both = [self._choice_locked(slot, c) for c in (self._config, cfg)]
+            was, now = map(vault_keys.way_of, both)
+            if was == now:
+                continue
+            old = kept.pop(slot, None) or {}
+            seen = new or self._used_of(self._decide_locked(slot))
+            got = key_vault.repick({"pick": was, "used": old.get("id", ""), "label": (pin or old).get("label", "")}, now, seen)
+            if got["used"]:
+                kept[slot] = {"id": got["used"], "label": got["label"]}
         cfg["key_vault_used"] = kept
 
     def _tell_profile_locked(self, cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1851,13 +1880,14 @@ class ConfigStore:
             slot = _PROVIDER_SLOTS[prof["provider"]]
             was, now = (self._choice_locked(slot, c) for c in (self._config, cfg))
             if prof["id"] == cfg.get("active_profile_id") and was != now:
-                out[i] = {**prof, "from_vault": now[0] != "own", "vault_pick": dict(now[2]), "vault_used": {}}
+                used = cfg["key_vault_used"].get(slot) if now[0] == "auto" else None
+                out[i] = {**prof, "from_vault": now[0] != "own", "vault_pick": dict(now[2]), "vault_used": dict(used or {})}
         return out
 
     def vault_info(self) -> dict[str, Any]:
         """화면에 보일 것: 보관함 상태, 칸마다 쓰는 키와 고른 것, 멈춘 까닭. 키 값은 없어요.
 
-        slots 의 keys 는 콕 집을 수 있는 보관함 키들이에요. stops 는 지금 쓰는 연결 가운데 멈춘 칸, off 는 받기를 끄면 멈출 연결이에요.
+        slots 의 keys 는 콕 집을 수 있는 보관함 키들이에요. stops 는 지금 쓰는 연결 가운데 멈춘 칸, off 는 받기를 끄면 멈출 연결, ask 는 보관함 키로 바꿀지 물어볼 칸이에요.
         """
         with self._lock:
             in_use = self._in_use_locked()
@@ -1889,6 +1919,7 @@ class ConfigStore:
                 "pick": _copy_plain(self._config["key_vault_pick"]),
                 "stops": [slot for slot in in_use if slot in slots and slots[slot]["stop"]],
                 "off": self._stopping_locked(in_use),
+                "ask": self._asking_locked(),
             }
 
     def _stopping_locked(self, in_use: list[str]) -> dict[str, Any]:
@@ -1957,10 +1988,17 @@ class ConfigStore:
             prov = provider or self._config["provider"]
             return "" if prov == "vertex_sa" else self._value_of(self._decide_locked(_PROVIDER_SLOTS.get(prov, "openai"), cfg))
 
-    def get_vertex_sa(self) -> dict[str, str] | None:
-        """복호화된 Vertex AI 서비스 계정 객체를 메모리로만 반환합니다."""
+    def connection(self) -> tuple[dict[str, Any], str, dict[str, str] | None, str]:
+        """지금 연결과 그 연결의 열쇠를 한 짝으로 (설정, API 키, Vertex 계정, 중계 키). 보내는 쪽은 wait_for_key 로 기다린 다음에 불러요."""
         with self._lock:
-            got = self._decide_locked("vertex")
+            cfg = self.get_config()
+            vertex = cfg["provider"] == "vertex_sa"
+            return cfg, self.get_api_key(), self.get_vertex_sa() if vertex else None, self.get_vertex_proxy_key() if vertex else ""
+
+    def get_vertex_sa(self, cfg: dict[str, Any] | None = None) -> dict[str, str] | None:
+        """복호화된 Vertex AI 서비스 계정 객체를 메모리로만 반환합니다. cfg 는 get_api_key 와 같아요."""
+        with self._lock:
+            got = self._decide_locked("vertex", cfg)
             return self.parse_vault_sa(got["key"]) if got["from"] == "vault" else self._parse_sa_locked(self._value_of(got))
 
     @staticmethod
@@ -1972,10 +2010,12 @@ class ConfigStore:
         except Exception:
             return None
 
-    def get_vertex_proxy_key(self) -> str:
-        """복호화된 Vertex 중계서버용 선택 키를 메모리로만 반환합니다."""
+    def get_vertex_proxy_key(self, cfg: dict[str, Any] | None = None) -> str:
+        """복호화된 Vertex 중계서버용 선택 키를 메모리로만 반환합니다. cfg 는 get_api_key 와 같아요."""
         with self._lock:
-            got = self._decide_locked("vertex")
+            if cfg is not None and key_origin(cfg, "vertex") != self._key_origins.get("vertex", ""):
+                return ""
+            got = self._decide_locked("vertex", cfg)
             if got["from"] == "vault" or got.get("stop"):
                 return ""  # 이 앱에 든 키를 보관함의 계정과 섞어 보내지 않아요.
             return self._usable_key_locked("vertex_proxy_key_enc")
@@ -2067,8 +2107,9 @@ class ConfigStore:
             raise ValueError("설정 데이터는 JSON 객체여야 합니다.")
         with self._lock:
             merged = _copy_plain(self._config)
+            chosen = patch.get("key_vault_choose")
             for k in DEFAULT_CONFIG:
-                if k in ("api_profiles", "active_profile_id", "speaker_avatars", "speaker_colors", "stickers", "sticker_packs", "active_session_id", "tts_voice_map", "key_vault_used"):
+                if k in ("api_profiles", "active_profile_id", "speaker_avatars", "speaker_colors", "stickers", "sticker_packs", "active_session_id", "tts_voice_map", "key_vault_used", "key_vault_ok"):
                     continue
                 if k in patch:
                     if k in _URL_KEYS and (
@@ -2080,7 +2121,12 @@ class ConfigStore:
                         # 잘못 적은 주소를 기본 주소로 바꿔 버리면 키가 엉뚱한 서버로 가므로 이전 주소를 지킵니다.
                         continue
                     merged[k] = patch[k]
+            if chosen is not None:
+                vault_keys.choose(merged, chosen)
             new_cfg = _sanitize_config(merged)
+            fixed, fixes = ({*c["key_vault_own"], *c["key_vault_pick"]} for c in (self._config, new_cfg))
+            agreed = {*new_cfg["key_vault_ok"], *(fixed - fixes)}  # 골라 둔 것을 자동으로 돌린 칸은 보관함 키를 써도 된다는 뜻이에요.
+            new_cfg["key_vault_ok"] = [s for s in vault_keys.SLOTS if s in agreed]
             new_cfg["active_profile_id"] = self._config.get("active_profile_id", "")
             new_cfg["speaker_avatars"] = dict(self._config.get("speaker_avatars") or {})
             new_cfg["speaker_colors"] = dict(self._config.get("speaker_colors") or {})
@@ -2168,10 +2214,12 @@ class ConfigStore:
             for slot, field in _OWN_FIELDS.items():
                 if new_enc.get(field) != self._secrets_enc.get(field):
                     self._choose_own_locked(new_cfg, slot, bool(new_enc.get(field)))
-            self._forget_used_locked(new_cfg)
             was_profiles = self._profiles
-            if "key_vault_pick" in patch or "key_vault_own" in patch:
+            chose = chosen is not None or "key_vault_pick" in patch or "key_vault_own" in patch
+            if chose:
                 self._name_picks_locked(new_cfg)
+            self._forget_used_locked(new_cfg)
+            if chose:
                 self._profiles = self._tell_profile_locked(new_cfg)
 
             try:
@@ -2265,6 +2313,8 @@ class ConfigStore:
             used = {name: item for name, item in self._config["key_vault_used"].items() if name != slot}
             self._config["key_vault_used"] = {**used, **({slot: dict(prof["vault_used"])} if prof.get("vault_used") else {})}
             self._choose_own_locked(self._config, slot, own)
+            if prof.get("from_vault"):
+                self._config["key_vault_ok"] = list(dict.fromkeys([*self._config["key_vault_ok"], slot]))
             if not own:
                 picks = {name: pick for name, pick in self._config["key_vault_pick"].items() if name != slot}
                 self._config["key_vault_pick"] = {**picks, **({slot: dict(prof["vault_pick"])} if prof.get("vault_pick") else {})}
@@ -2403,7 +2453,7 @@ class ConfigStore:
                 at = {**self._config, url_field: base_url or DEFAULT_CONFIG[url_field]}
                 kind, _, pick = self._choice_locked(slot, at)
                 used = self._used_of(self._decide_locked(slot, at)) or self._config["key_vault_used"].get(slot) or {} if kind == "auto" else {}
-                from_vault = kind == "vault" or (kind == "auto" and (from_vault or bool(used)))
+                from_vault = kind == "vault" or (kind == "auto" and (from_vault or bool(used) or slot in self._config["key_vault_ok"]))
             prof = {
                 "id": pid,
                 "name": name,

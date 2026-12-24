@@ -1,4 +1,4 @@
-// 수다 정도 3단계 — TW.slot("chatter") 자리에 그려요. 단계의 값은 서버(app/features/chatter.py)가 준 표를 써요.
+// 수다 정도 3단계와 움직이는 화면의 간격 — TW.slot("chatter") 자리에 그려요. 고를 값은 서버(app/features/chatter.py)가 준 표를 써요.
 (() => {
   const SLIDERS = { cooldown_sec: "cooldownSec", threshold: "diffThreshold", stability_sec: "settleSec" };
   const slot = TW.slot("chatter");
@@ -22,7 +22,29 @@
     box,
     hint,
   );
-  slot.append(field);
+  const moving = make("select", { class: "control", id: "movingSec", "aria-describedby": "movingHint" });
+  const movingField = make("div", { class: "field", hidden: "" },
+    make("label", { class: "field-label", for: "movingSec" }, "계속 움직이는 화면 (달리기 · 영상)"),
+    moving,
+    make("p", { class: "hint", id: "movingHint" }, "멈추지 않는 화면을 얼마나 자주 저절로 AI 에 보낼지예요. 보낼 때마다 그림 한 장 값이 나가요. 그사이 말을 듣고 싶으면 「지금 보기」를 눌러 주세요."),
+  );
+  slot.append(field, movingField);
+
+  function showMoving() {
+    const now = String(TW.getConfig()?.moving_sec ?? "");
+    if (!movingField.hidden && now && ![...moving.options].some((item) => item.value === now)) {
+      moving.append(make("option", { value: now }, `${now}초에 한 번`)); // 설정 파일에서 직접 맞춘 값
+    }
+    moving.value = now;
+  }
+
+  moving.addEventListener("change", async () => {
+    const sec = Number(moving.value);
+    moving.disabled = true;
+    await TW.patchConfig({ moving_sec: sec }, sec ? "계속 움직이는 화면을 보내는 간격을 바꿨어요." : "이제 계속 움직이는 화면은 저절로 보내지 않아요.");
+    moving.disabled = false;
+    showMoving(); // 저장하지 못했으면 원래대로 보여요.
+  });
 
   function readSliders() {
     return Object.fromEntries(Object.keys(SLIDERS).map((key) => [key, Number(slider(key).value)]));
@@ -59,7 +81,9 @@
     if (levels.length || loading) return;
     loading = true;
     try {
-      levels = (await TW.apiFetch("/api/chatter/levels")).levels;
+      const found = await TW.apiFetch("/api/chatter/levels");
+      levels = found.levels;
+      moving.append(...found.moving.map((item) => make("option", { value: String(item.sec) }, item.label)));
     } catch {
       return; // 다음에 설정을 받을 때 다시 물어봐요.
     } finally {
@@ -71,7 +95,9 @@
       box.append(make("label", { class: "seg-item" }, input, make("span", {}, level.label)));
     }
     field.hidden = false;
+    movingField.hidden = false;
     show();
+    showMoving();
   }
 
   for (const key of Object.keys(SLIDERS)) slider(key).addEventListener("input", show);
@@ -79,5 +105,6 @@
   TW.onConfig(() => {
     load();
     setTimeout(show, 0);
+    setTimeout(showMoving, 0);
   });
 })();

@@ -64,6 +64,24 @@ def clean_picks(raw: Any, own: list[str]) -> dict[str, dict[str, str]]:
     return out
 
 
+def way_of(choice: tuple[str, str, dict[str, str]]) -> str:
+    """ConfigStore 가 고른 것을 이음 부품이 읽는 고름 글로."""
+    return f"vault:{choice[2]['id']}" if choice[0] == "vault" else choice[0]
+
+
+def choose(cfg: dict[str, Any], wanted: Any) -> None:
+    """화면에서 고른 칸만 바꿔요. wanted 는 {칸: "auto" | "own" | "vault:<번호>"} 예요. 모르는 글을 자동으로 넘기지 않아요."""
+    for slot, way in (wanted if isinstance(wanted, dict) else {"": ""}).items():
+        pin = way[6:] if isinstance(way, str) and way.startswith("vault:") else ""
+        if slot not in SLOTS or not (way in ("auto", "own") or _ID_RE.fullmatch(pin)):
+            raise ValueError("고른 키를 알아볼 수 없어 바꾸지 않았어요. 화면을 새로 고친 뒤 다시 골라 주세요.")
+        cfg["key_vault_own"] = [s for s in cfg["key_vault_own"] if s != slot] + ([slot] if way == "own" else [])
+        cfg["key_vault_ok"] = [s for s in cfg["key_vault_ok"] if s != slot] + ([] if way == "own" else [slot])
+        old = cfg["key_vault_pick"].get(slot) or {}
+        picks = {s: pick for s, pick in cfg["key_vault_pick"].items() if s != slot}
+        cfg["key_vault_pick"] = {**picks, slot: {"id": pin, "label": old.get("label", "") if old.get("id") == pin else ""}} if pin else picks
+
+
 def ask_of(slot: str, url: str, choice: str, pick: dict[str, str], own: str, used: dict[str, str], tried: list[str]) -> dict[str, Any]:
     """이음 부품의 decide 에 넘길 것. used 는 이 칸이 이 PC 에서 마지막으로 쓴 보관함 키의 번호와 이름표예요."""
     return {

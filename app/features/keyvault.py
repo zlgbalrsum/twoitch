@@ -5,6 +5,8 @@ key_vault: 이 PC 에서 보관함 키를 받을지. 끄면 이 PC 만 안 받�
 key_vault_own: 이 앱에 직접 넣은 키만 쓰기로 고른 칸. key_vault_pick: 보관함의 그 키만 쓰기로 고른 칸(번호와 이름표).
 둘 다 아닌 칸은 자동이에요. 고른 키를 못 쓰면 다른 키로 안 넘어가고 멈춰요. 자동은 보관함의 다음 키까지만 이어 가요.
 key_vault_used: 칸마다 이 PC 에서 마지막으로 쓴 보관함 키(번호와 이름표). 아직 안 보냈어도 화면에 쓰는 키로 보이면 적어요. 이것이 있는 자동 칸은 말없이 직접 넣은 키로 넘어가지 않아요. 글은 vault_text.py 에 있어요.
+key_vault_ok: 직접 넣은 키가 있어도 보관함 키를 써도 된다고 답한 칸. 아직 답이 없는 칸은 직접 넣은 키를 그대로 쓰고, 보관함에 맞는 키가 생기면 화면이 한 번 물어봐요.
+화면은 key_vault_choose({칸: "auto" | "own" | "vault:<번호>"})로 고른 칸만 보내요. 저장하는 칸이 아니라 부탁이에요.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from typing import Any
 
 from .. import vault_keys, vault_text
 
-DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": [], "key_vault_pick": {}, "key_vault_used": {}}
+DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": [], "key_vault_pick": {}, "key_vault_used": {}, "key_vault_ok": []}
 
 _lock = threading.Lock()
 _store: Any = None
@@ -29,6 +31,9 @@ def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
     cfg["key_vault_own"] = [slot for slot in vault_keys.SLOTS if slot in own] if isinstance(own, list) else []
     cfg["key_vault_pick"] = vault_keys.clean_picks(raw.get("key_vault_pick"), cfg["key_vault_own"])
     cfg["key_vault_used"] = vault_keys.clean_picks(raw.get("key_vault_used"), [])
+    ok = raw.get("key_vault_ok")
+    ok = ok if isinstance(ok, list) else list(cfg["key_vault_used"])  # 이 칸이 없던 설정이면, 보관함 키를 쓰던 칸은 이미 바꾼 거예요.
+    cfg["key_vault_ok"] = [slot for slot in vault_keys.SLOTS if slot in ok and slot not in cfg["key_vault_own"]]
 
 
 def start(store: Any) -> None:

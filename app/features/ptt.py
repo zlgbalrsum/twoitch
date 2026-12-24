@@ -176,10 +176,8 @@ class _Talk:
         stopped = store.wait_for_key()
         if stopped:
             raise self._stt.SttError(f"{stopped} {vault_text.WHERE_CHAT}")
-        with store._lock:  # 연결과 그 연결의 열쇠를 한 짝으로 읽어요.
-            cfg = store.get_config()
-            vertex = cfg["provider"] == "vertex_sa"
-            keys = self._stt.Keys(store.get_api_key(), store.get_vertex_sa() if vertex else None, store.get_vertex_proxy_key() if vertex else "")
+        cfg, *found = store.connection()
+        vertex, keys = cfg["provider"] == "vertex_sa", self._stt.Keys(*found)
         with engine._lock:
             why = self._no_room_locked(cfg, "api")
             if why:

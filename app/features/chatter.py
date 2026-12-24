@@ -1,4 +1,4 @@
-"""수다 정도 3단계. 고리 이름은 features/__init__.py 에 있어요.
+"""수다 정도 3단계와, 계속 움직이는 화면을 보내는 간격. 고리 이름은 features/__init__.py 에 있어요.
 
 단계는 따로 저장하지 않아요. 쿨다운 · 민감도 · 안정화 시간이 표의 한 줄과 같으면 그 단계, 아니면 「직접 맞춤」이에요.
 """
@@ -15,8 +15,17 @@ LEVELS: tuple[dict[str, Any], ...] = (
 )
 
 
+# 계속 움직이는 화면을 저절로 보내는 간격(moving_sec) 가운데 화면에서 고를 것. 처음 값은 config.py 의 DEFAULT_CONFIG 예요.
+MOVING: tuple[dict[str, Any], ...] = (
+    {"sec": 0, "label": "저절로 보내지 않기"},
+    {"sec": 180, "label": "3분에 한 번 (1시간에 20번쯤)"},
+    {"sec": 60, "label": "1분에 한 번 (1시간에 60번쯤)"},
+    {"sec": 1, "label": "쿨다운마다 (요금이 많이 늘어요)"},
+)
+
+
 def _levels(handler: Any, _query: str) -> None:
-    handler._send_json({"ok": True, "levels": LEVELS})
+    handler._send_json({"ok": True, "levels": LEVELS, "moving": MOVING})
 
 
 GET_ROUTES = {"/api/chatter/levels": _levels}

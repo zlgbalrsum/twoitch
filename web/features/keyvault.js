@@ -63,45 +63,87 @@
     return row;
   });
 
-  // 받기를 끄는 창. 멈출 연결이 있을 때만 열려요.
-  const offTitle = make("h2", "modal-title", { id: "keyVaultOffTitle" });
-  const offNames = make("ul", "keyvault-names");
-  const offNote = make("p", "hint");
-  const offKeep = make("button", "btn", { type: "button" });
-  const offGo = make("button", "btn btn-primary", { type: "button" });
-  const offWindow = make(
-    "div",
-    "modal-backdrop",
-    { role: "dialog", "aria-modal": "true", "aria-labelledby": "keyVaultOffTitle" },
-    make("div", "modal-card", {}, make("div", "modal-head", {}, offTitle), offNames, offNote, make("div", "btn-row", {}, offKeep, offGo)),
-  );
-  offWindow.hidden = true;
-  document.body.append(offWindow);
+  // 단추 둘짜리 창. Esc 와 바깥 누르기는 「그대로」와 같아요.
+  function question(id, onKeep, onGo) {
+    const [title, about, note] = [make("h2", "modal-title", { id: `${id}Title` }), make("p", "hint"), make("p", "hint")];
+    const names = make("ul", "keyvault-names");
+    const keep = make("button", "btn", { type: "button" });
+    const go = make("button", "btn btn-primary", { type: "button" });
+    const node = make(
+      "div",
+      "modal-backdrop",
+      { id, role: "dialog", "aria-modal": "true", "aria-labelledby": `${id}Title` },
+      make("div", "modal-card", {}, make("div", "modal-head", {}, title), about, names, note, make("div", "btn-row", {}, keep, go)),
+    );
+    node.hidden = true;
+    document.body.append(node);
+    keep.addEventListener("click", onKeep);
+    go.addEventListener("click", onGo);
+    node.addEventListener("click", (ev) => ev.target === node && onKeep());
+    node.addEventListener("keydown", (ev) => {
+      if (ev.key === "Tab") {
+        ev.preventDefault(); // 단추가 둘뿐이라 둘 사이만 오가요.
+        (document.activeElement === keep ? go : keep).focus();
+      }
+      if (ev.key !== "Escape") return;
+      ev.stopPropagation();
+      onKeep();
+    });
+    return {
+      node,
+      fill(name, heading, rows) {
+        put(title, heading);
+        put(about, info.words[`${name}_about`] || "");
+        about.hidden = !about.textContent;
+        names.replaceChildren(...rows.map((row) => make("li", "", {}, row)));
+        put(note, say(`${name}_note`));
+        put(keep, say(`${name}_keep`));
+        put(go, say(`${name}_go`));
+      },
+      open() {
+        node.hidden = false;
+        keep.focus();
+      },
+    };
+  }
 
-  function askOff() {
-    put(offTitle, info.off.title);
-    offNames.replaceChildren(...info.off.names.map((name) => make("li", "", {}, name)));
-    put(offNote, say("off_note"));
-    put(offKeep, say("off_keep"));
-    put(offGo, say("off_go"));
-    offWindow.hidden = false;
-    offKeep.focus();
-  }
-  function closeOff() {
-    offWindow.hidden = true;
-    toggle.focus();
-  }
-  offKeep.addEventListener("click", closeOff);
-  offGo.addEventListener("click", () => {
+  // 받기를 끄는 창. 멈출 연결이 있을 때만 열려요.
+  const offWindow = question("keyVaultOff", closeOff, () => {
     closeOff();
     receive(false);
   });
-  offWindow.addEventListener("click", (ev) => ev.target === offWindow && closeOff());
-  offWindow.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape") return;
-    ev.stopPropagation();
-    closeOff();
-  });
+  function askOff() {
+    offWindow.fill("off", info.off.title, info.off.names);
+    offWindow.open();
+  }
+  function closeOff() {
+    offWindow.node.hidden = true;
+    toggle.focus();
+  }
+
+  // 직접 넣은 키를 쓰던 칸에 보관함 키가 생기면 한 번 물어봐요. 답은 이 PC 의 설정에 남고, 답하기 전에는 직접 넣은 키 그대로예요.
+  const moveWindow = question("keyVaultMove", () => answer("own", "ask_kept"), () => answer("auto", "ask_gone"));
+  let asked = "";
+  let shown = []; // 창에 보인 칸들. 여는 사이에 늘어난 칸까지 답한 것으로 치지 않아요.
+  let answering = false;
+  function askMove() {
+    const rows = info.ask.map((row) => say("ask_row", row.label).replace("{name}", () => row.name));
+    const now = JSON.stringify(rows);
+    if (!rows.length) moveWindow.node.hidden = true; // 다른 창에서 이미 답했어요.
+    if (!rows.length || answering || now === asked || document.querySelector(".modal-backdrop:not([hidden])")) return;
+    asked = now;
+    shown = info.ask.map((row) => row.slot);
+    moveWindow.fill("ask", say("ask_title"), rows);
+    moveWindow.open();
+  }
+  async function answer(way, said) {
+    if (answering) return;
+    answering = true;
+    moveWindow.node.hidden = true;
+    const wanted = Object.fromEntries(shown.map((slot) => [slot, way]));
+    await TW.patchConfig({ key_vault_choose: wanted }, say(said)); // 저장하지 못하면 다음에 켤 때 다시 물어요.
+    answering = false;
+  }
 
   function aboutText() {
     if (info.state === "closed") return say("about_closed");
@@ -173,14 +215,9 @@
     const entry = lines.get(name);
     const slot = info.slots[name].via;
     const key = (info.slots[slot] || info.slots[name]).keys.find((item) => `vault:${item.id}` === value);
-    const own = info.own.filter((item) => item !== slot);
-    const picks = { ...info.pick };
-    delete picks[slot];
-    if (value === "own") own.push(slot);
-    if (key) picks[slot] = { id: key.id, label: key.label };
     const done = key ? say("pinned_vault", key.label) : say(value === "own" ? "pinned_own" : "now_auto");
     entry.menu.disabled = true;
-    const saved = await TW.patchConfig({ key_vault_own: own, key_vault_pick: picks }, done);
+    const saved = await TW.patchConfig({ key_vault_choose: { [slot]: value } }, done);
     entry.menu.disabled = false;
     if (saved) return;
     entry.drawn = ""; // 저장하지 못했으면 원래대로 보여요.
@@ -216,6 +253,7 @@
     const was = info;
     info = next;
     draw();
+    askMove();
     tellBackToVault(was);
   });
 })();
