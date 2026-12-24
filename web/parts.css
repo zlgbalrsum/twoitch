@@ -1554,3 +1554,24 @@ html[data-chat-style="bubble"] .msg-body > :not(.msg-head) {
     background: transparent;
   }
 }
+
+/* 고대비 화면은 바탕색을 지워서 고른 자리가 안 보여요. 시스템의 「고름」 색으로 직접 칠해요 */
+@media (forced-colors: active) {
+  :is(
+    .settings-tab[aria-selected="true"],
+    :is(.btn, .pill-btn, .speaker-chip, .sticker-tile):is(.active, .is-active, [aria-pressed="true"]):not(:disabled),
+    .btn-icon[aria-expanded="true"]:not(:disabled),
+    :is(.seg-item, .chip-toggle) input:checked:not(:disabled) + *
+  ) {
+    forced-color-adjust: none;
+    border-color: Highlight !important;
+    background: Highlight !important;
+    color: HighlightText !important;
+    outline-color: CanvasText !important;
+  }
+
+  /* 꺼진 자리는 시스템이 흐린 색으로 칠하니 투명도까지 겹치지 않아요 */
+  :is(.btn, .control, .pill-btn, .link-btn, .msg-copy):disabled {
+    opacity: 1 !important;
+  }
+}

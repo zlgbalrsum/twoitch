@@ -40,7 +40,7 @@
     for (const el of els) {
       const path = document.createElementNS(NS, "path");
       path.setAttribute("d", el.d);
-      path.setAttribute("class", `i-${el.kind}${el.lit ? " i-lit" : ""}${el.tr ? " i-tr" : ""}`);
+      path.setAttribute("class", `i-${el.kind}${el.lit ? " i-lit" : ""}${el.glow ? " i-glow" : ""}${el.tr ? " i-tr" : ""}`);
       if (el.draw) path.setAttribute("pathLength", "1");
       svg.append(path);
     }
@@ -55,6 +55,7 @@
     const old = ownPicture(host) || last.get(host);
     if (old && pictures.get(old)?.name === name) {
       if (host.firstChild !== old) host.prepend(old);
+      if (host.getAttribute("aria-busy") === "true") busy(host); // 떼었다 다시 붙인 자리면 되풀이를 이어요
       return;
     }
     const svg = draw(name, host.dataset.iconSize);
@@ -85,14 +86,14 @@
     if (now === "off" || !picture || svg.classList.contains("is-tiny")) return [];
     const { icon, els } = picture;
     const share = mode === "hover" ? HOVER_SHARE : 1;
-    const isOn = Boolean(svg.closest("[aria-pressed=true], [aria-expanded=true], [aria-busy=true], .is-lit"));
+    const isOn = Boolean(svg.parentElement?.matches("[aria-pressed=true], [aria-expanded=true], [aria-busy=true], .is-lit"));
     const made = [];
     [...svg.children].forEach((path, i) => {
       const el = els[i];
       if (el.lit && !isOn) return;
       let part, dur, ease = EASE.soft;
       if (mode === "lamp") {
-        if (!el.lit) return;
+        if (!isOn || (!el.lit && !el.glow)) return;
         const b = path.getBBox();
         part = { o: [b.x + b.width / 2, b.y + b.height / 2], k: lamp.k };
         dur = lamp.dur;
@@ -124,7 +125,9 @@
 
   async function lightUp(host) {
     const before = ownPicture(host);
-    if (before) await settled(before.getAnimations({ subtree: true }));
+    const running = before ? before.getAnimations({ subtree: true }) : [];
+    if ((await settled(running)).some((r) => r.status === "rejected")) return; // 그 사이 다시 눌렀어요
+    if (running.length && level() === "rich" && before.querySelector(".i-glow")) return; // 누름 장면에서 불이 이미 뛰었어요
     const svg = ownPicture(host);
     if (svg?.getClientRects().length) play(svg, "lamp"); // 접힌 칸 안이면 자리를 잴 수 없어요
   }
@@ -141,6 +144,13 @@
     }
     delete host.dataset.iconBusy;
   }
+
+  // 세기를 「없음」에서 되돌렸을 때, 아직 기다리는 자리는 다시 돌아요
+  function resumeBusy() {
+    if (level() === "off") return;
+    for (const host of document.querySelectorAll(`${HOST}[aria-busy=true]`)) busy(host);
+  }
+  still.addEventListener("change", resumeBusy);
 
   /* ---------- 듣기 ---------- */
   const picturesIn = (target) => {
@@ -174,6 +184,8 @@
         for (const node of r.addedNodes) if (node.nodeType === 1 && node.namespaceURI !== NS) dressAll(node);
       } else if (r.attributeName === "data-icon") {
         dress(r.target);
+      } else if (r.attributeName === "data-icon-motion") {
+        resumeBusy();
       } else {
         const value = r.target.getAttribute(r.attributeName);
         if (value !== "true" || r.oldValue === "true") continue;
@@ -184,7 +196,7 @@
     }
   }).observe(document.documentElement, {
     subtree: true, childList: true, attributes: true, attributeOldValue: true,
-    attributeFilter: ["data-icon", "aria-pressed", "aria-expanded", "aria-busy"],
+    attributeFilter: ["data-icon", "data-icon-motion", "aria-pressed", "aria-expanded", "aria-busy"],
   });
   for (const name of MASKS) {
     const shape = icons[name].tiny.map((el) => `<path d='${el.d}'/>`).join("");

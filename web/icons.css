@@ -27,6 +27,7 @@
 .tw-icon .i-F { fill: currentColor; stroke: none; }
 .tw-icon .i-P { fill: var(--icon-light); stroke: none; }
 .tw-icon .i-G { fill: var(--icon-depth); stroke: none; }
+.tw-icon .i-glow { fill: var(--icon-light); }
 
 /* 켜졌을 때만 보이는 불 · 움직일 때만 나오는 조각 */
 .tw-icon :is(.i-lit, .i-tr) {
@@ -35,6 +36,10 @@
 
 :is([aria-pressed="true"], [aria-expanded="true"], [aria-busy="true"], .is-lit) > .tw-icon .i-lit {
   opacity: 1;
+}
+
+:is([aria-pressed="true"], [aria-expanded="true"], [aria-busy="true"], .is-lit) > .tw-icon .i-glow {
+  fill: var(--icon-depth);
 }
 
 /* 한 색으로 칠하는 자리: 보라 단추 위 · 위험 단추 · 꺼진 단추 · 됐다는 표시 · 작은 표시 */
