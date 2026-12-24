@@ -1,7 +1,35 @@
-# 투위치 (Twoitch)
+<p align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/banner-dark.png"><img src="docs/readme/banner-light.png" alt="투위치 (Twoitch) — 같이 보는 게임 화면. 혼자 하기 무서운 게임도 AI 캐릭터들과 수다 떨며 즐깁니다." width="100%"></picture>
+</p>
 
-모든 PC 게임을 반반 화면이나 듀얼 모니터 브라우저 창으로 캐릭터와 함께 즐길 수 있는 로컬 동행 AI 프로그램입니다.  
-이 저장소와 배포 파일에는 개인 API 키, 설정 파일, 캐릭터 카드, 프로필 사진, 스티커가 포함되어 있지 않습니다.
+<h1 align="center">투위치 (Twoitch)</h1>
+
+<p align="center">모든 PC 게임을 반반 화면이나 듀얼 모니터 브라우저 창으로 캐릭터와 함께 즐길 수 있는 로컬 동행 AI 프로그램입니다.</p>
+
+<p align="center">
+<a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-download-dark.png"><img src="docs/readme/button-download-light.png" alt="최신 다운로드" width="172"></picture></a>
+&nbsp;
+<a href="#02-설치--시작"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-install-dark.png"><img src="docs/readme/button-install-light.png" alt="설치 순서" width="140"></picture></a>
+</p>
+
+<p align="center">
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.8.3-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
+<img src="https://img.shields.io/badge/Python-3.10%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.10+">
+</p>
+
+<p align="center">
+<a href="#01-소개--기능"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-01-dark.png"><img src="docs/readme/tab-01-light.png" alt="01 소개 · 기능" width="112"></picture></a>
+<a href="#02-설치--시작"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-02-dark.png"><img src="docs/readme/tab-02-light.png" alt="02 설치 · 시작" width="112"></picture></a>
+<a href="#03-보안--faq"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-03-dark.png"><img src="docs/readme/tab-03-light.png" alt="03 보안 · FAQ" width="112"></picture></a>
+<a href="#04-바뀐-점"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-04-dark.png"><img src="docs/readme/tab-04-light.png" alt="04 바뀐 점" width="112"></picture></a>
+<a href="#05-이용-안내"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-05-dark.png"><img src="docs/readme/tab-05-light.png" alt="05 이용 안내" width="112"></picture></a>
+</p>
+
+<p align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-chat-dark.webp"><img src="docs/readme/screen-chat-light.webp" alt="투위치 v3.8.3 화면. 왼쪽에 캐릭터들과 나눈 대화가, 오른쪽에 설정과 게임 창 미리보기가 있습니다." width="100%"></picture>
+</p>
+<p align="center"><sub>v3.8.3 화면입니다. 화면 속 게임과 대화는 보여 주려고 만든 예시입니다. GitHub의 밝은 테마 · 어두운 테마에 맞춰 바뀝니다.</sub></p>
 
 ## 다운로드
 
@@ -9,9 +37,255 @@
 
 - 가장 위에 있는 판의 `Assets` 항목에서 `twoitch-share-v`로 시작하는 ZIP 파일을 내려받아 원하는 폴더에 압축 해제합니다.
 
+이 저장소와 배포 파일에는 개인 API 키, 설정 파일, 캐릭터 카드, 프로필 사진, 스티커가 포함되어 있지 않습니다.
+
+## 01 소개 · 기능
+
+<table>
+<tr>
+<td width="50%" valign="top"><sub>화면 배치</sub><br><b>극장(도킹) 모드</b><br><br>설정 · 게임 · 대화창을 한 화면에 배치합니다. 원래 크기(기본) · 16:9 · 채우기를 전환합니다.</td>
+<td width="50%" valign="top"><sub>꾸미기</sub><br><b>채팅 3종 · 테마 2종</b><br><br>말풍선 · 비주얼노벨 · 실황 채팅과 어두운 판 · 밝은 판을 제공합니다.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><sub>음성 낭독</sub><br><b>다국어 TTS 4종</b><br><br>브라우저 내장 음성 · ElevenLabs · OpenAI 호환 · VOICEVOX를 지원합니다.</td>
+<td width="50%" valign="top"><sub>캐릭터 · 설정</sub><br><b>카드 · 로어북</b><br><br>실리태번 PNG · JSON · TXT · MD와 단독 로어북 JSON을 불러옵니다(최대 30MB).</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><sub>기록 관리</sub><br><b>대화방 · 장기 기억</b><br><br>게임별 대화방을 최대 100개까지 나누고, 오래된 대화는 자동으로 요약합니다.</td>
+<td width="50%" valign="top"><sub>실험 · 기본 꺼짐</sub><br><b>AI 대리 플레이</b><br><br>싱글 플레이 전용입니다. <kbd>F9</kbd>로 즉시 정지합니다.</td>
+</tr>
+</table>
+
+<p align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-novel-dark.webp"><img src="docs/readme/screen-novel-light.webp" alt="비주얼노벨 채팅 모습" width="405"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-live-dark.webp"><img src="docs/readme/screen-live-light.webp" alt="실황 채팅 모습" width="405"></picture>
+</p>
+<p align="center"><sub>채팅 모습 — 앞은 비주얼노벨, 뒤는 실황 채팅입니다.</sub></p>
+
+항목을 누르면 자세한 설명이 펼쳐집니다.
+
+<details>
+<summary><b>화면 배치 방법</b></summary>
+<br>
+
+- 반반 모니터 사용을 권장합니다. 게임 창을 `Win+←`로 왼쪽에, 투위치 브라우저 창을 `Win+→`로 오른쪽에 배치하면 함께 보기 편합니다.
+- 듀얼 모니터에서는 한쪽에 게임, 다른 쪽에 브라우저 창을 배치합니다.
+- 게임은 **창 모드** 또는 **테두리 없는 창 모드**로 실행해야 화면을 정상적으로 캡처할 수 있습니다. 창이 최소화되어 있으면 캡처를 건너뜁니다(독점 전체화면은 `미확인`).
+- **극장(도킹) 모드** (Windows 전용): 왼쪽 설정 · 위쪽 게임 창 · 아래쪽 넓은 대화창 구성으로 한 화면처럼 사용할 수 있습니다. 게임 창 크기는 <b>원래 크기 유지(기본, 렌더링 잘림 방지)</b>와 **16:9 확대** · **채우기** 사이에서 전환할 수 있습니다. `SetParent` 대신 앱 창 프레임 좌표에 게임 창을 겹쳐 올리는 방식이라 안전하며, 다른 앱으로 `Alt+Tab`해도 자연스럽게 뒤로 이동하고 도킹 해제나 프로그램 종료 시 원래 창 위치·크기로 자동 원복됩니다.
+
+</details>
+
+<details>
+<summary><b>테마 및 화면 꾸미기</b></summary>
+<br>
+
+- 기본 테마 2종을 제공합니다: **어두운 판**과 **밝은 판**. 예전 테마를 쓰던 설정은 가까운 쪽으로 자동 연결됩니다.
+- **테마 연동 아이콘 · 제목표시줄 · 고DPI 보정**: 테마에 맞춘 파비콘·로고·Windows 11 제목표시줄 색 동기화와 고DPI 환경 전용 앱 창 위치 자동 보정을 지원합니다.
+- 설정에서 글자 크기(`sm` · `md` · `lg` · `xl`), 줄간격(`tight` · `normal` · `relaxed`), 모서리 둥글기(`sharp` · `normal` · `round`), 채팅 간격(`compact` · `normal`)을 세부 조절할 수 있습니다.
+- **채팅 스타일 3종**: **말풍선**(`bubble`), **비주얼노벨**(`vn`), **실황 채팅**(`stream`) 중에서 선택할 수 있습니다.
+- **글꼴 선택**: 기본 6종(`system` · `malgun` · `serif` · `gungsuh` · `rounded` · `mono`)과 **PC 설치 글꼴 직접 지정**(`custom`, `GET /api/fonts`로 레지스트리 표시명 조회)을 지원합니다.
+- **자간 · 이모티콘/카오모지 · 프로필 사진**: 자간(`tight` · `normal` · `wide`)과 이모티콘/카오모지 사용 강도(`off` · `auto` · `on`)를 조절할 수 있으며, 캐릭터별·내 프로필 사진(`256x256` PNG)은 `%LOCALAPPDATA%\game-buddy\avatars\`에만 로컬 저장되어 공유 폴더에 포함되지 않습니다.
+- **화자별 이름표 색상**: 화자마다 고유 이름표 색상(최대 120명)을 지정할 수 있으며, 다크·라이트 테마 배경에 맞춰 가독성이 자동으로 보정됩니다.
+- **안심 미리보기(`preview_shield`)**: **게임 창 & 미리보기** 및 **대리 플레이 (실험)** 패널에서 화면 미리보기 썸네일을 `없음`(`none`), `어둡게`(`dim`), `흐리게`(`blur`), `숨김`(`hide`) 중에서 선택할 수 있습니다.
+- **커스텀 스티커(콘)**: 직접 올린 정지 이미지(PNG·JPG·WebP, 비율 유지 최대 `256x256`)와 움직이는 GIF·WebP를 최대 120개까지 등록하고 이름·화자·상황 태그를 붙일 수 있습니다. AI와 사용자 양쪽 모두 대화 중 스티커를 보낼 수 있으며, 파일은 `%LOCALAPPDATA%\game-buddy\stickers\`에만 로컬 저장되어 공유 폴더에 포함되지 않습니다.
+- **커스텀 CSS 적용 방법**
+  - `themes/custom.example.css`를 참고해 아래 두 경로 중 하나에 저장한 뒤 브라우저를 새로고침합니다.
+    1. `%LOCALAPPDATA%\game-buddy\custom-theme.css` (우선 적용 — 프로그램 폴더를 업데이트해도 유지됩니다)
+    2. `themes/custom.css` (프로젝트 폴더 안에 둘 때)
+
+</details>
+
+<details>
+<summary><b>캐릭터 카드 불러오기</b></summary>
+<br>
+
+- 지원 형식: PNG(V2/V3, `ccv3`·`chara`), `.json`(캐릭터 카드 및 실리태번 단독 로어북(World Info) JSON 포함), `.txt`, `.md` (최대 30MB).
+- 설정의 파일 선택/드래그 앤 드롭으로 카드를 올리면 `%LOCALAPPDATA%\game-buddy\cards\`에 저장됩니다.
+- 설정의 <b>로컬 카드 폴더(`cards_dir`)</b>에 카드가 모여 있는 폴더 경로를 직접 지정하면 목록으로 바로 불러올 수 있습니다.
+- 여러 항목이 들어 있는 카드는 체크박스로 참여할 인물과 설정만 선택할 수 있으며, 비활성(`enabled=False`) 항목은 기본으로 선택되지 않습니다.
+- 카드를 선택하지 않으면 기본 동행 친구 1명으로 동작합니다.
+
+</details>
+
+<details>
+<summary><b>내 페르소나 설정</b></summary>
+<br>
+
+- 설정에서 **`내 이름`**(최대 32자)과 **`내 설정`**(최대 4,000자)을 저장하면 채팅 말풍선의 사용자 이름과 시스템 프롬프트에 자동으로 반영됩니다.
+
+</details>
+
+<details>
+<summary><b>대화방 · 장기 기억 · 다국어 TTS (v3)</b></summary>
+<br>
+
+- **게임별 대화방 분리**: 최대 100개의 대화방을 생성하고 이름 변경·전환·삭제할 수 있습니다. 대화 내용과 요약은 `%LOCALAPPDATA%\game-buddy\sessions\`에 자동 저장되며, 앱을 다시 열어도 마지막 방을 복원합니다.
+- **장기 기억 자동 요약**: 설정한 간격(`memory_interval`, 기본 `20`)마다 최근 대화 창 밖의 이전 기록을 백그라운드에서 요약해 시스템 프롬프트에 반영합니다. 요약 문구는 직접 수정하거나 수동 요약할 수 있습니다.
+- **답장 알림음 및 고급 생성 설정**: 답장 알림음(`off` · `soft` · `pop`)과 음량(`0.0~1.0`), `temperature`(`0.0~2.0`), `top_p`(`0.0~1.0`, 비우면 미전송), `reasoning_effort`(`none` · `minimal` · `low` · `medium` · `high`, 현재 OpenAI 호환 공급자에 적용)를 설정할 수 있습니다.
+- **다국어 TTS (4종 지원)**: 브라우저 내장 음성(`browser`), **ElevenLabs**, **OpenAI 호환 TTS**, 로컬 **VOICEVOX**를 지원합니다. `tts_lang`을 `ja` · `ko` · `en`으로 설정하면 화면 대사와 함께 낭독용 `tts` 텍스트를 생성하며, 화자별 보이스 매핑(최대 120명)과 로컬 오디오 캐시(`%LOCALAPPDATA%\game-buddy\tts-cache\`, 최대 300개·150 MB LRU)를 사용합니다. 응답에서 낭독용 `tts`가 누락되거나 다른 언어로 작성되면 텍스트 전용 보정 호출 1회가 추가로 수행될 수 있습니다.
+- **공유용 ZIP 빌드**: `build-share.bat`을 실행하면 개인 키·로컬 설정·아바타·스티커·대화방·캐시를 제외한 배포용 ZIP을 `dist/`에 생성합니다.
+
+</details>
+
+<details>
+<summary><b>AI 대리 플레이 (실험 기능)</b></summary>
+<br>
+
+- **기본 비활성**: 설정에서 `pilot_enabled`를 직접 켜기 전까지는 어떠한 마우스·키보드 입력도 보내지 않으며, 관련 API 호출도 차단됩니다.
+- **싱글 플레이 전용 · 온라인 게임 사용 금지**: 싱글 플레이 스토리·비주얼노벨 게임 전용 기능입니다. 온라인 게임, 멀티플레이 게임, 안티치트 보호가 적용된 게임에서는 사용하지 마십시오.
+- **실제 화면 표시 필수**: Windows 전용 기능이며, 실제 게임 창이 화면에 보이고 최소화되지 않은 상태에서만 클릭·키 입력이 가능합니다. LLM에 전달하는 스크린샷 사본에만 선택적으로 옅은 `10x10` 정규화 좌표 격자(`0.1~0.9`)를 겹쳐 정확도를 높입니다.
+- **안전 차단 및 제한 입력**: 웹 브라우저, 탐색기, 터미널, 시스템 관리 도구, 투위치 자체 창은 자동으로 차단됩니다. 허용 입력은 클라이언트 영역 내부(`0.01~0.99`) 좌·우클릭, 더블클릭, 마우스 휠 스크롤과 단일 키 7종(`space`, `enter`, `escape`, `up`, `down`, `left`, `right`)뿐이며, 조합키나 임의 문자 입력은 지원하지 않습니다.
+- **즉시 정지 및 자동 확인**: 자동 진행 중에도 **`F9`** 단축키를 누르거나 마우스 이동 정지 옵션을 켠 상태에서 마우스를 움직이면 즉시 정지됩니다. 중요 선택지나 종료·삭제·덮어쓰기·처음부터(새 게임)·초기화·결제 등 위험 키워드가 포함된 동작은 실행하지 않고 자동으로 멈춘 뒤 사용자 확인을 요청합니다.
+- **대사 넘기기 및 안심 미리보기**: 대사 넘기기(`advance`)는 AI API 호출 없이 클릭(`0.5, 0.78`) 또는 `Space` 키를 1회 실행합니다. 무서운 장면이 부담스러울 때는 **게임 창 & 미리보기** 및 **대리 플레이 (실험)** 패널의 <b>안심 미리보기(`preview_shield`)</b>를 함께 사용할 수 있습니다.
+
+</details>
+
+<details>
+<summary><b>전역 단축키</b></summary>
+<br>
+
+- **`F8`**: 현재 화면을 즉시 캡처해 반응을 받습니다(감시 중일 때만 동작합니다).
+- **`F9`**: 자동 감시를 일시정지하거나 다시 시작합니다(대리 플레이 자동 진행 중에는 즉시 중지됩니다).
+- 다른 프로그램이 단축키를 이미 사용 중이어도 앱은 정상 실행되며, 브라우저 화면 버튼으로 동일하게 조작할 수 있습니다.
+
+</details>
+
+<details>
+<summary><b>비용 절약 기본값</b></summary>
+<br>
+
+- **안정화 대기(`stability_sec`)**: 기본 `1.2초` — 화면 전환이 멈춘 뒤에만 전송합니다.
+- **쿨다운(`cooldown_sec`)**: 기본 `20초` — 자동 호출 사이의 최소 간격을 둡니다.
+- **변화량 임계값(`threshold`) & 단색 화면 건너뛰기(`skip_flat`)**: 기본 `4.5` / 켜짐 — 작은 변화나 로딩·암전 화면을 건너뜁니다. 화면 아래쪽 대사창 자리는 더 민감하게 보고, 최근에 보낸 화면으로 돌아온 것은 건너뜁니다.
+- **호출 상한(`max_calls`)**: 기본 `60회` — 자동 반응 · 채팅 · `F8` · 다시 말하기를 합친 횟수를 제한합니다. 장기 기억 요약과 TTS 보정 호출은 세지 않습니다.
+- **최대 출력 토큰(`max_tokens`)**: 기본 `4096`(상한 `32768`) — 사고(추론) 모델은 내부 생각 토큰까지 포함되므로 `2048~4096` 이상을 권장합니다.
+- **요약 모드(`prompt_mode`)**: 기본 `compact` — 긴 캐릭터 카드의 핵심 부분만 압축해 전송합니다.
+- **이미지 최신 턴만 전송**: 과거 대화 기록(`max_history`, 기본 `10`)은 텍스트만 전송하고 최신 1장만 이미지(기본 최대 폭 `960px`, JPEG 품질 `76`)로 첨부합니다.
+
+</details>
+
+## 02 설치 · 시작
+
+| 순서 | 할 일 | 설명 |
+|:---:|---|---|
+| **STEP&nbsp;01** | ZIP 압축 해제 | 받은 ZIP을 원하는 폴더에 풉니다. 한글이나 공백이 들어 있는 폴더 경로에서도 그대로 실행됩니다. |
+| **STEP&nbsp;02** | **`install-deps.bat`** 더블클릭 | 필수 패키지 3개(`mss`, `Pillow`, `requests`)를 자동으로 설치합니다. 먼저 [Python 3.10 이상](https://www.python.org/downloads/)이 있어야 합니다. |
+| **STEP&nbsp;03** | **`run.bat`** 더블클릭 | 로컬 서버가 켜지고 주소창 없는 전용 앱 창이 열립니다. |
+| **STEP&nbsp;04** | 키 · 창 선택 후 시작 | AI 키와 게임 창(필요하면 카드)을 고르고 `감시 시작`을 누릅니다. |
+
+<details>
+<summary><b>3단계 빠른 설치 — 옵션까지 자세히</b></summary>
+<br>
+
+1. **Python 3.10 이상 설치**
+   - Windows용 Python 3.10 이상을 설치합니다(설치 첫 화면에서 `Add python.exe to PATH` 체크를 권장합니다).
+   - 한글이나 공백이 들어 있는 폴더 경로에서도 그대로 실행됩니다.
+2. **필수 패키지 설치**
+   - `install-deps.bat`을 더블클릭하면 `requirements.txt`의 필수 패키지 3개(`mss`, `Pillow`, `requests`)를 자동으로 설치합니다.
+   - `numpy`는 선택 사항입니다(화면 비교 속도를 높여 주며, 없어도 `Pillow`로 자동 동작합니다).
+   - `Node.js`도 선택 사항입니다(`Vertex (서비스 계정)` 직접 서명 모드에서만 필요합니다).
+3. **실행**
+   - `run.bat`을 더블클릭하면 로컬 서버가 실행되고 기본으로 <b>주소창 없는 전용 앱 창(화면 오른쪽 절반)</b>으로 열립니다(`http://127.0.0.1:18770`, 사용 중이면 `18790`까지 자동 탐색).
+   - Edge·Chrome·Brave가 없거나 `start.py --tab`(또는 `run.bat --tab`)으로 실행하면 기본 브라우저 일반 탭으로 열립니다.
+   - 브라우저 창을 자동으로 열지 않으려면 `run.bat --no-browser`를 실행합니다.
+   - 종료할 때는 설정의 **보기** 탭에서 `투위치 종료`를 누릅니다(콘솔 창에서 `Ctrl+C`를 눌러도 됩니다). 앱 창만 닫으면 약 15초 뒤 감시가 멈추고 서버는 켜져 있습니다.
+
+</details>
+
+<details>
+<summary><b>API 연결 (3종 지원)</b></summary>
+<br>
+
+- **OpenAI 호환**: OpenAI, OpenRouter, Gemini OpenAI 호환 주소 등 `/chat/completions` 규격 서버를 지원합니다.
+- **Gemini 공식**: AI Studio, Vertex AI Express, 커스텀 `http://`·`https://` 중계 주소를 모두 지원합니다. 요청 본문은 camelCase(`systemInstruction`, `inlineData`, `mimeType`)로 전송하며, API 키는 URL 쿼리가 아니라 `x-goog-api-key` 헤더로만 전달합니다.
+- **Cloudflare Workers 중계서버 연결법**:
+  - 중계서버가 OpenAI 호환 또는 Gemini 규격을 제공하면, 중계 URL과 중계 비밀번호/키를 **`OpenAI 호환`** 또는 **`Gemini 공식`** 탭에 그대로 입력합니다(이 경우 `Node.js`가 필요하지 않습니다).
+  - Vertex 서비스 계정 토큰(`Bearer`)을 직접 발급해 중계서버로 보내야 한다면 **`Vertex (서비스 계정)`** 탭의 커스텀 주소 칸에 중계 URL을 입력하고, 중계서버에 추가 인증 키가 있으면 선택 중계 키 칸에 입력합니다(`x-goog-api-key` 헤더로 전달됩니다).
+- **Vertex (서비스 계정)**:
+  - 서비스 계정 `.json` 파일을 불러오면 OAuth2 JWT(`RS256`)를 직접 서명해 액세스 토큰을 발급합니다.
+  - 이 직접 서명 모드만 **Node.js(`node`)** 설치가 필요합니다. `node`가 없으면 안내 메시지와 함께 중단되며, 다른 두 탭은 `Node.js` 없이 동작합니다.
+- **모델 선택**: 3개 탭마다 최신 추천 칩(GPT-6 · Gemini 4/3 등)과 **`목록 불러오기`**(과금 없는 `/models` 메타데이터 조회, 검색·스크롤 리스트박스, `[이미지]` 지원 표시), 직접 입력을 모두 지원합니다. `GPT-5` · `GPT-6` · `o1`~`o9` 계열은 `max_completion_tokens` 전송과 `temperature` · `top_p` 생략으로 자동 호환됩니다.
+- **API 연결 프로필 다중 저장**: 제공자·주소별로 최대 30개까지 키·서비스 계정을 Windows DPAPI로 암호화해 저장하며, `저장` · `새 이름으로` · `삭제` 및 1클릭 전환으로 간편하게 전환할 수 있습니다.
+- **일시 한도·혼잡 자동 재시도**: `HTTP 429` · `503` 응답을 받으면 자동으로 최대 2회 재시도합니다(기본 `2초 → 4초`, `Retry-After` 반영·최대 8초). 다중 계정 로테이션 중계서버 환경에 적합합니다.
+
+</details>
+
+## 03 보안 · FAQ
+
+> **화면은 외부로 나갑니다**: 감시하는 동안 고른 창의 화면을 연결한 AI 서비스로 보냅니다. 화면에 보이는 그대로 찍으므로 게임 위에 겹친 다른 창과 알림도 함께 나갈 수 있습니다. 감시를 중지하거나 일시정지하면 보내지 않습니다.
+
+<details>
+<summary><b>보안 및 개인정보 — 나머지 항목</b></summary>
+<br>
+
+- 서버는 내 PC(`127.0.0.1`)에만 열리며, `POST` 요청은 같은 로컬 출처(`Origin`)만 허용합니다.
+- API 키, Vertex 서비스 계정 JSON, 선택 중계 키, TTS API 키(ElevenLabs · OpenAI TTS)는 모두 <b>Windows DPAPI(`CryptProtectData`)</b>로 암호화해 `%LOCALAPPDATA%\game-buddy\config.json`에 저장합니다. 평문 키는 디스크에 남지 않습니다.
+- 설정 조회 응답(`/api/config`), 오류 메시지, 대화 기록 파일에서도 키·프라이빗 키·액세스 토큰을 제거하고 짧은 힌트만 표시합니다.
+- Vertex RS256 서명 시 프라이빗 키는 임시 파일이나 명령줄 인자가 아니라 `Node.js`의 표준 입력(`stdin`)으로만 전달하며, 발급된 액세스 토큰은 메모리에만 캐시합니다.
+- 카드 폴더 조회 시 `secrets.json`, 상위 경로 탈출(`..`), 심볼릭 링크는 차단합니다.
+- 대화방 내용은 `sessions\`에 자동 저장됩니다. 400개를 넘은 옛 대화는 `sessions\archive\`에, 비우거나 지운 대화는 `sessions\trash\`에 최근 50개까지 남습니다. 완전히 지우려면 이 폴더의 파일을 직접 삭제합니다.
+- 마크다운 대화 기록은 저장 버튼을 눌렀을 때만 `%LOCALAPPDATA%\game-buddy\logs\` 폴더에 저장됩니다.
+
+</details>
+
+### 자주 묻는 것
+
+<details>
+<summary><b>게임 화면이 잡히지 않습니다</b></summary>
+<br>
+
+게임을 **창 모드** 또는 **테두리 없는 창 모드**로 실행합니다. 창이 최소화되어 있으면 캡처를 건너뜁니다. 독점 전체화면은 `미확인`입니다.
+
+</details>
+
+<details>
+<summary><b>극장 모드에서 창 위치가 어긋납니다</b></summary>
+<br>
+
+모니터 배율이나 크기 때문에 어긋나면 오른쪽 위 `다시 맞추기`나 재시도를 누릅니다.
+
+</details>
+
+<details>
+<summary><b>단축키가 듣지 않습니다</b></summary>
+<br>
+
+다른 프로그램이 `F8` · `F9`를 이미 쓰고 있을 수 있습니다. 앱은 정상 실행되며, 브라우저 화면 버튼으로 동일하게 조작할 수 있습니다.
+
+</details>
+
+<details>
+<summary><b>요금이 나옵니까</b></summary>
+<br>
+
+투위치는 개인이 만들어 무료로 배포합니다. AI API 호출 요금은 본인 키와 요금제를 따릅니다. 횟수를 줄이는 방법은 위 `비용 절약 기본값`에 있습니다.
+
+</details>
+
+<details>
+<summary><b>끄려면 어떻게 합니까</b></summary>
+<br>
+
+설정의 **보기** 탭에서 `투위치 종료`를 누릅니다. 앱 창만 닫으면 약 15초 뒤 감시가 멈추고 서버는 켜져 있습니다.
+
+</details>
+
+### 미확인 항목
+
+- 실제 외부 AI API(OpenAI, Gemini, Vertex AI) 및 Cloudflare Workers 중계서버와의 실통신은 `미확인`입니다(오프라인 모의 테스트만 수행했습니다).
+- 다른 PC에서의 Python 신규 설치 및 `install-deps.bat` 실행 흐름은 `미확인`입니다.
+- 독점 전체화면(Exclusive Fullscreen) 게임의 캡처 동작은 `미확인`입니다.
+- Windows 10 미만 환경에서의 동작은 `미확인`입니다.
+
+## 04 바뀐 점
+
 ### v3.8.3 변경 사항
 
 - **말이 써지는 모습**: 중계 서버나 로컬 서버의 모델이 대사 앞의 이름표(`text`)를 빠뜨리면, 말이 다 온 뒤에야 한꺼번에 나타나던 문제를 고쳤습니다. 이제 다른 답처럼 오는 대로 화면에 써집니다.
+
+<details>
+<summary><b>이전 판 — v3.8.2부터 v3.1.2까지</b></summary>
+<br>
 
 ### v3.8.2 변경 사항
 
@@ -158,123 +432,14 @@
 - 고DPI(4K 150% 등) 작업표시줄·제목표시줄 아이콘을 `512×512` 마스터 기반 7종 멀티사이즈 ICO(`16~256px`)와 `WM_SETICON`으로 선명하게 개선했습니다.
 - Edge/Chrome 앱 창(`--app=`) 제목표시줄이 Windows 밝은 모드로 고정되지 않도록 실행 직전 전용 프로필(`app-profile\Default\Preferences`)의 `browser.theme`를 테마에 맞춰 안전하게 동기화합니다(테마 변경 후 제목표시줄 색은 창을 다시 열면 반영됩니다).
 
-## 3단계 빠른 설치
+</details>
 
-1. **Python 3.10 이상 설치**
-   - Windows용 Python 3.10 이상을 설치합니다(설치 첫 화면에서 `Add python.exe to PATH` 체크를 권장합니다).
-   - 한글이나 공백이 들어 있는 폴더 경로에서도 그대로 실행됩니다.
-2. **필수 패키지 설치**
-   - `install-deps.bat`을 더블클릭하면 `requirements.txt`의 필수 패키지 3개(`mss`, `Pillow`, `requests`)를 자동으로 설치합니다.
-   - `numpy`는 선택 사항입니다(화면 비교 속도를 높여 주며, 없어도 `Pillow`로 자동 동작합니다).
-   - `Node.js`도 선택 사항입니다(`Vertex (서비스 계정)` 직접 서명 모드에서만 필요합니다).
-3. **실행**
-   - `run.bat`을 더블클릭하면 로컬 서버가 실행되고 기본으로 **주소창 없는 전용 앱 창(화면 오른쪽 절반)**으로 열립니다(`http://127.0.0.1:18770`, 사용 중이면 `18790`까지 자동 탐색).
-   - Edge·Chrome·Brave가 없거나 `start.py --tab`(또는 `run.bat --tab`)으로 실행하면 기본 브라우저 일반 탭으로 열립니다.
-   - 브라우저 창을 자동으로 열지 않으려면 `run.bat --no-browser`를 실행합니다.
-   - 종료할 때는 설정의 **보기** 탭에서 `투위치 종료`를 누릅니다(콘솔 창에서 `Ctrl+C`를 눌러도 됩니다). 앱 창만 닫으면 약 15초 뒤 감시가 멈추고 서버는 켜져 있습니다.
+## 05 이용 안내
 
-## 화면 배치 방법
+> **깡통 안에서만 써 줘! 깡통 안에서는 수정 · 공유 자유, 언급해 주면 나깡이 기뻐함!**
 
-- 반반 모니터 사용을 권장합니다. 게임 창을 `Win+←`로 왼쪽에, 투위치 브라우저 창을 `Win+→`로 오른쪽에 배치하면 함께 보기 편합니다.
-- 듀얼 모니터에서는 한쪽에 게임, 다른 쪽에 브라우저 창을 배치합니다.
-- 게임은 **창 모드** 또는 **테두리 없는 창 모드**로 실행해야 화면을 정상적으로 캡처할 수 있습니다. 창이 최소화되어 있으면 캡처를 건너뜁니다(독점 전체화면은 `미확인`).
-- **극장(도킹) 모드** (Windows 전용): 왼쪽 설정 · 위쪽 게임 창 · 아래쪽 넓은 대화창 구성으로 한 화면처럼 사용할 수 있습니다. 게임 창 크기는 **원래 크기 유지(기본, 렌더링 잘림 방지)**와 **16:9 확대** · **채우기** 사이에서 전환할 수 있습니다. `SetParent` 대신 앱 창 프레임 좌표에 게임 창을 겹쳐 올리는 방식이라 안전하며, 다른 앱으로 `Alt+Tab`해도 자연스럽게 뒤로 이동하고 도킹 해제나 프로그램 종료 시 원래 창 위치·크기로 자동 원복됩니다.
+자세한 조건은 [LICENSE](LICENSE)에 있습니다.
 
-## 테마 및 화면 꾸미기
-
-- 기본 테마 2종을 제공합니다: **어두운 판**과 **밝은 판**. 예전 테마를 쓰던 설정은 가까운 쪽으로 자동 연결됩니다.
-- **테마 연동 아이콘 · 제목표시줄 · 고DPI 보정**: 테마에 맞춘 파비콘·로고·Windows 11 제목표시줄 색 동기화와 고DPI 환경 전용 앱 창 위치 자동 보정을 지원합니다.
-- 설정에서 글자 크기(`sm` · `md` · `lg` · `xl`), 줄간격(`tight` · `normal` · `relaxed`), 모서리 둥글기(`sharp` · `normal` · `round`), 채팅 간격(`compact` · `normal`)을 세부 조절할 수 있습니다.
-- **채팅 스타일 3종**: **말풍선**(`bubble`), **비주얼노벨**(`vn`), **실황 채팅**(`stream`) 중에서 선택할 수 있습니다.
-- **글꼴 선택**: 기본 6종(`system` · `malgun` · `serif` · `gungsuh` · `rounded` · `mono`)과 **PC 설치 글꼴 직접 지정**(`custom`, `GET /api/fonts`로 레지스트리 표시명 조회)을 지원합니다.
-- **자간 · 이모티콘/카오모지 · 프로필 사진**: 자간(`tight` · `normal` · `wide`)과 이모티콘/카오모지 사용 강도(`off` · `auto` · `on`)를 조절할 수 있으며, 캐릭터별·내 프로필 사진(`256x256` PNG)은 `%LOCALAPPDATA%\game-buddy\avatars\`에만 로컬 저장되어 공유 폴더에 포함되지 않습니다.
-- **화자별 이름표 색상**: 화자마다 고유 이름표 색상(최대 120명)을 지정할 수 있으며, 다크·라이트 테마 배경에 맞춰 가독성이 자동으로 보정됩니다.
-- **안심 미리보기(`preview_shield`)**: **게임 창 & 미리보기** 및 **대리 플레이 (실험)** 패널에서 화면 미리보기 썸네일을 `없음`(`none`), `어둡게`(`dim`), `흐리게`(`blur`), `숨김`(`hide`) 중에서 선택할 수 있습니다.
-- **커스텀 스티커(콘)**: 직접 올린 정지 이미지(PNG·JPG·WebP, 비율 유지 최대 `256x256`)와 움직이는 GIF·WebP를 최대 120개까지 등록하고 이름·화자·상황 태그를 붙일 수 있습니다. AI와 사용자 양쪽 모두 대화 중 스티커를 보낼 수 있으며, 파일은 `%LOCALAPPDATA%\game-buddy\stickers\`에만 로컬 저장되어 공유 폴더에 포함되지 않습니다.
-- **커스텀 CSS 적용 방법**
-  - `themes/custom.example.css`를 참고해 아래 두 경로 중 하나에 저장한 뒤 브라우저를 새로고침합니다.
-    1. `%LOCALAPPDATA%\game-buddy\custom-theme.css` (우선 적용 — 프로그램 폴더를 업데이트해도 유지됩니다)
-    2. `themes/custom.css` (프로젝트 폴더 안에 둘 때)
-
-## API 연결 (3종 지원)
-
-- **OpenAI 호환**: OpenAI, OpenRouter, Gemini OpenAI 호환 주소 등 `/chat/completions` 규격 서버를 지원합니다.
-- **Gemini 공식**: AI Studio, Vertex AI Express, 커스텀 `http://`·`https://` 중계 주소를 모두 지원합니다. 요청 본문은 camelCase(`systemInstruction`, `inlineData`, `mimeType`)로 전송하며, API 키는 URL 쿼리가 아니라 `x-goog-api-key` 헤더로만 전달합니다.
-- **Cloudflare Workers 중계서버 연결법**:
-  - 중계서버가 OpenAI 호환 또는 Gemini 규격을 제공하면, 중계 URL과 중계 비밀번호/키를 **`OpenAI 호환`** 또는 **`Gemini 공식`** 탭에 그대로 입력합니다(이 경우 `Node.js`가 필요하지 않습니다).
-  - Vertex 서비스 계정 토큰(`Bearer`)을 직접 발급해 중계서버로 보내야 한다면 **`Vertex (서비스 계정)`** 탭의 커스텀 주소 칸에 중계 URL을 입력하고, 중계서버에 추가 인증 키가 있으면 선택 중계 키 칸에 입력합니다(`x-goog-api-key` 헤더로 전달됩니다).
-- **Vertex (서비스 계정)**:
-  - 서비스 계정 `.json` 파일을 불러오면 OAuth2 JWT(`RS256`)를 직접 서명해 액세스 토큰을 발급합니다.
-  - 이 직접 서명 모드만 **Node.js(`node`)** 설치가 필요합니다. `node`가 없으면 안내 메시지와 함께 중단되며, 다른 두 탭은 `Node.js` 없이 동작합니다.
-- **모델 선택**: 3개 탭마다 최신 추천 칩(GPT-6 · Gemini 4/3 등)과 **`목록 불러오기`**(과금 없는 `/models` 메타데이터 조회, 검색·스크롤 리스트박스, `[이미지]` 지원 표시), 직접 입력을 모두 지원합니다. `GPT-5` · `GPT-6` · `o1`~`o9` 계열은 `max_completion_tokens` 전송과 `temperature` · `top_p` 생략으로 자동 호환됩니다.
-- **API 연결 프로필 다중 저장**: 제공자·주소별로 최대 30개까지 키·서비스 계정을 Windows DPAPI로 암호화해 저장하며, `저장` · `새 이름으로` · `삭제` 및 1클릭 전환으로 간편하게 전환할 수 있습니다.
-- **일시 한도·혼잡 자동 재시도**: `HTTP 429` · `503` 응답을 받으면 자동으로 최대 2회 재시도합니다(기본 `2초 → 4초`, `Retry-After` 반영·최대 8초). 다중 계정 로테이션 중계서버 환경에 적합합니다.
-
-## 캐릭터 카드 불러오기
-
-- 지원 형식: PNG(V2/V3, `ccv3`·`chara`), `.json`(캐릭터 카드 및 실리태번 단독 로어북(World Info) JSON 포함), `.txt`, `.md` (최대 30MB).
-- 설정의 파일 선택/드래그 앤 드롭으로 카드를 올리면 `%LOCALAPPDATA%\game-buddy\cards\`에 저장됩니다.
-- 설정의 **로컬 카드 폴더(`cards_dir`)**에 카드가 모여 있는 폴더 경로를 직접 지정하면 목록으로 바로 불러올 수 있습니다.
-- 여러 항목이 들어 있는 카드는 체크박스로 참여할 인물과 설정만 선택할 수 있으며, 비활성(`enabled=False`) 항목은 기본으로 선택되지 않습니다.
-- 카드를 선택하지 않으면 기본 동행 친구 1명으로 동작합니다.
-
-## 내 페르소나 설정
-
-- 설정에서 **`내 이름`**(최대 32자)과 **`내 설정`**(최대 4,000자)을 저장하면 채팅 말풍선의 사용자 이름과 시스템 프롬프트에 자동으로 반영됩니다.
-
-## 대화방 · 장기 기억 · 다국어 TTS (v3)
-
-- **게임별 대화방 분리**: 최대 100개의 대화방을 생성하고 이름 변경·전환·삭제할 수 있습니다. 대화 내용과 요약은 `%LOCALAPPDATA%\game-buddy\sessions\`에 자동 저장되며, 앱을 다시 열어도 마지막 방을 복원합니다.
-- **장기 기억 자동 요약**: 설정한 간격(`memory_interval`, 기본 `20`)마다 최근 대화 창 밖의 이전 기록을 백그라운드에서 요약해 시스템 프롬프트에 반영합니다. 요약 문구는 직접 수정하거나 수동 요약할 수 있습니다.
-- **답장 알림음 및 고급 생성 설정**: 답장 알림음(`off` · `soft` · `pop`)과 음량(`0.0~1.0`), `temperature`(`0.0~2.0`), `top_p`(`0.0~1.0`, 비우면 미전송), `reasoning_effort`(`none` · `minimal` · `low` · `medium` · `high`, 현재 OpenAI 호환 공급자에 적용)를 설정할 수 있습니다.
-- **다국어 TTS (4종 지원)**: 브라우저 내장 음성(`browser`), **ElevenLabs**, **OpenAI 호환 TTS**, 로컬 **VOICEVOX**를 지원합니다. `tts_lang`을 `ja` · `ko` · `en`으로 설정하면 화면 대사와 함께 낭독용 `tts` 텍스트를 생성하며, 화자별 보이스 매핑(최대 120명)과 로컬 오디오 캐시(`%LOCALAPPDATA%\game-buddy\tts-cache\`, 최대 300개·150 MB LRU)를 사용합니다. 응답에서 낭독용 `tts`가 누락되거나 다른 언어로 작성되면 텍스트 전용 보정 호출 1회가 추가로 수행될 수 있습니다.
-- **공유용 ZIP 빌드**: `build-share.bat`을 실행하면 개인 키·로컬 설정·아바타·스티커·대화방·캐시를 제외한 배포용 ZIP을 `dist/`에 생성합니다.
-
-## AI 대리 플레이 (실험 기능)
-
-- **기본 비활성**: 설정에서 `pilot_enabled`를 직접 켜기 전까지는 어떠한 마우스·키보드 입력도 보내지 않으며, 관련 API 호출도 차단됩니다.
-- **싱글 플레이 전용 · 온라인 게임 사용 금지**: 싱글 플레이 스토리·비주얼노벨 게임 전용 기능입니다. 온라인 게임, 멀티플레이 게임, 안티치트 보호가 적용된 게임에서는 사용하지 마십시오.
-- **실제 화면 표시 필수**: Windows 전용 기능이며, 실제 게임 창이 화면에 보이고 최소화되지 않은 상태에서만 클릭·키 입력이 가능합니다. LLM에 전달하는 스크린샷 사본에만 선택적으로 옅은 `10x10` 정규화 좌표 격자(`0.1~0.9`)를 겹쳐 정확도를 높입니다.
-- **안전 차단 및 제한 입력**: 웹 브라우저, 탐색기, 터미널, 시스템 관리 도구, 투위치 자체 창은 자동으로 차단됩니다. 허용 입력은 클라이언트 영역 내부(`0.01~0.99`) 좌·우클릭, 더블클릭, 마우스 휠 스크롤과 단일 키 7종(`space`, `enter`, `escape`, `up`, `down`, `left`, `right`)뿐이며, 조합키나 임의 문자 입력은 지원하지 않습니다.
-- **즉시 정지 및 자동 확인**: 자동 진행 중에도 **`F9`** 단축키를 누르거나 마우스 이동 정지 옵션을 켠 상태에서 마우스를 움직이면 즉시 정지됩니다. 중요 선택지나 종료·삭제·덮어쓰기·처음부터(새 게임)·초기화·결제 등 위험 키워드가 포함된 동작은 실행하지 않고 자동으로 멈춘 뒤 사용자 확인을 요청합니다.
-- **대사 넘기기 및 안심 미리보기**: 대사 넘기기(`advance`)는 AI API 호출 없이 클릭(`0.5, 0.78`) 또는 `Space` 키를 1회 실행합니다. 무서운 장면이 부담스러울 때는 **게임 창 & 미리보기** 및 **대리 플레이 (실험)** 패널의 **안심 미리보기(`preview_shield`)**를 함께 사용할 수 있습니다.
-
-## 전역 단축키
-
-- **`F8`**: 현재 화면을 즉시 캡처해 반응을 받습니다(감시 중일 때만 동작합니다).
-- **`F9`**: 자동 감시를 일시정지하거나 다시 시작합니다(대리 플레이 자동 진행 중에는 즉시 중지됩니다).
-- 다른 프로그램이 단축키를 이미 사용 중이어도 앱은 정상 실행되며, 브라우저 화면 버튼으로 동일하게 조작할 수 있습니다.
-
-## 보안 및 개인정보
-
-- **화면은 외부로 나갑니다**: 감시하는 동안 고른 창의 화면을 연결한 AI 서비스로 보냅니다. 화면에 보이는 그대로 찍으므로 게임 위에 겹친 다른 창과 알림도 함께 나갈 수 있습니다. 감시를 중지하거나 일시정지하면 보내지 않습니다.
-- 서버는 내 PC(`127.0.0.1`)에만 열리며, `POST` 요청은 같은 로컬 출처(`Origin`)만 허용합니다.
-- API 키, Vertex 서비스 계정 JSON, 선택 중계 키, TTS API 키(ElevenLabs · OpenAI TTS)는 모두 **Windows DPAPI(`CryptProtectData`)**로 암호화해 `%LOCALAPPDATA%\game-buddy\config.json`에 저장합니다. 평문 키는 디스크에 남지 않습니다.
-- 설정 조회 응답(`/api/config`), 오류 메시지, 대화 기록 파일에서도 키·프라이빗 키·액세스 토큰을 제거하고 짧은 힌트만 표시합니다.
-- Vertex RS256 서명 시 프라이빗 키는 임시 파일이나 명령줄 인자가 아니라 `Node.js`의 표준 입력(`stdin`)으로만 전달하며, 발급된 액세스 토큰은 메모리에만 캐시합니다.
-- 카드 폴더 조회 시 `secrets.json`, 상위 경로 탈출(`..`), 심볼릭 링크는 차단합니다.
-- 대화방 내용은 `sessions\`에 자동 저장됩니다. 400개를 넘은 옛 대화는 `sessions\archive\`에, 비우거나 지운 대화는 `sessions\trash\`에 최근 50개까지 남습니다. 완전히 지우려면 이 폴더의 파일을 직접 삭제합니다.
-- 마크다운 대화 기록은 저장 버튼을 눌렀을 때만 `%LOCALAPPDATA%\game-buddy\logs\` 폴더에 저장됩니다.
-
-## 비용 절약 기본값
-
-- **안정화 대기(`stability_sec`)**: 기본 `1.2초` — 화면 전환이 멈춘 뒤에만 전송합니다.
-- **쿨다운(`cooldown_sec`)**: 기본 `20초` — 자동 호출 사이의 최소 간격을 둡니다.
-- **변화량 임계값(`threshold`) & 단색 화면 건너뛰기(`skip_flat`)**: 기본 `4.5` / 켜짐 — 작은 변화나 로딩·암전 화면을 건너뜁니다. 화면 아래쪽 대사창 자리는 더 민감하게 보고, 최근에 보낸 화면으로 돌아온 것은 건너뜁니다.
-- **호출 상한(`max_calls`)**: 기본 `60회` — 자동 반응 · 채팅 · `F8` · 다시 말하기를 합친 횟수를 제한합니다. 장기 기억 요약과 TTS 보정 호출은 세지 않습니다.
-- **최대 출력 토큰(`max_tokens`)**: 기본 `4096`(상한 `32768`) — 사고(추론) 모델은 내부 생각 토큰까지 포함되므로 `2048~4096` 이상을 권장합니다.
-- **요약 모드(`prompt_mode`)**: 기본 `compact` — 긴 캐릭터 카드의 핵심 부분만 압축해 전송합니다.
-- **이미지 최신 턴만 전송**: 과거 대화 기록(`max_history`, 기본 `10`)은 텍스트만 전송하고 최신 1장만 이미지(기본 최대 폭 `960px`, JPEG 품질 `76`)로 첨부합니다.
-
-## 미확인 항목
-
-- 실제 외부 AI API(OpenAI, Gemini, Vertex AI) 및 Cloudflare Workers 중계서버와의 실통신은 `미확인`입니다(오프라인 모의 테스트만 수행했습니다).
-- 다른 PC에서의 Python 신규 설치 및 `install-deps.bat` 실행 흐름은 `미확인`입니다.
-- 독점 전체화면(Exclusive Fullscreen) 게임의 캡처 동작은 `미확인`입니다.
-- Windows 10 미만 환경에서의 동작은 `미확인`입니다.
-
-## 라이선스
-
-깡통 안에서만 써 줘! 깡통 안에서는 수정 · 공유 자유, 언급해 주면 나깡이 기뻐함! 자세한 조건은 [LICENSE](LICENSE)에 있습니다.
+## 글꼴 표시
 
 화면 글꼴 **Freesentation**은 SIL Open Font License 1.1을 따르며, `web/style.css`에 필요한 글자만 넣어 함께 배포합니다. 라이선스 전문은 [licenses/Freesentation-OFL.txt](licenses/Freesentation-OFL.txt)에 있고, 글꼴 공식 저장소([Freesentation/freesentation](https://github.com/Freesentation/freesentation))의 `OFL license.txt`를 그대로 옮겼습니다.
