@@ -470,8 +470,8 @@ details[open] > .sub-summary::after {
 }
 
 .pilot-target-dot.is-pending {
-  border: 2.5px solid var(--lemon);
-  background: var(--lemon-soft);
+  border: 2.5px solid var(--tw-main-icon);
+  background: var(--tw-sel);
   outline: 2px solid color-mix(in srgb, var(--tw-knob) 72%, transparent);
   animation: dotPulse 1.2s ease-in-out infinite;
 }
@@ -645,8 +645,8 @@ details[open] > .sub-summary::after {
 .entry-trunc-badge {
   padding: 0 var(--ds-space-sm);
   border-radius: var(--tw-r-point);
-  background: var(--lemon-soft);
-  color: var(--lemon-ink);
+  background: var(--tw-sel);
+  color: var(--tw-main-text);
   font-size: var(--ds-text-tiny);
   line-height: 20px;
 }

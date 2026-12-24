@@ -454,7 +454,7 @@ input[type="number"].control {
 
 .hint.is-warn,
 .is-warn {
-  color: var(--lemon-ink);
+  color: var(--tw-main-text);
 }
 
 .hint.is-ok,
@@ -747,7 +747,7 @@ input[type="checkbox"]:disabled {
 }
 
 .inline-result.is-warn {
-  color: var(--lemon-ink);
+  color: var(--tw-main-text);
 }
 
 .dropzone {
