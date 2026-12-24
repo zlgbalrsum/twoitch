@@ -51,6 +51,7 @@
   const SETTINGS_TABS = ["watch", "link", "cast", "voice", "look", "auto"];
   const VALID_FONT_SIZES = new Set(["sm", "md", "lg", "xl"]);
   const VALID_DENSITIES = new Set(["compact", "normal"]);
+  const VALID_ICON_MOTIONS = new Set(["off", "soft", "rich"]);
   const VALID_CHAT_STYLES = new Set(["bubble", "vn", "stream"]);
   const VALID_FONT_FAMILIES = new Set(["system", "malgun", "serif", "gungsuh", "rounded", "mono", "custom"]);
   const VALID_LINE_HEIGHTS = new Set(["tight", "normal", "relaxed"]);
@@ -132,6 +133,7 @@
     theme: "gb_theme",
     fontSize: "gb_font_size",
     density: "gb_density",
+    iconMotion: "gb_icon_motion",
     chatStyle: "gb_chat_style",
     fontFamily: "gb_font_family",
     customFont: "gb_custom_font",
@@ -550,6 +552,7 @@
     wasDesktop: window.innerWidth >= 980,
     fontSize: "md",
     chatDensity: "normal",
+    iconMotion: "rich",
     chatStyle: "bubble",
     fontFamily: "system",
     customFont: "",
@@ -808,9 +811,10 @@
     const isWarn = level === "warn" || level === "warning";
     const item = document.createElement("div");
     item.className = "toast";
-    if (level === "ok" || level === "success") item.classList.add("is-ok");
-    else if (isErr) item.classList.add("is-err");
-    else if (isWarn) item.classList.add("is-warn");
+    const isOk = level === "ok" || level === "success";
+    if (isErr) item.classList.add("is-err");
+    item.dataset.icon = isOk ? "ok" : isErr ? "alert" : isWarn ? "warn" : "info";
+    item.dataset.iconEnter = "1"; // 뜰 때 한 번 움직여요
     item.textContent = text;
     item.title = "클릭하여 닫기";
     let dismissed = false;
@@ -1486,6 +1490,10 @@
     if (rawDensity !== undefined && VALID_DENSITIES.has(String(rawDensity))) {
       state.chatDensity = String(rawDensity);
     }
+    const rawIconMotion = prefs.icon_motion !== undefined ? prefs.icon_motion : prefs.iconMotion;
+    if (rawIconMotion !== undefined && VALID_ICON_MOTIONS.has(String(rawIconMotion))) {
+      state.iconMotion = String(rawIconMotion);
+    }
     const rawChatStyle = prefs.chat_style !== undefined ? prefs.chat_style : prefs.chatStyle;
     if (rawChatStyle !== undefined && VALID_CHAT_STYLES.has(String(rawChatStyle))) {
       state.chatStyle = String(rawChatStyle);
@@ -1527,6 +1535,7 @@
     root.dataset.theme = state.theme;
     root.dataset.fontSize = state.fontSize;
     root.dataset.density = state.chatDensity;
+    root.dataset.iconMotion = state.iconMotion;
     root.dataset.chatStyle = state.chatStyle;
     root.dataset.fontFamily = state.fontFamily;
     root.dataset.lineHeight = state.lineHeight;
@@ -1546,6 +1555,7 @@
     });
     setRadioValue("fontSize", state.fontSize);
     setRadioValue("chatDensity", state.chatDensity);
+    setRadioValue("iconMotion", state.iconMotion);
     setRadioValue("chatStyle", state.chatStyle);
     setRadioValue("lineHeight", state.lineHeight);
     setRadioValue("letterSpacing", state.letterSpacing);
@@ -1568,6 +1578,7 @@
       writeStorage(LS_KEYS.theme, state.theme);
       writeStorage(LS_KEYS.fontSize, state.fontSize);
       writeStorage(LS_KEYS.density, state.chatDensity);
+      writeStorage(LS_KEYS.iconMotion, state.iconMotion);
       writeStorage(LS_KEYS.chatStyle, state.chatStyle);
       writeStorage(LS_KEYS.fontFamily, state.fontFamily);
       writeStorage(LS_KEYS.customFont, state.customFont);
@@ -1589,6 +1600,7 @@
         theme: storedTheme || r.theme || "default",
         fontSize: readStorage(LS_KEYS.fontSize) || r.fontSize || "md",
         chatDensity: readStorage(LS_KEYS.density) || r.density || "normal",
+        iconMotion: readStorage(LS_KEYS.iconMotion) || r.iconMotion || "rich",
         chatStyle: readStorage(LS_KEYS.chatStyle) || r.chatStyle || "bubble",
         fontFamily: readStorage(LS_KEYS.fontFamily) || r.fontFamily || "system",
         customFont: readStorage(LS_KEYS.customFont) ?? "",
@@ -1637,6 +1649,7 @@
       theme: state.theme,
       font_size: state.fontSize,
       chat_density: state.chatDensity,
+      icon_motion: state.iconMotion,
       chat_style: state.chatStyle,
       font_family: state.fontFamily,
       custom_font: state.customFont,
@@ -2100,6 +2113,7 @@
     el.btnPause.title = pauseKey ? `${pauseLabel} (${pauseKey})` : pauseLabel;
     el.btnPause.setAttribute("aria-pressed", state.paused ? "true" : "false");
     el.btnPause.classList.toggle("btn-warn-active", Boolean(state.paused));
+    el.btnPause.dataset.icon = state.paused ? "play" : "pause";
     el.btnPause.disabled = !state.running;
   }
 
@@ -2301,6 +2315,7 @@
     el.btnStart.disabled = state.running;
     el.btnStop.disabled = !state.running;
     el.btnCaptureNow.disabled = state.busy;
+    el.btnCaptureNow.setAttribute("aria-busy", data.busy_screen ? "true" : "false"); // 화면을 읽는 동안 눈동자가 훑어요
     updatePauseButton();
     updateDiffMeter(state.lastDiff);
 
@@ -2339,6 +2354,7 @@
       (data.theme !== undefined ||
         data.font_size !== undefined ||
         data.chat_density !== undefined ||
+        data.icon_motion !== undefined ||
         data.chat_style !== undefined ||
         data.font_family !== undefined ||
         data.custom_font !== undefined ||
@@ -2544,6 +2560,7 @@
   /* ---------- Windows List ---------- */
 
   async function loadWindows(silent = false) {
+    el.btnRefreshWindows.setAttribute("aria-busy", "true");
     try {
       const data = await apiFetch("/api/windows");
       const list = (data && Array.isArray(data.windows)) ? data.windows : [];
@@ -2578,6 +2595,8 @@
       syncWindowTitleOption();
     } catch (err) {
       if (!silent) showToast(`창 목록 불러오기 실패: ${formatError(err)}`, "err");
+    } finally {
+      el.btnRefreshWindows.setAttribute("aria-busy", "false");
     }
   }
 
@@ -2854,6 +2873,7 @@
       (cfg.theme !== undefined ||
         cfg.font_size !== undefined ||
         cfg.chat_density !== undefined ||
+        cfg.icon_motion !== undefined ||
         cfg.chat_style !== undefined ||
         cfg.font_family !== undefined ||
         cfg.custom_font !== undefined ||
@@ -3036,6 +3056,7 @@
       theme: state.theme,
       font_size: state.fontSize,
       chat_density: state.chatDensity,
+      icon_motion: state.iconMotion,
       chat_style: state.chatStyle,
       font_family: state.fontFamily,
       custom_font: state.customFont,
@@ -4908,7 +4929,10 @@
     if (el.openaiTtsKeyWrap && el.chkOpenaiTtsReuse) {
       el.openaiTtsKeyWrap.hidden = Boolean(el.chkOpenaiTtsReuse.checked);
     }
-    if (el.btnTtsToggle) el.btnTtsToggle.setAttribute("aria-pressed", state.ttsEnabled ? "true" : "false");
+    if (el.btnTtsToggle) {
+      el.btnTtsToggle.dataset.icon = state.ttsEnabled ? "sound" : "mute";
+      el.btnTtsToggle.setAttribute("aria-pressed", state.ttsEnabled ? "true" : "false");
+    }
     if (el.ttsVoicesMeta) {
       const voices = getActiveTtsVoices();
       const loaded = Boolean(state.ttsVoicesLoaded[p]);
@@ -5578,7 +5602,9 @@
     if (el.chatList) {
       el.chatList.querySelectorAll(".btn-msg-tts").forEach((btn) => {
         const playing = Boolean(state.ttsCurrentKey) && btn.dataset.msgKey === state.ttsCurrentKey && state.ttsPlaying;
-        btn.textContent = playing ? "정지" : "듣기";
+        const label = playing ? "정지" : "듣기";
+        if (btn.textContent !== label) btn.textContent = label;
+        btn.dataset.icon = playing ? "stop" : "sound";
         btn.classList.toggle("is-playing", playing);
       });
     }
@@ -6408,7 +6434,7 @@
       const active = val === "blur" || val === "hide";
       el.btnQuickShield.classList.toggle("active", active);
       el.btnQuickShield.setAttribute("aria-pressed", active ? "true" : "false");
-      el.btnQuickShield.dataset.shield = val;
+      el.btnQuickShield.dataset.icon = { blur: "blur", hide: "hide" }[val] || "safe";
       el.btnQuickShield.setAttribute(
         "aria-label",
         val === "hide" ? "미리보기 가림: 완전 가리기" : (val === "blur" ? "미리보기 가림: 흐리게" : "미리보기 가림: 그대로")
@@ -8635,9 +8661,11 @@
     }
     if (btn) {
       btn.textContent = "복사됨";
+      btn.dataset.icon = "check";
       btn.classList.add("is-copied");
       window.setTimeout(() => {
         btn.textContent = "복사";
+        btn.dataset.icon = "copy";
         btn.classList.remove("is-copied");
       }, 1400);
     }
@@ -9182,6 +9210,7 @@
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "msg-copy btn-msg-edit";
+    btn.dataset.icon = "edit";
     btn.dataset.msgKey = msgKey;
     btn.textContent = "수정";
     btn.title = "수정";
@@ -9328,6 +9357,7 @@
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "msg-copy btn-msg-delete";
+    btn.dataset.icon = "delete";
     btn.dataset.msgKey = msgKey;
     btn.textContent = "삭제";
     btn.title = "삭제";
@@ -9458,6 +9488,8 @@
   function createImageBadge() {
     const badge = document.createElement("span");
     badge.className = "img-badge";
+    badge.dataset.icon = "picture";
+    badge.dataset.iconSize = "tiny";
     badge.textContent = "화면";
     badge.title = "게임 화면을 같이 보냈어요";
     return badge;
@@ -9496,7 +9528,10 @@
       const pill = document.createElement("div");
       pill.className = "msg-system-pill";
       const isErr = role === "error" || (msg.meta && msg.meta.error) || (msg.meta && msg.meta.level === "error");
-      if (isErr) pill.classList.add("is-error");
+      if (isErr) {
+        pill.classList.add("is-error");
+        pill.dataset.icon = "alert";
+      }
       pill.textContent = ts ? `${text} (${ts})` : text;
       row.appendChild(pill);
       return row;
@@ -9542,6 +9577,7 @@
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "msg-copy";
+    copyBtn.dataset.icon = "copy";
     copyBtn.textContent = "복사";
     copyBtn.title = "복사";
     copyBtn.setAttribute("aria-label", "메시지 복사");
@@ -9563,6 +9599,7 @@
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "msg-copy btn-msg-regen";
+      retryBtn.dataset.icon = "retry";
       retryBtn.dataset.msgKey = msgKey;
       retryBtn.textContent = "다시 요청";
       retryBtn.title = "마지막 메시지 다시 요청";
@@ -9601,6 +9638,7 @@
       const ttsBtn = document.createElement("button");
       ttsBtn.type = "button";
       ttsBtn.className = "msg-copy btn-msg-tts";
+      ttsBtn.dataset.icon = "sound";
       ttsBtn.dataset.msgKey = msgKey;
       ttsBtn.textContent = "듣기";
       ttsBtn.title = "음성으로 듣기";
@@ -9614,6 +9652,7 @@
       const regenBtn = document.createElement("button");
       regenBtn.type = "button";
       regenBtn.className = "msg-copy btn-msg-regen";
+      regenBtn.dataset.icon = "retry";
       regenBtn.dataset.msgKey = msgKey;
       regenBtn.textContent = "다시 말하기";
       regenBtn.title = "마지막 응답 다시 말하기";
@@ -10735,6 +10774,11 @@
     document.querySelectorAll('input[name="chatDensity"]').forEach((radio) => {
       radio.addEventListener("change", () => {
         updateDisplayPref({ chat_density: radio.value });
+      });
+    });
+    document.querySelectorAll('input[name="iconMotion"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        updateDisplayPref({ icon_motion: radio.value });
       });
     });
 

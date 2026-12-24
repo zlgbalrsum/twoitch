@@ -1,5 +1,5 @@
 /* 투위치 고유 색과 꾸밈. 색은 이 파일 한 곳에서만 정해요(창 제목줄과 로고 색도 app/appearance.py 가 여기서 읽어 가요).
-   읽는 차례: design-shared.css(뼈대 값 · 자동 생성) → theme.css(색) → icons.css(그림) → parts.css(부품) → style.css(화면).
+   읽는 차례: design-shared.css(뼈대 값 · 자동 생성) → theme.css(색) → icons.css(아이콘 색 · 크기) → parts.css(부품) → style.css(화면).
    크기 · 간격 · 모서리 · 글자 단계 · 움직임은 design-shared.css 의 --ds-* 를 그대로 써요. 여기서 다시 정하지 않아요. */
 
 /* ---------- 밤(처음) ---------- */
@@ -142,6 +142,8 @@
   --accent: var(--tw-main);
   --accent2: var(--tw-main-text);
   --accent-icon: var(--tw-main-icon);
+  --icon-light: var(--accent-icon);                             /* 아이콘의 보라 모눈 */
+  --icon-depth: var(--green);                                   /* 아이콘의 초록 불: 정말 켜져 있을 때만 */
   --accent-soft: var(--tw-sel);
   --on-accent: var(--tw-on-main);
   --lemon: var(--tw-main-icon);

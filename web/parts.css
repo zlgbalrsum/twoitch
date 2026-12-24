@@ -1,17 +1,6 @@
 /* 투위치 공용 부품. 값은 design-shared.css(--ds-*)와 theme.css(--tw-* · 짧은 이름)에서만 가져와요.
    보이는 높이는 34 하나, 누르는 칸은 44 예요. 손가락 화면에서는 모자란 만큼을 투명한 안감(--ds-lining)이 채워요. */
 
-/* ---------- 아이콘 ---------- */
-[data-icon]::before {
-  content: "";
-  flex: none;
-  width: var(--tw-icon-small);
-  height: var(--tw-icon-small);
-  background: currentColor;
-  -webkit-mask: var(--i) center / contain no-repeat;
-  mask: var(--i) center / contain no-repeat;
-}
-
 /* ---------- 단추 ---------- */
 .btn {
   position: relative;
@@ -122,17 +111,12 @@
   gap: 0;
 }
 
-.btn-icon::before {
-  width: var(--tw-icon-box);
-  height: var(--tw-icon-box);
+.btn-icon > .tw-icon {
+  --tw-icon-size: var(--tw-icon-box);
 }
 
-/* 안감이 색 조각도 그려요 */
 .btn-icon::after {
   inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair)));
-  background: var(--tw-icon-piece, var(--accent-icon));
-  -webkit-mask: var(--ip, var(--ip-none)) center / var(--tw-icon-box) no-repeat;
-  mask: var(--ip, var(--ip-none)) center / var(--tw-icon-box) no-repeat;
 }
 
 .btn-icon:is(.active, [aria-pressed="true"], [aria-expanded="true"]),
@@ -143,7 +127,6 @@
 
 .btn-icon.btn-danger,
 .btn-icon.is-confirming {
-  --tw-icon-piece: currentColor;
   color: var(--red);
 }
 
@@ -838,10 +821,6 @@ input[type="checkbox"]:disabled {
   font-weight: var(--ds-weight-bold);
 }
 
-.settings-tab[aria-selected="true"]::before {
-  background: var(--accent-icon);
-}
-
 /* 할 일이 남은 탭의 점 */
 .settings-tab[data-attn="1"]::after {
   content: "";
@@ -927,7 +906,8 @@ input[type="checkbox"]:disabled {
 /* ---------- 방송 띠 ---------- */
 .topbar {
   --tw-icon: var(--tw-strip-text);
-  --tw-icon-piece: var(--tw-strip-icon);
+  --icon-light: var(--tw-strip-icon);
+  --icon-depth: var(--tw-strip-live);
   --tw-focus: var(--tw-strip-icon);
   position: relative;
   z-index: 30;
@@ -1053,30 +1033,31 @@ input[type="checkbox"]:disabled {
 }
 
 .status-dot {
+  --icon-depth: var(--tw-strip-muted);
   flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--tw-strip-muted);
+  display: flex;
 }
 
 /* 쿨다운 · 안정 대기도 보는 중이라 같은 초록 불빛이에요 */
 .status-pill:is([data-status="watching"], [data-status="running"], [data-status="active"], [data-status="cooldown"], [data-status="settling"]) .status-dot {
-  background: var(--tw-strip-live);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tw-strip-live) 26%, transparent);
+  --icon-depth: var(--tw-strip-live);
 }
 
 .status-pill[data-status="paused"] .status-dot {
-  background: var(--tw-strip-icon);
+  --icon-depth: var(--tw-strip-icon);
 }
 
 .status-pill[data-status="busy"] .status-dot {
-  background: var(--tw-strip-icon);
+  --icon-depth: var(--tw-strip-icon);
   animation: dotPulse 1s ease-in-out infinite;
 }
 
+:root[data-icon-motion="off"] .status-dot {
+  animation: none;
+}
+
 .status-pill:is([data-status="error"], [data-status="disconnected"]) .status-dot {
-  background: var(--tw-strip-bad);
+  --icon-depth: var(--tw-strip-bad);
 }
 
 @keyframes dotPulse {
@@ -1105,9 +1086,8 @@ input[type="checkbox"]:disabled {
     gap: 0;
   }
 
-  .tb-capture::before {
-    width: var(--tw-icon-box);
-    height: var(--tw-icon-box);
+  .tb-capture > .tw-icon {
+    --tw-icon-size: var(--tw-icon-box);
   }
 
   .tb-capture .btn-label {
@@ -1369,13 +1349,8 @@ input[type="checkbox"]:disabled {
   align-self: center;
 }
 
-.img-badge::before {
-  content: "";
-  width: 14px;
-  height: 14px;
-  background: currentColor;
-  -webkit-mask: var(--i-image) center / contain no-repeat;
-  mask: var(--i-image) center / contain no-repeat;
+.img-badge > .tw-icon {
+  --tw-icon-size: 14px;
 }
 
 .msg-grouped .msg-meta {
@@ -1441,23 +1416,10 @@ input[type="checkbox"]:disabled {
   -webkit-tap-highlight-color: transparent;
 }
 
-.msg-copy::before {
-  content: "";
-  flex: none;
-  width: var(--tw-icon-small);
-  height: var(--tw-icon-small);
-  background: currentColor;
-  -webkit-mask: var(--i) center / contain no-repeat;
-  mask: var(--i) center / contain no-repeat;
-}
-
 .msg-copy::after {
   content: "";
   position: absolute;
   inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair))) 0;
-  background: var(--accent-icon);
-  -webkit-mask: var(--ip) center / var(--tw-icon-small) no-repeat;
-  mask: var(--ip) center / var(--tw-icon-small) no-repeat;
 }
 
 .msg-copy:hover:where(:not(:disabled)) {
@@ -1483,21 +1445,11 @@ input[type="checkbox"]:disabled {
   color: var(--red);
 }
 
-/* 확인을 묻는 동안만 글자가 같이 나와요: 색 조각도 왼쪽 그림 자리에 맞춰요 */
+/* 확인을 묻는 동안만 글자가 같이 나와요 */
 .btn-msg-delete.is-confirming {
   gap: var(--ds-space-xs);
   padding: 0 var(--ds-space-md) 0 var(--ds-space-sm);
   font-size: var(--ds-text-tiny);
-}
-
-.btn-msg-delete.is-confirming::after {
-  -webkit-mask-position: var(--ds-space-sm) center;
-  mask-position: var(--ds-space-sm) center;
-}
-
-.btn-msg-delete:is(:hover, .is-confirming)::after,
-.msg-copy.is-copied::after {
-  background: currentColor;
 }
 
 .btn-msg-delete.is-confirming {

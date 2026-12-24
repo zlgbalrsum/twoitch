@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko" data-theme="default" data-font-size="md" data-density="normal" data-chat-style="bubble" data-font-family="system" data-line-height="normal" data-tracking="normal" data-bubble-radius="normal" data-layout="split">
+<html lang="ko" data-theme="default" data-font-size="md" data-density="normal" data-icon-motion="rich" data-chat-style="bubble" data-font-family="system" data-line-height="normal" data-tracking="normal" data-bubble-radius="normal" data-layout="split">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,6 +16,7 @@
         var t = localStorage.getItem("gb_theme");
         var f = localStorage.getItem("gb_font_size");
         var d = localStorage.getItem("gb_density");
+        var im = localStorage.getItem("gb_icon_motion");
         var cs = localStorage.getItem("gb_chat_style");
         var ff = localStorage.getItem("gb_font_family");
         var cf = localStorage.getItem("gb_custom_font");
@@ -40,6 +41,7 @@
         }
         if (f === "sm" || f === "md" || f === "lg" || f === "xl") r.dataset.fontSize = f;
         if (d === "compact" || d === "normal") r.dataset.density = d;
+        if (im === "off" || im === "soft" || im === "rich") r.dataset.iconMotion = im;
         if (cs === "bubble" || cs === "vn" || cs === "stream") r.dataset.chatStyle = cs;
         if (ff === "system" || ff === "malgun" || ff === "serif" || ff === "gungsuh" || ff === "rounded" || ff === "mono" || ff === "custom") r.dataset.fontFamily = ff;
         if (cf) {
@@ -91,22 +93,22 @@
           <h1 class="brand-title">투위치</h1>
         </div>
         <div class="status-pill" id="statusPill" data-status="idle" role="status" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-dot" id="statusDot" data-icon="live" data-icon-size="small" aria-hidden="true"></span>
           <span class="status-text" id="statusText">대기 중</span>
           <span class="status-target" id="statusTarget" aria-hidden="true" hidden></span>
         </div>
         <span class="counter-badge mono" id="counterBadge" title="이번 세션 AI 전송 횟수">전송 0 / 60</span>
       </div>
       <div class="topbar-right" role="toolbar" aria-label="빠른 조작">
-        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" data-hotkey="capture" data-icon="eye" title="지금 화면을 보고 반응해요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
+        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" data-hotkey="capture" data-icon="watchNow" title="지금 화면을 보고 반응해요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
         <button type="button" class="btn tb-btn btn-icon" id="btnPause" data-hotkey="pause" data-icon="pause" title="일시정지 (F9)" aria-label="일시정지" aria-keyshortcuts="F9" disabled>일시정지</button>
-        <button type="button" class="btn tb-btn btn-icon" id="btnTtsToggle" data-icon="volume" aria-pressed="false" title="음성(TTS) 켜기/끄기" aria-label="음성">음성</button>
+        <button type="button" class="btn tb-btn btn-icon" id="btnTtsToggle" data-icon="mute" aria-pressed="false" title="음성(TTS) 켜기/끄기" aria-label="음성">음성</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTtsSkip" data-icon="skip" title="다음 대사로 건너뛰기" aria-label="다음 대사" hidden>다음</button>
         <button type="button" class="btn btn-danger tb-btn btn-icon" id="btnTtsStop" data-icon="stop" title="음성 재생 정지" aria-label="음성 정지" hidden>정지</button>
-        <button type="button" class="btn tb-btn btn-icon" id="btnQuickShield" data-icon="shield" aria-pressed="false" title="안심 미리보기: 그대로 (클릭: 흐리게)" aria-label="미리보기 가림">가림</button>
+        <button type="button" class="btn tb-btn btn-icon" id="btnQuickShield" data-icon="safe" aria-pressed="false" title="안심 미리보기: 그대로 (클릭: 흐리게)" aria-label="미리보기 가림">가림</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTheater" data-icon="theater" aria-pressed="false" title="극장 모드 — 게임 창을 위에 올리고 아래에서 대화해요" aria-label="극장 모드">극장 모드</button>
         <span class="tb-sep" aria-hidden="true"></span>
-        <button type="button" class="btn tb-btn btn-icon" id="btnToggleSidebar" data-icon="sliders" aria-expanded="true" aria-controls="sidebar" title="설정 열기/접기" aria-label="설정">설정</button>
+        <button type="button" class="btn tb-btn btn-icon" id="btnToggleSidebar" data-icon="settings" aria-expanded="true" aria-controls="sidebar" title="설정 열기/접기" aria-label="설정">설정</button>
         <button type="button" class="btn tb-btn btn-icon btn-shortcuts" id="btnShortcuts" data-icon="keyboard" title="키보드 단축키 (?)" aria-label="키보드 단축키 안내">단축키</button>
       </div>
     </header>
@@ -117,12 +119,12 @@
       <aside class="sidebar" id="sidebar" aria-label="설정">
         <div class="sidebar-head">
           <div class="settings-tabs" id="settingsTabs" role="tablist" aria-label="설정 갈래" aria-orientation="horizontal">
-            <button type="button" class="settings-tab" role="tab" id="tabWatch" data-settings-tab="watch" data-icon="monitor" aria-selected="true" aria-controls="pageWatch" tabindex="0" title="게임 창 · 대화방"><span>보기</span></button>
-            <button type="button" class="settings-tab" role="tab" id="tabLink" data-settings-tab="link" data-icon="plug" aria-selected="false" aria-controls="pageLink" tabindex="-1" title="AI 연결"><span>연결</span></button>
-            <button type="button" class="settings-tab" role="tab" id="tabCast" data-settings-tab="cast" data-icon="users" aria-selected="false" aria-controls="pageCast" tabindex="-1" title="카드 · 페르소나 · 기억"><span>캐릭터</span></button>
-            <button type="button" class="settings-tab" role="tab" id="tabVoice" data-settings-tab="voice" data-icon="wave" aria-selected="false" aria-controls="pageVoice" tabindex="-1" title="TTS"><span>음성</span></button>
-            <button type="button" class="settings-tab" role="tab" id="tabLook" data-settings-tab="look" data-icon="brush" aria-selected="false" aria-controls="pageLook" tabindex="-1" title="화면 · 사진 · 스티커"><span>꾸미기</span></button>
-            <button type="button" class="settings-tab" role="tab" id="tabAuto" data-settings-tab="auto" data-icon="bolt" aria-selected="false" aria-controls="pageAuto" tabindex="-1" title="자동 반응 · 대리 플레이"><span>자동</span></button>
+            <button type="button" class="settings-tab" role="tab" id="tabWatch" data-settings-tab="watch" data-icon="screen" aria-selected="true" aria-controls="pageWatch" tabindex="0" title="게임 창 · 대화방"><span>보기</span></button>
+            <button type="button" class="settings-tab" role="tab" id="tabLink" data-settings-tab="link" data-icon="connect" aria-selected="false" aria-controls="pageLink" tabindex="-1" title="AI 연결"><span>연결</span></button>
+            <button type="button" class="settings-tab" role="tab" id="tabCast" data-settings-tab="cast" data-icon="cast" aria-selected="false" aria-controls="pageCast" tabindex="-1" title="카드 · 페르소나 · 기억"><span>캐릭터</span></button>
+            <button type="button" class="settings-tab" role="tab" id="tabVoice" data-settings-tab="voice" data-icon="voice" aria-selected="false" aria-controls="pageVoice" tabindex="-1" title="TTS"><span>음성</span></button>
+            <button type="button" class="settings-tab" role="tab" id="tabLook" data-settings-tab="look" data-icon="look" aria-selected="false" aria-controls="pageLook" tabindex="-1" title="화면 · 사진 · 스티커"><span>꾸미기</span></button>
+            <button type="button" class="settings-tab" role="tab" id="tabAuto" data-settings-tab="auto" data-icon="quick" aria-selected="false" aria-controls="pageAuto" tabindex="-1" title="자동 반응 · 대리 플레이"><span>자동</span></button>
           </div>
           <button type="button" class="btn btn-ghost btn-icon sidebar-close" id="btnCloseSidebar" data-icon="close" title="설정 닫기" aria-label="설정 닫기">닫기</button>
         </div>
@@ -138,7 +140,7 @@
                 <select id="sessionSelect" class="control session-select" aria-label="대화방 선택">
                   <option value="">기본 대화방 (0)</option>
                 </select>
-                <button type="button" class="btn btn-sm btn-icon" id="btnSessionNew" data-icon="plus" title="새 대화방" aria-label="새 대화방">새 방</button>
+                <button type="button" class="btn btn-sm btn-icon" id="btnSessionNew" data-icon="add" title="새 대화방" aria-label="새 대화방">새 방</button>
               </div>
               <div class="btn-row session-actions">
                 <button type="button" class="btn btn-xs" id="btnSessionRename" data-icon="edit" disabled>이름</button>
@@ -151,7 +153,7 @@
                   </select>
                   <button type="button" class="btn btn-xs" id="btnExportSession" data-icon="download" title="현재 대화방 내보내기" disabled>내보내기</button>
                 </span>
-                <button type="button" class="btn btn-danger btn-xs btn-icon session-delete-btn" id="btnSessionDelete" data-icon="trash" title="현재 대화방 삭제" disabled>삭제</button>
+                <button type="button" class="btn btn-danger btn-xs btn-icon session-delete-btn" id="btnSessionDelete" data-icon="delete" title="현재 대화방 삭제" disabled>삭제</button>
               </div>
               <div class="input-row session-rename-row" id="sessionRenameRow" hidden>
                 <input type="text" id="sessionRenameInput" class="control control-compact" maxlength="60" autocomplete="off" placeholder="새 대화방 이름" aria-label="새 대화방 이름">
@@ -852,8 +854,8 @@
               <div class="field">
                 <span class="field-label">테마</span>
                 <div class="swatch-grid" role="group" aria-label="테마 선택">
-                  <button type="button" class="swatch-btn" data-theme-pick="default" data-icon="moon" aria-pressed="true"><span class="swatch-label">어두운 판</span></button>
-                  <button type="button" class="swatch-btn" data-theme-pick="light" data-icon="sun" aria-pressed="false"><span class="swatch-label">밝은 판</span></button>
+                  <button type="button" class="swatch-btn" data-theme-pick="default" data-icon="toneNight" aria-pressed="true"><span class="swatch-label">어두운 판</span></button>
+                  <button type="button" class="swatch-btn" data-theme-pick="light" data-icon="toneDay" aria-pressed="false"><span class="swatch-label">밝은 판</span></button>
                 </div>
                 <label class="sr-only" for="themeSelect">테마</label>
                 <select id="themeSelect" class="control control-compact theme-select" aria-label="테마 선택" hidden>
@@ -988,6 +990,24 @@
                   <label class="seg-item">
                     <input type="radio" name="chatDensity" value="normal" checked>
                     <span>보통</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field">
+                <span class="field-label">아이콘 움직임</span>
+                <div class="seg seg-3" role="radiogroup" aria-label="아이콘 움직임">
+                  <label class="seg-item">
+                    <input type="radio" name="iconMotion" value="off">
+                    <span>없음</span>
+                  </label>
+                  <label class="seg-item">
+                    <input type="radio" name="iconMotion" value="soft">
+                    <span>적음</span>
+                  </label>
+                  <label class="seg-item">
+                    <input type="radio" name="iconMotion" value="rich" checked>
+                    <span>많음</span>
                   </label>
                 </div>
               </div>
@@ -1427,8 +1447,8 @@
               <div class="chat-search-box" id="chatSearchBox" hidden>
                 <input type="search" id="chatSearchInput" class="control control-compact chat-search-input" autocomplete="off" spellcheck="false" placeholder="대화 검색" aria-label="대화 검색">
                 <span class="hint mono chat-search-count" id="chatSearchCount" aria-live="polite" hidden></span>
-                <button type="button" class="btn btn-ghost btn-xs btn-icon chat-search-nav" id="btnChatSearchPrev" data-icon="chevron-up" aria-label="이전 검색 결과" title="이전 결과 (Shift+Enter)" hidden>이전</button>
-                <button type="button" class="btn btn-ghost btn-xs btn-icon chat-search-nav" id="btnChatSearchNext" data-icon="chevron-down" aria-label="다음 검색 결과" title="다음 결과 (Enter)" hidden>다음</button>
+                <button type="button" class="btn btn-ghost btn-xs btn-icon chat-search-nav" id="btnChatSearchPrev" data-icon="expandUp" aria-label="이전 검색 결과" title="이전 결과 (Shift+Enter)" hidden>이전</button>
+                <button type="button" class="btn btn-ghost btn-xs btn-icon chat-search-nav" id="btnChatSearchNext" data-icon="expandDown" aria-label="다음 검색 결과" title="다음 결과 (Enter)" hidden>다음</button>
                 <button type="button" class="btn btn-ghost btn-xs btn-icon chat-search-clear" id="btnChatSearchClear" data-icon="close" aria-label="검색어 지우기" title="검색어 지우기" hidden>지우기</button>
               </div>
               <button type="button" class="btn btn-ghost btn-xs btn-icon chat-search-toggle" id="btnChatSearchToggle" data-icon="search" aria-expanded="false" aria-controls="chatSearchBox" title="대화 검색 (Ctrl+F)" aria-label="대화 검색">검색</button>
@@ -1468,7 +1488,7 @@
                         <strong>AI 연결</strong>
                         <span>공급자를 고르고 키를 저장해요.</span>
                       </span>
-                      <span class="step-state" aria-hidden="true"></span>
+                      <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
                     </button>
                   </li>
                   <li>
@@ -1478,7 +1498,7 @@
                         <strong>게임 창 고르기</strong>
                         <span>같이 볼 창과 캐릭터 카드(선택)를 골라요.</span>
                       </span>
-                      <span class="step-state" aria-hidden="true"></span>
+                      <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
                     </button>
                   </li>
                   <li>
@@ -1488,7 +1508,7 @@
                         <strong>보기 시작</strong>
                         <span>화면이 바뀌면 반응하고, 언제든 말을 걸 수 있어요.</span>
                       </span>
-                      <span class="step-state" aria-hidden="true"></span>
+                      <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
                     </button>
                   </li>
                 </ol>
@@ -1510,7 +1530,7 @@
             </div>
           </div>
 
-          <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden><span class="scroll-bottom-face" id="scrollBottomFace" data-icon="arrow-down">최신 글로 이동</span></button>
+          <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden><span class="scroll-bottom-face" id="scrollBottomFace" data-icon="toLatest">최신 글로 이동</span></button>
 
           <div class="pilot-confirm-wrap banner" id="pilotConfirmBanner" role="region" aria-label="대리 플레이 확인 요청" hidden>
             <div class="pilot-confirm-inner">
@@ -1541,13 +1561,13 @@
                   <div class="composer-tools">
                     <label class="chip-toggle" title="보낼 때 지금 게임 화면도 같이 보여 줘요">
                       <input type="checkbox" id="chkAttachScreen" checked>
-                      <span class="chip-toggle-face" data-icon="image">화면 첨부</span>
+                      <span class="chip-toggle-face" data-icon="picture">화면 첨부</span>
                     </label>
                     <label class="chip-toggle" id="flexOnceWrap" title="이번 답만 바꿔요">
                       <input type="checkbox" id="chkFlexOnce">
-                      <span class="chip-toggle-face" data-icon="clock">천천히 반값</span>
+                      <span class="chip-toggle-face" data-icon="slow">천천히 반값</span>
                     </label>
-                    <button type="button" class="btn btn-icon" id="btnQuickChips" data-icon="bolt" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
+                    <button type="button" class="btn btn-icon" id="btnQuickChips" data-icon="quick" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
                     <button type="button" class="btn btn-icon composer-sticker-btn" id="btnStickerPicker" data-icon="sticker" aria-expanded="false" aria-controls="stickerPopover" title="스티커 보내기">스티커</button>
                     <div class="pilot-quick-actions" id="pilotQuickActions" hidden>
                       <button type="button" class="btn btn-xs" id="btnQuickPilotStep">대신 누르기</button>
@@ -1609,6 +1629,8 @@
   <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
   <div class="toast-stack" id="toastStack" role="region" aria-label="알림" aria-live="polite"></div>
   <script src="./shared-info.js" defer></script>
+  <script src="./icons.js" defer></script>
+  <script src="./icon-motion.js" defer></script>
   <script src="./app.js" defer></script>
   <script src="./features/capture.js" defer></script>
   <script src="./features/voicefast.js" defer></script>

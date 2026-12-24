@@ -83,6 +83,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "letter_spacing": "normal",  # "tight" | "normal" | "wide"
     "bubble_radius": "normal",  # "sharp" | "normal" | "round"
     "chat_density": "normal",  # "compact" | "normal"
+    "icon_motion": "rich",  # "off" | "soft" | "rich"
     "emoji_mode": "auto",  # "off" | "auto" | "on"
     "speaker_avatars": {},
     "speaker_colors": {},
@@ -143,6 +144,7 @@ VALID_LINE_HEIGHTS = {"tight", "normal", "relaxed"}
 VALID_LETTER_SPACINGS = {"tight", "normal", "wide"}
 VALID_BUBBLE_RADII = {"sharp", "normal", "round"}
 VALID_CHAT_DENSITIES = {"compact", "normal"}
+VALID_ICON_MOTIONS = {"off", "soft", "rich"}
 VALID_EMOJI_MODES = {"off", "auto", "on"}
 VALID_STICKER_MODES = {"off", "auto", "on"}
 VALID_LAYOUT_MODES = {"split", "theater"}
@@ -921,6 +923,10 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     chat_density = str(raw.get("chat_density", cfg["chat_density"])).strip()
     if chat_density in VALID_CHAT_DENSITIES:
         cfg["chat_density"] = chat_density
+
+    icon_motion = str(raw.get("icon_motion", cfg["icon_motion"])).strip()
+    if icon_motion in VALID_ICON_MOTIONS:
+        cfg["icon_motion"] = icon_motion
     emoji_mode = str(raw.get("emoji_mode", cfg["emoji_mode"])).strip()
     if emoji_mode in VALID_EMOJI_MODES:
         cfg["emoji_mode"] = emoji_mode

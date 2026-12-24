@@ -105,7 +105,7 @@
       if (ev.key === "Enter" && !ev.isComposing) name.blur();
     });
     const del = button("btn-icon btn-danger", "지우기", () => remove(key));
-    del.dataset.icon = "trash";
+    del.dataset.icon = "delete";
     const frame = make("span", "roi-box", {}, make("span", "roi-number"));
     layer.insertBefore(frame, draft);
     return { row: make("div", "input-row", {}, number, name, del), number, name, del, frame, shown: "" };

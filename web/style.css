@@ -236,12 +236,8 @@ kbd {
   font-size: var(--ds-text-tiny);
 }
 
-.session-actions .session-delete-btn.is-confirming::before {
+.session-actions .session-delete-btn.is-confirming > .tw-icon {
   display: none;
-}
-
-.session-actions .session-delete-btn.is-confirming::after {
-  background: none;
 }
 
 /* 패널: 상자를 겹치지 않고 줄로만 나눠요 */
@@ -277,8 +273,8 @@ kbd {
   width: 14px;
   height: 14px;
   background: var(--muted);
-  -webkit-mask: var(--i-chevron-down) center / contain no-repeat;
-  mask: var(--i-chevron-down) center / contain no-repeat;
+  -webkit-mask: var(--icon-mask-expandDown) center / contain no-repeat;
+  mask: var(--icon-mask-expandDown) center / contain no-repeat;
   transition: transform var(--ds-motion-lift);
 }
 
@@ -1242,14 +1238,8 @@ details[open] > .sub-summary::after {
   text-align: left;
 }
 
-.msg-system-pill.is-error::before {
-  content: "";
-  flex: none;
-  width: var(--tw-icon-small);
-  height: var(--tw-icon-small);
-  background: var(--red);
-  -webkit-mask: var(--i-alert) center / contain no-repeat;
-  mask: var(--i-alert) center / contain no-repeat;
+.msg-system-pill.is-error > .tw-icon {
+  color: var(--red);
 }
 
 /* 답장 쓰는 중 */
@@ -1625,9 +1615,8 @@ html[data-chat-style="stream"] .msg-system {
   margin-block: calc((var(--ds-size-tap) - var(--ds-size-control)) / 2);
 }
 
-.composer-send::before {
-  width: var(--tw-icon-box);
-  height: var(--tw-icon-box);
+.composer-send > .tw-icon {
+  --tw-icon-size: var(--tw-icon-box);
 }
 
 .composer-send {
@@ -1818,13 +1807,10 @@ html[data-chat-style="stream"] .msg-system {
 }
 
 .step-state {
+  --tw-icon-size: 16px;
   flex: none;
-  width: 16px;
-  height: 16px;
-  background: var(--muted);
-  -webkit-mask: var(--i-chevron-down) center / contain no-repeat;
-  mask: var(--i-chevron-down) center / contain no-repeat;
-  transform: rotate(-90deg);
+  display: flex;
+  color: var(--muted);
 }
 
 .onboarding-step.is-done .step-num {
@@ -1839,8 +1825,8 @@ html[data-chat-style="stream"] .msg-system {
   width: 14px;
   height: 14px;
   background: var(--green);
-  -webkit-mask: var(--i-check) center / contain no-repeat;
-  mask: var(--i-check) center / contain no-repeat;
+  -webkit-mask: var(--icon-mask-check) center / contain no-repeat;
+  mask: var(--icon-mask-check) center / contain no-repeat;
 }
 
 .onboarding-step.is-done .step-body strong {
@@ -1911,30 +1897,12 @@ html[data-chat-style="stream"] .msg-system {
 
 /* 종류는 앞의 선 아이콘 하나로만 알려요. 면이나 테두리를 색으로 칠하지 않아요. */
 
-.toast::before {
-  content: "";
-  flex: none;
-  width: 14px;
-  height: 16px;
-  background: currentColor;
-  -webkit-mask: var(--i-info) center / contain no-repeat;
-  mask: var(--i-info) center / contain no-repeat;
+.toast > .tw-icon {
+  margin-block: -2px;   /* 그림은 20, 글줄은 16 이라 첫 줄에 가운데를 맞춰요 */
 }
 
-.toast.is-ok::before {
-  -webkit-mask-image: var(--i-ok);
-  mask-image: var(--i-ok);
-}
-
-.toast.is-warn::before {
-  -webkit-mask-image: var(--i-warn);
-  mask-image: var(--i-warn);
-}
-
-.toast.is-err::before {
-  background: var(--red);
-  -webkit-mask-image: var(--i-alert);
-  mask-image: var(--i-alert);
+.toast.is-err > .tw-icon {
+  color: var(--red);
 }
 
 /* ---------- 뜨는 창 ---------- */
