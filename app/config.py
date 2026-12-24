@@ -1232,6 +1232,8 @@ class ConfigStore:
             self._unread = False
             self._startup_warning = ""
             self._load((), known=True)
+            if not self._unread:
+                self.vault_changed()
             return not self._unread
 
     def _invalidate_secrets_cache_locked(self) -> None:
@@ -1623,12 +1625,19 @@ class ConfigStore:
 
     # --- 키 보관함 ---
     # 칸마다 보관함에 맞는 키가 있으면 그것을 먼저 써요. 이 앱에 든 키는 지우지 않고, 사용자가 고르면(key_vault_own) 그것을 써요.
-    # 보관함 키를 한 번 쓴 칸(key_vault_used)은 그 키가 없어져도 말없이 이 앱에 든 키로 안 넘어가요. 규칙은 이음 부품의 decide 예요.
+    # 보관함 키를 쓰던 칸(key_vault_used)은 그 키가 없어져도 말없이 이 앱에 든 키로 안 넘어가요. 규칙은 이음 부품의 decide 예요.
+    # 아직 안 보냈어도 화면에 보관함 키로 보이면 쓰던 칸이에요. 그래서 키를 받을 때와 설정이 바뀔 때 바로 적어요(_note_shown_locked).
     def attach_vault(self, vault: Any) -> None:
         with self._lock:
             if self._vault is not None:
                 self._vault_past = list(dict.fromkeys([*self._vault_past, *self._vault.secrets()]))
             self._vault = None if vault is None else vault_keys.VaultKeys(vault)
+
+    def vault_changed(self) -> None:
+        """보관함에서 키를 받았거나 보관함 상태가 바뀌었을 때 불러요."""
+        with self._lock:
+            if self._note_shown_locked():
+                self._save_used_locked()
 
     def _choice_locked(self, slot: str, cfg: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
         """이 칸에서 고른 것: ("auto" | "own" | "vault", 고른 칸, 고른 보관함 키의 번호와 이름표)."""
@@ -1674,11 +1683,17 @@ class ConfigStore:
             return self._unprotect_cached_locked(self._secrets_enc[_OWN_FIELDS[slot]])
         return self.get_tts_reuse_key() if slot == "openai_tts" and cfg.get("openai_tts_reuse_key", True) else ""
 
+    def _shares_chat_key_locked(self, slot: str, cfg: dict[str, Any]) -> bool:
+        """따로 넣은 키 없이 채팅 키를 같이 쓰는 음성인지."""
+        return slot == "openai_tts" and bool(cfg.get("openai_tts_reuse_key", True)) and bool(self._own_ready_locked(slot, cfg))
+
     def _ask_locked(self, slot: str, cfg: dict[str, Any], tried: list[str], auto: bool) -> tuple[str, str, dict[str, Any]]:
         """(고른 것, 고른 칸, 이음 부품에 물을 것). auto 는 고른 것과 상관없이 자동일 때를 볼 때 줘요."""
         kind, at, pick = ("auto", slot, {}) if auto else self._choice_locked(slot, cfg)
         url = self._vault_url(slot, cfg)
         used = self._config["key_vault_used"].get(slot) or {}
+        if not used and kind == "auto" and self._shares_chat_key_locked(slot, cfg) and key_origin(cfg, slot) == key_origin(cfg, "openai"):
+            used = self._config["key_vault_used"].get("openai") or {}  # 채팅이 멈췄는데 같은 키를 쓰는 음성만 직접 넣은 채팅 키로 나가면 안 돼요.
         return kind, at, vault_keys.ask_of(slot, url, kind, pick, self._own_key_locked(slot, cfg), used, tried)
 
     @staticmethod
@@ -1751,13 +1766,26 @@ class ConfigStore:
             stop = self._stop_of(got)
             return stop["text"] if stop else ""
 
+    @staticmethod
+    def _used_of(got: dict[str, Any]) -> dict[str, str]:
+        return {"id": got["key"]["id"], "label": vault_keys.label_of(got["key"])} if got["from"] == "vault" else {}
+
     def _note_used_locked(self, slot: str, got: dict[str, Any]) -> None:
-        """이 칸이 보관함 키를 썼다고 이 PC 에만 적어요. 쓰고 있는 연결 프로필도 함께 기억해요."""
-        if got["from"] != "vault":
-            return
-        used = {"id": got["key"]["id"], "label": vault_keys.label_of(got["key"])}
-        if self._config["key_vault_used"].get(slot) == used:
-            return
+        """이 칸이 보관함 키를 썼다고 이 PC 에만 적어요."""
+        if self._remember_used_locked(slot, got):
+            self._save_used_locked()
+
+    def _note_shown_locked(self) -> bool:
+        """화면에 보관함 키를 쓴다고 보이는 칸을 적어요. 저장은 부른 쪽이 해요. 안 쓰고 이 앱에 든 키도 없는 칸은 넘어갈 키가 없어서 빼요."""
+        in_use = self._in_use_locked()
+        slots = [slot for slot, field in _OWN_FIELDS.items() if slot in in_use or self._secrets_enc[field]]
+        return any([self._remember_used_locked(slot, self._decide_locked(slot)) for slot in slots])
+
+    def _remember_used_locked(self, slot: str, got: dict[str, Any]) -> bool:
+        """쓰는 보관함 키를 메모리에 적어요. 쓰고 있는 연결 프로필도 함께 기억해요. 바뀐 것이 있으면 True."""
+        used = self._used_of(got)
+        if not used or self._config["key_vault_used"].get(slot) == used:
+            return False
         self._config["key_vault_used"] = {**self._config["key_vault_used"], slot: used}
         if got["kind"] == "auto":
             self._profiles = [
@@ -1766,10 +1794,17 @@ class ConfigStore:
                 else prof
                 for prof in self._profiles
             ]
+        return True
+
+    def _save_used_locked(self) -> None:
         try:
             self._save_locked()
         except OSError:
             pass  # 못 적어도 이번에 켠 동안은 기억해요. 보내는 것을 막지 않아요.
+
+    def _in_use_locked(self) -> list[str]:
+        """지금 쓰는 칸: AI 연결과, 켜 두었으면 음성."""
+        return [_PROVIDER_SLOTS[self._config["provider"]], *([self._config["tts_provider"]] if self._config.get("tts_enabled") else [])]
 
     def _tts_cfg_locked(self, reuse: bool | None, base_url: str) -> dict[str, Any]:
         cfg = {**self._config, **({} if reuse is None else {"openai_tts_reuse_key": reuse})}
@@ -1825,9 +1860,7 @@ class ConfigStore:
         slots 의 keys 는 콕 집을 수 있는 보관함 키들이에요. stops 는 지금 쓰는 연결 가운데 멈춘 칸, off 는 받기를 끄면 멈출 연결이에요.
         """
         with self._lock:
-            in_use = [_PROVIDER_SLOTS[self._config["provider"]]]
-            if self._config.get("tts_enabled"):
-                in_use.append(self._config["tts_provider"])
+            in_use = self._in_use_locked()
             slots: dict[str, Any] = {}
             for slot in _OWN_FIELDS:
                 got = self._decide_locked(slot)
@@ -1868,7 +1901,8 @@ class ConfigStore:
             kind, at, ask = self._ask_locked(slot, self._config, [], False)
             if kind == "auto" and not ask["own"] and self._keyless_locked(slot, self._config):
                 continue
-            if (at != slot and slot not in in_use) or self._decide_locked(slot).get("stop"):
+            follows = at != slot or self._shares_chat_key_locked(slot, self._config)
+            if (follows and slot not in in_use) or self._decide_locked(slot).get("stop"):
                 continue  # 채팅을 따라갈 뿐 안 쓰는 음성과, 이미 멈춘 칸은 세지 않아요.
             mine = active is not None and _PROVIDER_SLOTS[active["provider"]] == slot
             items.append({"name": vault_text.PROFILE.format(slot=name, name=active["name"]) if mine else name, "ask": ask})
@@ -2150,6 +2184,7 @@ class ConfigStore:
             self._key_origins = new_origins
             self._key_hints = new_hints
             self._invalidate_secrets_cache_locked()
+            self.vault_changed()  # 고른 것 · 주소 · 음성이 바뀌어 새로 보관함 키를 쓰게 된 칸도 적어요.
             return self.to_public_dict()
 
     def import_config(self, raw: Any, *, with_addresses: bool = False, preview: bool = False) -> dict[str, Any]:
@@ -2367,8 +2402,8 @@ class ConfigStore:
             if existing is None or was_active == pid:
                 at = {**self._config, url_field: base_url or DEFAULT_CONFIG[url_field]}
                 kind, _, pick = self._choice_locked(slot, at)
-                used = self._config["key_vault_used"].get(slot) or {} if kind == "auto" else {}
-                from_vault = kind == "vault" or (kind == "auto" and (from_vault or bool(used) or self._decide_locked(slot, at)["from"] == "vault"))
+                used = self._used_of(self._decide_locked(slot, at)) or self._config["key_vault_used"].get(slot) or {} if kind == "auto" else {}
+                from_vault = kind == "vault" or (kind == "auto" and (from_vault or bool(used)))
             prof = {
                 "id": pid,
                 "name": name,
@@ -2393,6 +2428,7 @@ class ConfigStore:
 
             if _to_bool(data.get("activate"), True):
                 self._apply_profile_to_active_locked(prof, choose_key=new_key or (existing is not None and was_active != pid))
+                self._note_shown_locked()
 
             self._save_locked()
             self._invalidate_secrets_cache_locked()
@@ -2409,6 +2445,7 @@ class ConfigStore:
             if prof is None:
                 raise ValueError("해당 프로필을 찾을 수 없습니다.")
             self._apply_profile_to_active_locked(prof)
+            self._note_shown_locked()
             self._save_locked()
             self._invalidate_secrets_cache_locked()
             return self._public_profile(prof)
