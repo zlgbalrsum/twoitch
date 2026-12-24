@@ -63,7 +63,7 @@
     return row;
   });
 
-  // 단추 둘짜리 창. Esc 와 바깥 누르기는 「그대로」와 같아요.
+  // 단추 둘짜리 창. Esc 와 바깥 누르기는 「그대로」와 같아요. Tab 은 app.js 가 창 안에 가둬요.
   function question(id, onKeep, onGo) {
     const [title, about, note] = [make("h2", "modal-title", { id: `${id}Title` }), make("p", "hint"), make("p", "hint")];
     const names = make("ul", "keyvault-names");
@@ -81,10 +81,6 @@
     go.addEventListener("click", onGo);
     node.addEventListener("click", (ev) => ev.target === node && onKeep());
     node.addEventListener("keydown", (ev) => {
-      if (ev.key === "Tab") {
-        ev.preventDefault(); // 단추가 둘뿐이라 둘 사이만 오가요.
-        (document.activeElement === keep ? go : keep).focus();
-      }
       if (ev.key !== "Escape") return;
       ev.stopPropagation();
       onKeep();
