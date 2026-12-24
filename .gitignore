@@ -1,4 +1,5 @@
 logs/*.md
+문제-기록.txt
 __pycache__/
 *.pyc
 *.pyo
@@ -13,3 +14,8 @@ themes/custom.css
 .DS_Store
 Thumbs.db
 dist/
+# 묶음판을 푼 자리와 받아쓰기 모델
+runtime/
+투위치.exe
+stt-model-small/
+*.part

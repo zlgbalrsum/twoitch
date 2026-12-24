@@ -1,0 +1,76 @@
+/* 작은 곳만 견주기. 색은 theme.css, 크기는 design-shared.css 의 이름만 써요. */
+
+.roi-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tw-gap-in);
+}
+
+.roi-number {
+  flex: none;
+  min-width: var(--tw-icon-small);
+  border-radius: var(--tw-r-point);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--ds-text-tiny);
+  font-weight: var(--ds-weight-bold);
+  line-height: var(--tw-icon-small);
+  text-align: center;
+}
+
+/* 미리보기 그림에 딱 맞춰 얹는 판. 그릴 때만 눌려요 */
+.roi-layer {
+  position: absolute;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* 어떤 게임 화면 위에서도 보이게 밝은 선을 짙은 선으로 감싸요 */
+.roi-box {
+  position: absolute;
+  outline: var(--ds-frame-line) solid var(--tw-strip-icon);
+  box-shadow: 0 0 0 calc(2 * var(--ds-frame-line)) var(--tw-strip);
+}
+
+.roi-box > .roi-number {
+  position: absolute;
+  left: 0;
+  top: 100%;
+  margin-block: calc(2 * var(--ds-frame-line));
+  min-width: 16px;
+  line-height: 16px;
+}
+
+.roi-box[data-tag="above"] > .roi-number {
+  top: auto;
+  bottom: 100%;
+}
+
+.roi-box[data-tag="inside"] > .roi-number {
+  top: 0;
+}
+
+.roi-box.is-draft {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.preview-box.is-roi-drawing {
+  border-color: var(--accent-icon);
+}
+
+.is-roi-drawing .roi-layer {
+  cursor: crosshair;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+/* 그리는 동안만 안심 미리보기를 풀어요 */
+.preview-box.is-roi-drawing[data-shield] .preview-img {
+  filter: none;
+  transform: none;
+}
+
+.preview-box.is-roi-drawing[data-shield] .preview-shield-veil {
+  display: none;
+}

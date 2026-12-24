@@ -13,38 +13,31 @@
 
 :root,
 [data-theme] {
-  /* 배경 및 카드 */
-  /* --bg: #0f1117; */
-  /* --bg-elev: #141720; */
-  /* --card: #171a23; */
-  /* --card-glass: rgba(23, 26, 35, 0.86); */
-  /* --surface: #202432; */
-  /* --surface-hover: #272c3d; */
+  /* 바탕과 면 */
+  /* --bg: #1c1730; */
+  /* --panel: #2a1d44; */
+  /* --panel2: #342652; */
+  /* --head: #140e24; */
 
-  /* 테두리 */
-  /* --border: #2a3042; */
-  /* --border-strong: #374058; */
+  /* 선 */
+  /* --line: rgba(196, 180, 242, 0.17); */
+  /* --line2: rgba(196, 180, 242, 0.34); */
 
   /* 글자 */
-  /* --text: #e9ecf2; */
-  /* --text-sub: #9aa3b5; */
-  /* --text-muted: #7b8498; */
+  /* --text: #ded9ee; */
+  /* --muted: #b4accc; */
+  /* --title: #f1edfb; */
 
-  /* 강조 및 상태 색상 */
-  /* --accent: #5b7cfa; */
-  /* --accent-hover: #6d8bfb; */
-  /* --accent-soft: rgba(91, 124, 250, 0.16); */
-  /* --success: #38b27b; */
-  /* --warn: #e59f3c; */
-  /* --danger: #d95353; */
+  /* 강조 색 */
+  /* --accent: #9146ff; */
+  /* --accent-soft: #45326c; */
+  /* --accent-icon: #b18ef6; */
+  /* --green: #62d6a9; */
+  /* --red: #f2958d; */
 
-  /* 레이아웃 및 모서리 */
-  /* --topbar-h: 52px; */
-  /* --sidebar-w: 320px; */
-  /* --radius: 10px; */
-  /* --radius-sm: 7px; */
+  /* 설정 창 폭 */
+  /* --sidebar-w: 440px; */
 
   /* 글꼴 */
-  /* --font: 'Pretendard', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; */
-  /* --mono: ui-monospace, 'Cascadia Code', Consolas, 'Courier New', monospace; */
+  /* --font: 'Pretendard', 'Malgun Gothic', sans-serif; */
 }

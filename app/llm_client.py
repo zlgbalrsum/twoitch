@@ -20,6 +20,7 @@ from . import models as models_table
 from . import speed
 from .config import is_local_url
 from .netutil import (
+    AppSession,
     OUT_OF_CREDIT_MESSAGE,
     CancelledCall,
     call_cancellable,
@@ -204,6 +205,7 @@ _THINKING_LIMIT_MSG = (
 _GEMINI_SAFETY_REASONS = {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}
 
 _MAX_COMPLETION_RE = re.compile(r"^(?:gpt-(?:[5-9]|\d{2,})|o[1-9])")
+_GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?=-|$)")
 _GPT_VISION_RE = re.compile(r"^gpt-(?:4o|4\.1|4-turbo|4-vision|[5-9]|\d{2,})")
 _NON_CHAT_MODEL_TOKENS = (
     "embedding",
@@ -266,6 +268,40 @@ def _uses_max_completion_tokens(model: str) -> bool:
     return bool(_MAX_COMPLETION_RE.match(seg))
 
 
+def _takes_cache_marks(model: str) -> bool:
+    """지시문 덩이마다 캐시 표시를 받는 모델인지(gpt-5.6 부터). 그 전 모델은 표시 없이도 앞에서부터 맞춰 봐요."""
+    found = _GPT_VERSION_RE.match(str(model or "").strip().lower())
+    return bool(found) and (int(found.group(1)), int(found.group(2) or 0)) >= (5, 6)
+
+
+def _is_saver(cfg: dict[str, Any]) -> bool:
+    """「아끼기」를 골랐는지. 칸이 없거나 모르는 값이면 예전과 똑같은 요청을 보내요."""
+    return str(cfg.get("vision_cost") or "").strip().lower() == "saver"
+
+
+def _marked_system_messages(system_prompt: str) -> list[dict[str, Any]]:
+    """지시문을 「카드」와 「나머지」로 나눠 끝마다 캐시 표시를 답니다. 나눌 자리를 모르면 빈 목록.
+
+    한 지시문 안에서 조각만 나누면 캐시가 안 먹어서 지시문 자체를 둘로 보내요.
+    """
+    cut = int(getattr(system_prompt, "fixed_len", 0) or 0)
+    if not 0 < cut < len(system_prompt):
+        return []
+    return [
+        {"role": "system", "content": [{"type": "text", "text": text, "prompt_cache_breakpoint": {"mode": "explicit"}}]}
+        for text in (system_prompt[:cut], system_prompt[cut:])
+    ]
+
+
+def _join_system_messages(payload: dict[str, Any]) -> None:
+    """나눠 둔 지시문을 예전처럼 하나로 되돌리고 캐시 칸을 뺍니다."""
+    if payload.pop("prompt_cache_options", None) is None:
+        return
+    marked = [m for m in payload["messages"] if m.get("role") == "system"]
+    whole = "".join(part["text"] for m in marked for part in m["content"])
+    payload["messages"] = [{"role": "system", "content": whole}, *payload["messages"][len(marked) :]]
+
+
 def _infer_vision(model_id: str) -> bool | None:
     seg = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
     if not seg:
@@ -306,6 +342,12 @@ _schema_cache_lock = threading.Lock()
 _schema_fallback_cache: dict[tuple[str, str, str, str], str] = {}
 _thinking_cache_lock = threading.Lock()
 _thinking_unsupported_cache: set[tuple[str, str, str]] = set()
+_media_cache_lock = threading.Lock()
+_media_unsupported_cache: set[tuple[str, str, str]] = set()
+_MEDIA_ERROR_RE = re.compile(r"media[_\s]?resolution", re.IGNORECASE)
+# 구글은 칸 이름을 안 적고 「잘못된 인자」라고만 답할 때도 있어요. 거절당한 요청은 값이 안 나가서 빼고 한 번 더 보내요.
+# 진짜 까닭이 다른 칸일 수도 있어, 크기 칸만 빼서 통했을 때만 기억해요.
+_VAGUE_REFUSAL_RE = re.compile(r"request contains an invalid argument", re.IGNORECASE)
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high")  # 설정에서 고를 수 있는 생각 정도. 빈 값은 보내지 않음
 _GEMINI_THINKING_BUDGETS: dict[str, int] = {
     "none": 0,
@@ -332,6 +374,10 @@ _PARAM_REJECT_RE = re.compile(
     r"not\s+allowed|cannot\s+both|only\s+the\s+default|incompatible|instead",
     re.IGNORECASE,
 )
+_VALUE_REJECT_RE = re.compile(r"invalid\s+value|(?:supported|allowed|valid)\s+values|must\s+be\s+one\s+of|expected\s+one\s+of", re.IGNORECASE)
+_ALLOWED_VALUES_RE = re.compile(r"(?:values\s+are|one\s+of)\b(.*)", re.IGNORECASE | re.DOTALL)
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_TRUNCATED_MSG = "답변이 최대 출력 토큰에 걸려 뒷부분이 잘렸어요. 설정에서 최대 토큰을 늘려 주세요."
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504, 529})
 _STALE_RETRY_SEC = 2.0
 _STREAM_ERROR_RE = re.compile(
@@ -399,15 +445,54 @@ def clear_thinking_cache() -> None:
         _thinking_unsupported_cache.clear()
 
 
+def clear_media_cache() -> None:
+    """그림 크기 칸을 거절한 서버 목록을 비웁니다."""
+    with _media_cache_lock:
+        _media_unsupported_cache.clear()
+
+
 def clear_param_cache() -> None:
     """모델별로 기억해 둔 OpenAI 매개변수 조정 결과를 비웁니다."""
     with _openai_param_lock:
         _openai_param_fixes.clear()
 
 
-def _openai_param_fix(detail: str, payload: dict[str, Any]) -> str:
+def _openai_error_param(resp: requests.Response) -> str:
+    """오류에 딸려 온 칸 이름(error.param)을 읽습니다. 없으면 빈 값."""
+    try:
+        err = response_json(resp).get("error")
+        return str(err.get("param") or "") if isinstance(err, dict) else ""
+    except Exception:
+        return ""
+
+
+def _effort_value_fix(low: str, param: str, current: str) -> str:
+    """생각 깊이의 「값」을 거절한 오류면, 서버가 된다고 한 값 가운데 가장 가까운 것으로 바꾸는 조정 이름을 돌려줍니다."""
+    if not _VALUE_REJECT_RE.search(low):
+        return ""
+    listed = _ALLOWED_VALUES_RE.search(low)
+    allowed = [v for v in _EFFORT_ORDER if v != current and listed and re.search(rf"\b{v}\b", listed.group(1))]
+    named = "effort" in (param or low)
+    if not named and (param or not allowed or not re.search(rf"['\"`]{re.escape(current)}['\"`]", low)):
+        return ""
+    if not allowed:
+        return f"effort_{current}_low" if current in ("none", "minimal") else "drop_reasoning_effort"
+    at = _EFFORT_ORDER.index(current) if current in _EFFORT_ORDER else 0
+    # 똑같이 가까우면 덜 드는 쪽을 고르되, 생각을 아예 끄는 none 은 마지막이에요.
+    nearest = min(allowed, key=lambda v: (abs(_EFFORT_ORDER.index(v) - at), v == "none"))
+    return f"effort_{current}_{nearest}"
+
+
+def _openai_param_fix(detail: str, payload: dict[str, Any], param: str = "") -> str:
     """서버가 특정 매개변수를 거부한 오류면 어떤 조정이 필요한지 이름을 반환합니다."""
-    low = str(detail or "").lower()
+    param = str(param or "").lower()
+    if "prompt_cache_options" in payload and "prompt_cache" in f"{detail or ''} {param}".lower():
+        return "join_system"
+    if "reasoning_effort" in payload:
+        fix = _effort_value_fix(str(detail or "").lower(), param, str(payload["reasoning_effort"]))
+        if fix:
+            return fix
+    low = f"{detail or ''} {param}".lower()
     if not _PARAM_REJECT_RE.search(low):
         return ""
     if "max_tokens" in payload and "max_completion_tokens" in low:
@@ -417,7 +502,7 @@ def _openai_param_fix(detail: str, payload: dict[str, Any]) -> str:
     if "reasoning_effort" in payload and ("reasoning_effort" in low or "reasoning.effort" in low or "reasoning effort" in low):
         # 칸이 아니라 값만 거절한 것이면 빼지 않고 「낮음」으로 올려요. 빼면 모델 기본값(대개 보통)으로 더 오래 생각해요.
         if payload["reasoning_effort"] in ("none", "minimal") and re.search(r"\bvalues?\b", low):
-            return f"raise_effort_{payload['reasoning_effort']}"
+            return f"effort_{payload['reasoning_effort']}_low"
         return "drop_reasoning_effort"
     if "top_p" in payload and "top_p" in low:
         return "drop_top_p"
@@ -428,14 +513,23 @@ def _openai_param_fix(detail: str, payload: dict[str, Any]) -> str:
 
 def _apply_openai_param_fixes(payload: dict[str, Any], fixes: Iterable[str]) -> dict[str, Any]:
     out = dict(payload)
+    fixes = list(fixes)
+    effort_done = False
     for fix in fixes:
         if fix == "use_max_completion_tokens" and "max_tokens" in out:
             out["max_completion_tokens"] = out.pop("max_tokens")
         elif fix == "use_max_tokens" and "max_completion_tokens" in out:
             out["max_tokens"] = out.pop("max_completion_tokens")
-        elif fix.startswith("raise_effort_"):
-            if out.get("reasoning_effort") == fix[len("raise_effort_") :]:
-                out["reasoning_effort"] = "low"
+        elif fix == "join_system":
+            _join_system_messages(out)
+        elif fix.startswith("effort_"):
+            if effort_done or "reasoning_effort" not in out:
+                continue
+            effort_done = True
+            # none → minimal → low 처럼 두 번 옮긴 기억은 끝까지 따라가요(순서와 상관없이, 돌고 돌지는 않게).
+            steps = dict(f.split("_")[1:] for f in fixes if f.startswith("effort_"))
+            for _ in steps:
+                out["reasoning_effort"] = steps.get(out.get("reasoning_effort"), out.get("reasoning_effort"))
         elif fix.startswith("drop_"):
             out.pop(fix[len("drop_") :], None)
     return out
@@ -468,7 +562,7 @@ def _get_http_session() -> requests.Session:
         return requests.Session()
     sess = getattr(_http_local, "session", None)
     if sess is None or not isinstance(sess, _ORIG_REQUESTS_SESSION):
-        sess = requests.Session()
+        sess = AppSession()
         mount_cancellable(sess)
         _http_local.session = sess
     return sess
@@ -523,11 +617,22 @@ def _loads(raw: str) -> Any:
 
 
 _JSON_STR = r'"(?:[^"\\]|\\.)*"'
-_MISSING_TEXT_KEY_RE = re.compile(rf'("speaker"\s*:\s*{_JSON_STR}\s*,\s*)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
+_MISSING_TEXT_KEY_RE = re.compile(rf'(\{{\s*(?:"(?:speaker|tts)"\s*:\s*{_JSON_STR}\s*,\s*)+)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
+
+
+def _is_unfinished_json(raw: str) -> bool:
+    body = re.sub(r"^```\w*|```$", "", strip_think_block(raw).strip()).strip()
+    if not body.startswith("{"):
+        return False
+    try:
+        _loads(body)
+        return False
+    except ValueError:
+        return True
 
 
 def _restore_text_key(raw: str) -> str:
-    """{"speaker":"이름","대사"} 처럼 "text" 이름표만 빠진 답을 되살립니다. 올바른 JSON 에는 없는 꼴이라 멀쩡한 답은 그대로예요."""
+    """{"speaker":"이름","대사"} · {"speaker":"이름","tts":"소리","대사"} 처럼 "text" 이름표만 빠진 답을 되살립니다. 올바른 JSON 에는 없는 꼴이라 멀쩡한 답은 그대로예요."""
     return _MISSING_TEXT_KEY_RE.sub(r'\1"text":', raw)
 
 
@@ -663,7 +768,7 @@ class IncrementalMessageExtractor:
         self._obj_text_dirty = False
         self._obj_last_emitted_text = ""
         self._obj_last_emitted_speaker = ""
-        self._obj_key_may_be_text = False  # speaker 바로 뒤 이름표 자리 — "text" 가 빠지면 대사가 여기 와요
+        self._obj_key_may_be_text = False  # speaker · tts 바로 뒤 이름표 자리 — "text" 가 빠지면 대사가 여기 와요
 
     def _flush_text_delta(self) -> None:
         if self._on_text_delta is None or not self._obj_text_dirty:
@@ -886,7 +991,7 @@ class IncrementalMessageExtractor:
                             if self._obj_key_may_be_text and self._obj_last_key:
                                 self._start_text(self._obj_last_key)
                                 self._flush_text_delta()
-                            self._obj_key_may_be_text = self._obj_last_key == "speaker"
+                            self._obj_key_may_be_text = self._obj_last_key in ("speaker", "tts") and not self._obj_text_decoded
                             self._obj_expect_key = True
                             self._obj_after_colon = False
                             self._obj_last_key = ""
@@ -1301,6 +1406,7 @@ def read_usage(data: Any) -> dict[str, int] | None:
         out = {
             "input": num(oa, "prompt_tokens"),
             "cached": num(oa.get("prompt_tokens_details"), "cached_tokens"),
+            "cache_write": num(oa.get("prompt_tokens_details"), "cache_write_tokens"),
             "output": num(oa, "completion_tokens"),
             "think": num(oa.get("completion_tokens_details"), "reasoning_tokens"),
         }
@@ -1311,6 +1417,7 @@ def read_usage(data: Any) -> dict[str, int] | None:
         out = {
             "input": num(gem, "promptTokenCount"),
             "cached": num(gem, "cachedContentTokenCount"),
+            "cache_write": 0,
             "output": num(gem, "candidatesTokenCount") + think,
             "think": think,
         }
@@ -1838,7 +1945,10 @@ def call_llm(
         headers = {"Content-Type": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        # 캐시 표시는 공식 주소의 새 모델에만 보내요. 중계 · 사설 서버는 둘로 나눈 지시문을 거절할 수 있고 얻는 것도 없어요.
+        marks_cache = _is_saver(cfg) and models_table.is_official_openai(base) and _takes_cache_marks(model)
+        marked = _marked_system_messages(system_prompt) if marks_cache else []
+        messages: list[dict[str, Any]] = marked or [{"role": "system", "content": system_prompt}]
         for h in hist:
             role_raw = h.get("role")
             if role_raw not in ("user", "assistant"):
@@ -1862,6 +1972,9 @@ def call_llm(
             "messages": messages,
             "stream": False,
         }
+        if marked:
+            # 표시한 자리만 저장해요. 매번 바뀌는 대화와 그림에 저장 값(1.25배)을 내지 않아요.
+            payload["prompt_cache_options"] = {"mode": "explicit"}
         if _uses_max_completion_tokens(model):
             payload["max_completion_tokens"] = mtok
         else:
@@ -1892,11 +2005,20 @@ def call_llm(
     payload_variants: list[tuple[str, dict[str, Any]]] = []
     schema_cache_key: tuple[str, str, str, str] | None = None
     think_cache_key: tuple[str, str, str] | None = None
+    media_cache_key: tuple[str, str, str] | None = None
     if provider in ("gemini_native", "vertex_sa"):
         g_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or models_table.GEMINI_CHAT).strip()
         g_base = _schema_cache_base(
             str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
         )
+        # 글을 읽거나 대신 누를 때는 작은 글자가 보여야 해서 예전 크기 그대로 보내요.
+        if _is_saver(cfg) and b64_img is not None and not pilot_enabled and norm_read_mode == "off":
+            m_key = (provider, g_base, g_model.lower())
+            with _media_cache_lock:
+                m_blocked = m_key in _media_unsupported_cache
+            if not m_blocked:
+                payload["generationConfig"] = {**payload["generationConfig"], "mediaResolution": "MEDIA_RESOLUTION_MEDIUM"}
+                media_cache_key = m_key
         if reasoning_effort in _GEMINI_THINKING_BUDGETS and not _is_test:
             t_key = (provider, g_base, g_model.lower())
             with _thinking_cache_lock:
@@ -2019,6 +2141,24 @@ def call_llm(
             except Exception:
                 pass
 
+    media_doubt = False  # 칸 이름 없는 거절이라 크기 칸을 빼 보고 답을 기다리는 중
+
+    def _remember_media_refusal() -> None:
+        if media_cache_key is None:
+            return
+        with _media_cache_lock:
+            if len(_media_unsupported_cache) >= _SCHEMA_CACHE_MAX:
+                _media_unsupported_cache.clear()
+            _media_unsupported_cache.add(media_cache_key)
+
+    def _drop_gen_field(field: str, from_idx: int) -> None:
+        """현재 및 이후 변형의 generationConfig 에서 거절당한 칸을 뺍니다."""
+        for r_idx in range(from_idx, len(payload_variants)):
+            rm, rp = payload_variants[r_idx]
+            rg = rp.get("generationConfig")
+            if isinstance(rg, dict) and field in rg:
+                payload_variants[r_idx] = (rm, {**rp, "generationConfig": {k: v for k, v in rg.items() if k != field}})
+
     stream_result_text: str | None = None
     for v_idx in range(len(payload_variants)):
         v_mode, active_payload = payload_variants[v_idx]
@@ -2108,7 +2248,7 @@ def call_llm(
                 headers["Authorization"] = f"Bearer {access_token}"
                 continue
             if provider == "openai_compat" and resp.status_code in (400, 422):
-                fix = _openai_param_fix(_extract_error_detail(resp), active_payload)
+                fix = _openai_param_fix(_extract_error_detail(resp), active_payload, _openai_error_param(resp))
                 if fix and fix not in tried_param_fixes:
                     tried_param_fixes.add(fix)
                     _close_resp(resp)
@@ -2121,7 +2261,24 @@ def call_llm(
                             _openai_param_fixes.clear()
                         _openai_param_fixes[param_cache_key] = _openai_param_fixes.get(param_cache_key, frozenset()) | {fix}
                     continue
+            if media_doubt and resp.status_code < 400:
+                media_doubt = False
+                _remember_media_refusal()
+            elif media_doubt and resp.status_code in (400, 422):
+                media_doubt = False  # 빼도 거절됐으니 다른 까닭이 있어요. 다음에도 작은 크기로 보내 봐요.
             gen_cfg_cur = active_payload.get("generationConfig")
+            if resp.status_code in (400, 422) and isinstance(gen_cfg_cur, dict) and "mediaResolution" in gen_cfg_cur:
+                refusal_detail = _extract_error_detail(resp)
+                named = bool(_MEDIA_ERROR_RE.search(refusal_detail))
+                if named or _VAGUE_REFUSAL_RE.search(refusal_detail):
+                    _close_resp(resp)
+                    if named:
+                        _remember_media_refusal()
+                    else:
+                        media_doubt = True
+                    _drop_gen_field("mediaResolution", v_idx)
+                    active_payload = payload_variants[v_idx][1]
+                    continue
             if (
                 resp.status_code in (400, 422)
                 and isinstance(gen_cfg_cur, dict)
@@ -2135,16 +2292,7 @@ def call_llm(
                         if len(_thinking_unsupported_cache) >= _SCHEMA_CACHE_MAX:
                             _thinking_unsupported_cache.clear()
                         _thinking_unsupported_cache.add(think_cache_key)
-                # 현재 및 이후 변형에서 thinkingConfig 제거 후 동일 스키마 변형 재시도
-                for r_idx in range(v_idx, len(payload_variants)):
-                    rm, rp = payload_variants[r_idx]
-                    rg = rp.get("generationConfig")
-                    if isinstance(rg, dict) and "thinkingConfig" in rg:
-                        rp_copy = dict(rp)
-                        rg_copy = dict(rg)
-                        rg_copy.pop("thinkingConfig", None)
-                        rp_copy["generationConfig"] = rg_copy
-                        payload_variants[r_idx] = (rm, rp_copy)
+                _drop_gen_field("thinkingConfig", v_idx)
                 active_payload = payload_variants[v_idx][1]
                 continue
             if use_stream and (
@@ -2154,6 +2302,7 @@ def call_llm(
                 _close_resp(resp)
                 _mark_stream_unsupported()
                 use_stream = False
+                media_doubt = False  # 바뀐 것이 두 가지라 크기 칸 탓인지 몰라요. 다음 요청에서 가려요.
                 continue
             if resp.status_code < 400 and callable(on_open):
                 on_open()
@@ -2245,6 +2394,7 @@ def call_llm(
                 fallback_direct: str | None = None
                 has_reasoning = False
                 finish_reason: Any = None
+                saw_done = False
                 block_reason: str = ""
                 usage_event: dict[str, Any] | None = None
                 stream_error_msg: str = ""
@@ -2276,6 +2426,7 @@ def call_llm(
                                 continue
                             if data_str == "[DONE]":
                                 parsed_any = True
+                                saw_done = True
                                 break
                             try:
                                 ev_obj = json.loads(data_str)
@@ -2378,7 +2529,10 @@ def call_llm(
                     if stream_error_msg:
                         interrupted = redact(f"답변 도중 서버 오류가 나서 받은 데까지만 보여 드려요: {stream_error_msg}", secrets)[:300]
                     elif str(finish_reason or "") in ("length", "MAX_TOKENS"):
-                        interrupted = "답변이 최대 출력 토큰에 걸려 뒷부분이 잘렸어요. 설정에서 최대 토큰을 늘려 주세요."
+                        interrupted = _TRUNCATED_MSG
+                    elif not interrupted and not finish_reason and not saw_done and _is_unfinished_json(joined):
+                        # 오류 없이 조용히 끝나는 끊김이에요(중계 서버가 자주 그래요).
+                        interrupted = "답변이 중간에 끊겨 받은 데까지만 보여 드려요."
                     if interrupted:
                         _warn(interrupted)
                     stream_result_text = joined
@@ -2460,9 +2614,11 @@ def call_llm(
     _note_usage(data)
 
     try:
-        if provider in ("gemini_native", "vertex_sa"):
-            return _finish(_extract_gemini_text(data))
-        return _finish(_extract_openai_text(data))
+        text = _finish(_extract_gemini_text(data) if provider in ("gemini_native", "vertex_sa") else _extract_openai_text(data))
+        first = next(iter(data.get("choices") or data.get("candidates") or []), None)
+        if isinstance(first, dict) and str(first.get("finish_reason") or first.get("finishReason") or "") in ("length", "MAX_TOKENS"):
+            _warn(_TRUNCATED_MSG)
+        return text
     except LLMError as exc:
         raise LLMError(redact(str(exc), secrets), status_code=resp.status_code) from exc
 

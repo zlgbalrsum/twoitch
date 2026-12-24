@@ -1,0 +1,55 @@
+"""찍는 방식 고르기. "screen" 은 창이 있는 화면 자리를, "window" 는 그 창만 찍어요. 고리 이름은 features/__init__.py 에 있어요."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .. import capture
+
+DEFAULTS: dict[str, Any] = {"capture_method": "screen"}
+
+_engine: Any = None
+
+
+def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
+    method = raw.get("capture_method")
+    cfg["capture_method"] = method if method in capture.METHODS else "screen"
+
+
+def bind(engine: Any, store: Any, hotkeys: Any) -> None:
+    global _engine
+    _engine = engine
+    capture.on_fallback = _tell_fallback
+    capture.keep_open = lambda: _watching(engine)
+    on_config(store.get_config())
+
+
+def on_config(cfg: dict[str, Any]) -> None:
+    capture.set_method(str(cfg.get("capture_method") or "screen"))
+
+
+def _tell_fallback() -> None:
+    if _engine is not None:
+        _engine.emit_notice("창만 찍지 못해서 화면 자리로 찍고 있어요. 위에 겹친 창도 같이 찍힐 수 있어요.", "warn")
+
+
+def _watching(engine: Any) -> bool:
+    # 값만 잠깐 봐요. 엔진 잠금을 잡으면 서로 기다리다 멈출 수 있어요.
+    return bool((engine._running and not engine._paused) or engine._pilot_active_locked())
+
+
+def state_extra() -> dict[str, Any] | None:
+    """「창만」일 때만 상태를 줘요. 멈추면 엔진이 상태를 꼭 다시 보내니, 그때 찍기 세션도 닫아요."""
+    if capture.get_method() != "window":
+        return None
+    if _engine is not None and not _watching(_engine):
+        capture.close_window_shots()  # 열린 것이 없으면 거의 공짜예요. 막 찍기 시작한 것도 이걸로 알아채요.
+    info = capture.window_info()
+    return {"fallback": info["fallback"], "border": info["border"], "hdr": info["hdr"]}
+
+
+def _get_support(handler: Any, query: str) -> None:
+    handler._send_json(capture.window_support())
+
+
+GET_ROUTES = {"/api/capture/support": _get_support}

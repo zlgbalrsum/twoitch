@@ -1,0 +1,56 @@
+/* 콘 묶음 넣고 빼기. 색은 theme.css, 크기는 design-shared.css 의 이름만 써요. */
+.pack-box,
+.pack-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tw-gap-in);
+  min-width: 0;
+}
+
+.pack-list {
+  gap: var(--ds-space-sm);
+}
+
+.pack-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--tw-gap-in) var(--ds-space-sm);
+  padding: var(--ds-space-sm) var(--ds-space-gap);
+  border: var(--ds-size-hair) solid var(--line);
+  border-radius: var(--ds-radius-control);
+  background: var(--deep);
+}
+
+.pack-row > .check-row {
+  min-width: 0;
+}
+
+.pack-name {
+  overflow: hidden;
+  font-weight: var(--ds-weight-bold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pack-row.is-off .pack-name {
+  color: var(--muted);
+  font-weight: var(--ds-weight-normal);
+}
+
+.pack-count {
+  flex: none;
+}
+
+.pack-tools {
+  display: flex;
+  gap: var(--ds-space-xs);
+}
+
+.pack-memo {
+  grid-column: 1 / -1;
+}
+
+.sticker-tile.is-pack-off :is(.sticker-thumb, .sticker-tile-name) {
+  opacity: var(--ds-state-disabled);
+}

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>투위치</title>
-  <meta id="themeColorMeta" name="theme-color" content="#1C1E21">
+  <meta id="themeColorMeta" name="theme-color"><!-- 값은 theme.css 의 방송 띠 색을 app.js 가 넣어요 -->
   <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="/favicon.svg?theme=default">
   <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/favicon.png?theme=default&size=256">
   <link id="appFaviconPng48" rel="icon" type="image/png" sizes="48x48" href="/favicon.png?theme=default&size=48">
@@ -58,7 +58,21 @@
       } catch (e) {}
     })();
   </script>
-    <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./design-shared.css">
+  <link rel="stylesheet" href="./theme.css">
+  <link rel="stylesheet" href="./icons.css">
+  <link rel="stylesheet" href="./parts.css">
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./features/capture.css">
+  <link rel="stylesheet" href="./features/voicefast.css">
+  <link rel="stylesheet" href="./features/stickerpacks.css">
+  <link rel="stylesheet" href="./features/chatter.css">
+  <link rel="stylesheet" href="./features/hotkeys.css">
+  <link rel="stylesheet" href="./features/vision.css">
+  <link rel="stylesheet" href="./features/ptt.css">
+  <link rel="stylesheet" href="./features/overlay.css">
+  <link rel="stylesheet" href="./features/livechat.css">
+  <link rel="stylesheet" href="./features/roi.css">
   <link rel="stylesheet" href="/custom-theme.css">
 </head>
 <body>
@@ -78,13 +92,13 @@
         <div class="status-pill" id="statusPill" data-status="idle" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
           <span class="status-text" id="statusText">대기 중</span>
+          <span class="status-target" id="statusTarget" aria-hidden="true" hidden></span>
         </div>
         <span class="counter-badge mono" id="counterBadge" title="이번 세션 AI 전송 횟수">전송 0 / 60</span>
       </div>
       <div class="topbar-right" role="toolbar" aria-label="빠른 조작">
-        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" data-icon="eye" title="지금 화면을 보고 반응해요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
-        <button type="button" class="btn tb-btn btn-icon" id="btnPause" data-icon="pause" title="일시정지 (F9)" aria-label="일시정지" aria-keyshortcuts="F9" disabled>일시정지</button>
-        <span class="tb-sep" aria-hidden="true"></span>
+        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" data-hotkey="capture" data-icon="eye" title="지금 화면을 보고 반응해요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
+        <button type="button" class="btn tb-btn btn-icon" id="btnPause" data-hotkey="pause" data-icon="pause" title="일시정지 (F9)" aria-label="일시정지" aria-keyshortcuts="F9" disabled>일시정지</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTtsToggle" data-icon="volume" aria-pressed="false" title="음성(TTS) 켜기/끄기" aria-label="음성">음성</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTtsSkip" data-icon="skip" title="다음 대사로 건너뛰기" aria-label="다음 대사" hidden>다음</button>
         <button type="button" class="btn btn-danger tb-btn btn-icon" id="btnTtsStop" data-icon="stop" title="음성 재생 정지" aria-label="음성 정지" hidden>정지</button>
@@ -136,7 +150,7 @@
                   </select>
                   <button type="button" class="btn btn-xs" id="btnExportSession" data-icon="download" title="현재 대화방 내보내기" disabled>내보내기</button>
                 </span>
-                <button type="button" class="btn btn-danger btn-xs session-delete-btn" id="btnSessionDelete" disabled>삭제</button>
+                <button type="button" class="btn btn-danger btn-xs btn-icon session-delete-btn" id="btnSessionDelete" data-icon="trash" title="현재 대화방 삭제" disabled>삭제</button>
               </div>
               <div class="input-row session-rename-row" id="sessionRenameRow" hidden>
                 <input type="text" id="sessionRenameInput" class="control control-compact" maxlength="60" autocomplete="off" placeholder="새 대화방 이름" aria-label="새 대화방 이름">
@@ -170,9 +184,11 @@
                 <span class="hint" id="watchModeVideoHint" hidden>자막(CC)을 켜 두면 가사·대사까지 같이 보며 반응해요.</span>
               </div>
 
+              <div data-slot="capture"></div>
+
               <div class="btn-row">
-                <button type="button" class="btn btn-success btn-sm flex-1" id="btnStart">감시 시작</button>
-                <button type="button" class="btn btn-danger btn-sm flex-1" id="btnStop" disabled>감시 중지</button>
+                <button type="button" class="btn btn-success btn-sm flex-1" id="btnStart">보기 시작</button>
+                <button type="button" class="btn btn-danger btn-sm flex-1" id="btnStop" disabled>보기 멈춤</button>
               </div>
 
               <label class="check-row">
@@ -182,7 +198,7 @@
 
               <div class="preview-box" id="previewBox" data-shield="none">
                 <img id="previewImg" class="preview-img" alt="게임 창 미리보기" hidden>
-                <div class="preview-empty" id="previewEmpty">감시를 시작하면 화면 미리보기가 표시됩니다.</div>
+                <div class="preview-empty" id="previewEmpty">보기를 시작하면 화면 미리보기가 표시됩니다.</div>
                 <div class="preview-shield-veil" id="previewShieldVeil" aria-hidden="true">화면 가림 · 마우스를 올리면 잠깐 보여요</div>
                 <span class="pilot-target-dot" id="pilotTargetDot" aria-hidden="true" hidden></span>
               </div>
@@ -214,9 +230,11 @@
                 </div>
               </div>
 
+              <div data-slot="roi"></div>
+
               <div class="divider"></div>
               <div class="btn-row">
-                <button type="button" class="btn btn-sm flex-1" data-action="quit-app" title="감시를 멈추고 프로그램을 완전히 꺼요">투위치 종료</button>
+                <button type="button" class="btn btn-sm flex-1" data-action="quit-app" title="보기를 멈추고 프로그램을 완전히 꺼요">투위치 종료</button>
               </div>
             </div>
           </details>
@@ -394,6 +412,8 @@
                 </div>
                 <p class="hint">Cloudflare 중계서버가 자체 비밀번호만 받는 방식이면 「OpenAI 호환」이나 「Gemini 공식」 탭을, 서비스 계정 JSON을 직접 쓰는 방식이면 이 탭을 고르세요.</p>
               </div>
+
+              <div data-slot="vision"></div>
 
               <div class="btn-row">
                 <button type="button" class="btn btn-primary btn-sm flex-1" id="btnSaveConfig">설정 저장</button>
@@ -607,11 +627,11 @@
             <div class="panel-body">
               <div class="tts-switches">
                 <label class="check-row">
-                  <input type="checkbox" id="chkTtsEnabled">
+                  <input type="checkbox" class="switch" id="chkTtsEnabled">
                   <span>음성 켜기</span>
                 </label>
                 <label class="check-row">
-                  <input type="checkbox" id="chkTtsAutoPlay" checked>
+                  <input type="checkbox" class="switch" id="chkTtsAutoPlay" checked>
                   <span>새 답장 자동 재생</span>
                 </label>
               </div>
@@ -802,6 +822,8 @@
                 </div>
               </div>
 
+              <div data-slot="voicefast"></div>
+
               <div class="tts-cache-row">
                 <span class="hint mono" id="ttsCacheInfo">캐시: 0개 (0 KB)</span>
                 <button type="button" class="btn btn-xs tts-cache-clear-btn" id="btnClearTtsCache">비우기</button>
@@ -812,6 +834,8 @@
               </div>
             </div>
           </details>
+
+          <div data-slot="ptt"></div>
           </section>
 
           <section class="tab-page" id="pageLook" role="tabpanel" aria-labelledby="tabLook" data-tab-page="look" hidden>
@@ -1032,6 +1056,8 @@
                 </div>
               </div>
 
+              <div data-slot="stickerpacks"></div>
+
               <div class="field">
                 <div class="dropzone sticker-dropzone" id="stickerDropzone" role="button" tabindex="0" aria-label="스티커 이미지를 끌어 놓거나 눌러서 여러 장 선택">
                   <span class="dropzone-title">이미지를 끌어 놓거나 클릭</span>
@@ -1065,12 +1091,17 @@
               <p class="hint">정지 이미지(PNG/JPG/WebP)와 움직이는 GIF/WebP를 지원해요. 내 PC에만 저장돼 공유 폴더에는 포함되지 않아요.</p>
             </div>
           </details>
+
+          <div data-slot="overlay"></div>
+          <div data-slot="livechat"></div>
           </section>
 
           <section class="tab-page" id="pageAuto" role="tabpanel" aria-labelledby="tabAuto" data-tab-page="auto" hidden>
           <details class="panel" id="panelAuto" open>
             <summary class="panel-summary">자동 반응 · 요금 절약</summary>
             <div class="panel-body">
+              <div data-slot="chatter"></div>
+
               <div class="field">
                 <div class="field-head">
                   <label class="field-label" for="cooldownSec">쿨다운 (초)</label>
@@ -1229,10 +1260,12 @@
             </div>
           </details>
 
+          <div data-slot="hotkeys"></div>
+
           <details class="panel" id="panelPilot" open>
             <summary class="panel-summary">대리 플레이 (실험)</summary>
             <div class="panel-body">
-              <div class="pilot-warn" role="note">싱글 스토리·비주얼노벨 게임 전용이에요. 온라인·안티치트 보호 게임에서는 쓰지 마세요. F9를 누르면 언제든 멈출 수 있어요. (마우스 정지는 아래 옵션에서 켤 수 있어요.)</div>
+              <div class="pilot-warn" role="note">싱글 스토리·비주얼노벨 게임 전용이에요. 온라인·안티치트 보호 게임에서는 쓰지 마세요. <span data-hotkey="pause">F9</span>를 누르면 언제든 멈출 수 있어요. (마우스 정지는 아래 옵션에서 켤 수 있어요.)</div>
 
               <label class="check-row">
                 <input type="checkbox" id="chkPilotEnabled">
@@ -1417,7 +1450,7 @@
                   <div>
                     <h2 class="onboarding-title">같이 볼 준비를 해요</h2>
                     <p class="onboarding-sub">세 가지만 맞추면 캐릭터가 게임 화면을 같이 보며 말을 걸어요.</p>
-                    <p class="onboarding-sub">감시하는 동안 고른 창의 화면이 연결한 외부 AI 로 나가요. 그 위에 겹친 다른 창과 알림도 같이 찍히니, 보이면 안 되는 것은 치워 주세요.</p>
+                    <p class="onboarding-sub">보는 동안 고른 창의 화면이 연결한 외부 AI 로 나가요. 찍는 방식이 「화면 자리」면 그 위에 겹친 다른 창과 알림도 같이 찍히니, 보이면 안 되는 것은 치워 주세요.</p>
                   </div>
                 </div>
                 <ol class="onboarding-steps" id="onboardingSteps">
@@ -1445,7 +1478,7 @@
                     <button type="button" class="onboarding-step" data-onboard-step="run" data-onboard-tab="watch">
                       <span class="step-num mono" aria-hidden="true">3</span>
                       <span class="step-body">
-                        <strong>감시 시작</strong>
+                        <strong>보기 시작</strong>
                         <span>화면이 바뀌면 반응하고, 언제든 말을 걸 수 있어요.</span>
                       </span>
                       <span class="step-state" aria-hidden="true"></span>
@@ -1470,7 +1503,7 @@
             </div>
           </div>
 
-          <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" data-icon="arrow-down" hidden>최신 글로 이동</button>
+          <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden><span class="scroll-bottom-face" id="scrollBottomFace" data-icon="arrow-down">최신 글로 이동</span></button>
 
           <div class="pilot-confirm-wrap banner" id="pilotConfirmBanner" role="region" aria-label="대리 플레이 확인 요청" hidden>
             <div class="pilot-confirm-inner">
@@ -1507,8 +1540,8 @@
                       <input type="checkbox" id="chkFlexOnce">
                       <span class="chip-toggle-face" data-icon="clock">천천히 반값</span>
                     </label>
-                    <button type="button" class="btn btn-ghost btn-xs" id="btnQuickChips" data-icon="bolt" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
-                    <button type="button" class="btn btn-ghost btn-xs composer-sticker-btn" id="btnStickerPicker" data-icon="sticker" aria-expanded="false" aria-controls="stickerPopover" title="스티커 보내기">스티커</button>
+                    <button type="button" class="btn btn-icon" id="btnQuickChips" data-icon="bolt" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
+                    <button type="button" class="btn btn-icon composer-sticker-btn" id="btnStickerPicker" data-icon="sticker" aria-expanded="false" aria-controls="stickerPopover" title="스티커 보내기">스티커</button>
                     <div class="pilot-quick-actions" id="pilotQuickActions" hidden>
                       <button type="button" class="btn btn-xs" id="btnQuickPilotStep">대신 누르기</button>
                       <button type="button" class="btn btn-xs btn-success" id="btnQuickPilotStart">자동 시작</button>
@@ -1552,8 +1585,8 @@
         </div>
       </div>
       <dl class="shortcuts-list">
-        <div class="shortcuts-row"><dt><kbd>F8</kbd></dt><dd>지금 보기</dd></div>
-        <div class="shortcuts-row"><dt><kbd>F9</kbd></dt><dd>일시정지 / 대리 플레이 중지</dd></div>
+        <div class="shortcuts-row"><dt><kbd data-hotkey="capture">F8</kbd></dt><dd>지금 보기</dd></div>
+        <div class="shortcuts-row"><dt><kbd data-hotkey="pause">F9</kbd></dt><dd>일시정지 / 대리 플레이 중지</dd></div>
         <div class="shortcuts-row"><dt><kbd>Enter</kbd></dt><dd>전송</dd></div>
         <div class="shortcuts-row"><dt><kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>줄바꿈</dd></div>
         <div class="shortcuts-row"><dt><kbd>/</kbd></dt><dd>입력창으로 가기</dd></div>
@@ -1570,5 +1603,15 @@
   <div class="toast-stack" id="toastStack" role="region" aria-label="알림" aria-live="polite"></div>
   <script src="./shared-info.js" defer></script>
   <script src="./app.js" defer></script>
+  <script src="./features/capture.js" defer></script>
+  <script src="./features/voicefast.js" defer></script>
+  <script src="./features/stickerpacks.js" defer></script>
+  <script src="./features/chatter.js" defer></script>
+  <script src="./features/hotkeys.js" defer></script>
+  <script src="./features/vision.js" defer></script>
+  <script src="./features/ptt.js" defer></script>
+  <script src="./features/overlay.js" defer></script>
+  <script src="./features/livechat.js" defer></script>
+  <script src="./features/roi.js" defer></script>
 </body>
 </html>

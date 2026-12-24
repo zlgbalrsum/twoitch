@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
+from collections.abc import Iterable
 import copy
 import ctypes
 from ctypes import wintypes
@@ -20,9 +22,10 @@ from typing import Any
 import urllib.parse
 import uuid
 
+from . import features
 from . import models
 from . import speed
-from .storage import atomic_write_json
+from .storage import atomic_write_bytes, atomic_write_json, replace_with_retry
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -56,6 +59,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reasoning_effort": "",  # "" | "none"(끄기) | "minimal" | "low" | "medium" | "high"
     "stream_enabled": True,
     **speed.DEFAULTS,  # 답 받는 속도 (채팅 · 기억 요약마다 standard | flex) · 기다릴 분 · 넘었을 때
+    **features.DEFAULTS,
     "notify_sound": "soft",  # "off" | "soft" | "pop"
     "notify_volume": 0.5,
     "memory_enabled": True,
@@ -83,6 +87,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "speaker_colors": {},
     "sticker_mode": "auto",  # "off" | "auto" | "on"
     "stickers": [],
+    "sticker_packs": [{"id": "base", "name": "기본", "on": True, "memo": ""}],  # 스티커 묶음. 스티커의 pack 칸이 이 id 를 가리켜요
     "layout_mode": "split",  # "split" | "theater"
     "theater_ratio": 64,
     "dock_aspect": "native",  # "native" | "16:9" | "fill"
@@ -101,6 +106,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cards_dir": "",
     "api_profiles": [],
     "active_profile_id": "",
+    "update_check": True,  # 하루 한 번 GitHub 에 새 판 번호만 물어보기
+    "last_process": "",  # 지난번에 본 프로그램의 파일 이름. 다음에 켤 때 그 창을 미리 골라 둬요.
     "persona_name": "",
     "persona_desc": "",
     "author_note": "",
@@ -152,12 +159,16 @@ VALID_TTS_VOICE_LANGS = {"", "ja", "ko", "en"}
 VALID_ELEVENLABS_TEXT_NORMS = {"auto", "on", "off"}
 MAX_SPEAKER_AVATARS = 120
 MAX_SPEAKER_COLORS = 120
-MAX_STICKERS = 120
+MAX_STICKERS = 600  # 저장하는 수예요. 지시문에는 켜진 것 60개까지만 실어요(card_loader)
+MAX_STICKER_PACKS = 20  # 「기본」 포함
+MAX_PACK_MEMO = 120
+BASE_PACK = "base"  # 하나씩 올린 스티커가 들어가는 「기본」 묶음
 MAX_TTS_VOICES = 120
 _AVATAR_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp)$")
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-f]{6}$")
 _SHORT_HEX_RE = re.compile(r"^#[0-9a-f]{3}$")
 _STICKER_ID_RE = re.compile(r"^st_[a-f0-9]{8}$")
+_PACK_ID_RE = re.compile(r"^pk_[a-f0-9]{8}$")
 _STICKER_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp|gif|jpg|jpeg)$")
 _SESSION_ID_RE = re.compile(r"^s_[a-f0-9]{10}$")
 _SPEAKER_PREFIX_TAG_RE = re.compile(r"^\s*(?:\[[^\]]{1,24}\]\s*)+")
@@ -241,7 +252,44 @@ def _sanitize_speaker_colors(raw: Any) -> dict[str, str]:
     return out
 
 
-def _sanitize_stickers(raw: Any) -> list[dict[str, Any]]:
+def _one_line(val: Any, limit: int) -> str:
+    """지시문에 실리는 짧은 글을 한 줄로 접어요. 줄바꿈이 남으면 남이 만든 묶음이 지시문에 새 절을 끼워 넣을 수 있어요."""
+    return " ".join(str(val or "").split())[:limit].strip()
+
+
+def _sticker_labels(item: dict[str, Any]) -> dict[str, str]:
+    return {
+        "name": _one_line(item.get("name"), 32) or "스티커",
+        "speaker": _one_line(item.get("speaker"), 40),
+        "hint": _one_line(item.get("hint"), 80),
+    }
+
+
+def _sanitize_sticker_packs(raw: Any) -> list[dict[str, Any]]:
+    """「기본」 묶음이 늘 맨 앞에 하나 있어요. 묶음 칸이 없던 옛 설정 파일도 「기본」 하나로 열려요."""
+    base = {"id": BASE_PACK, "name": "기본", "on": True, "memo": ""}
+    out = [base]
+    seen: set[str] = set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip().lower()
+        on = _to_bool(item.get("on"), True)
+        memo = _one_line(item.get("memo"), MAX_PACK_MEMO)
+        if pid in seen:
+            continue
+        if pid == BASE_PACK:
+            base.update(on=on, memo=memo)
+        elif _PACK_ID_RE.fullmatch(pid) and len(out) < MAX_STICKER_PACKS:
+            out.append({"id": pid, "name": _one_line(item.get("name"), 32) or "묶음", "on": on, "memo": memo})
+        else:
+            continue
+        seen.add(pid)
+    return out
+
+
+def _sanitize_stickers(raw: Any, packs: Iterable[str] = ()) -> list[dict[str, Any]]:
+    known = set(packs)
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
@@ -258,17 +306,14 @@ def _sanitize_stickers(raw: Any) -> list[dict[str, Any]]:
         if not _STICKER_FILENAME_RE.fullmatch(fn):
             continue
         seen.add(sid)
-        name = (str(item.get("name") or "").strip() or "스티커")[:32]
-        speaker = str(item.get("speaker") or "").strip()[:40]
-        hint = str(item.get("hint") or "").strip()[:80]
+        pack = str(item.get("pack") or "").strip().lower()
         out.append(
             {
                 "id": sid,
-                "name": name,
-                "speaker": speaker,
-                "hint": hint,
+                **_sticker_labels(item),
                 "filename": fn,
                 "animated": bool(item.get("animated", False)),
+                "pack": pack if pack in known else BASE_PACK,
             }
         )
     return out
@@ -286,12 +331,14 @@ _EXPORT_EXCLUDE_KEYS: frozenset[str] = frozenset(
         "api_profiles",
         "active_profile_id",
         "active_session_id",
+        "last_process",
         "card_path",
         "cards_dir",
         "st_dir",
         "speaker_avatars",
         "speaker_colors",
         "stickers",
+        "sticker_packs",
         "tts_default_voice",
         "tts_voice_map",
         "vertex_sa_json",
@@ -881,7 +928,8 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
     sticker_mode = str(raw.get("sticker_mode", cfg["sticker_mode"])).strip()
     if sticker_mode in VALID_STICKER_MODES:
         cfg["sticker_mode"] = sticker_mode
-    cfg["stickers"] = _sanitize_stickers(raw.get("stickers"))
+    cfg["sticker_packs"] = _sanitize_sticker_packs(raw.get("sticker_packs"))
+    cfg["stickers"] = _sanitize_stickers(raw.get("stickers"), [p["id"] for p in cfg["sticker_packs"]])
     layout_mode = str(raw.get("layout_mode", cfg["layout_mode"])).strip()
     if layout_mode in VALID_LAYOUT_MODES:
         cfg["layout_mode"] = layout_mode
@@ -922,6 +970,10 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["cards_dir"] = raw["cards_dir"].strip()[:1024]
     if isinstance(raw.get("active_profile_id"), str):
         cfg["active_profile_id"] = raw["active_profile_id"].strip()[:64]
+    if isinstance(raw.get("update_check"), bool):
+        cfg["update_check"] = raw["update_check"]
+    if isinstance(raw.get("last_process"), str):
+        cfg["last_process"] = raw["last_process"].strip()[:120]
     if isinstance(raw.get("persona_name"), str):
         cfg["persona_name"] = raw["persona_name"].strip()[:32]
     if isinstance(raw.get("persona_desc"), str):
@@ -966,6 +1018,7 @@ def _sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
         if vv_u:
             cfg["voicevox_base_url"] = _sanitize_url(vv_u, cfg["voicevox_base_url"])
     cfg["api_profiles"] = []
+    features.sanitize(raw, cfg)
 
     return cfg
 
@@ -1085,7 +1138,7 @@ def key_origin(cfg: dict[str, Any], slot: str) -> str:
 
 
 _ADJUST_SKIP_KEYS = frozenset(
-    {"api_profiles", "active_profile_id", "active_session_id", "speaker_avatars", "speaker_colors", "stickers", "tts_voice_map"}
+    {"api_profiles", "active_profile_id", "active_session_id", "speaker_avatars", "speaker_colors", "stickers", "sticker_packs", "tts_voice_map"}
 )
 
 
@@ -1118,6 +1171,9 @@ def describe_adjustments(patch: Any, applied: dict[str, Any]) -> list[dict[str, 
     return out
 
 
+_ENC_VALUE_RE = re.compile(r'"\w+_enc":\s*"([^"]+)"')
+
+
 class ConfigStore:
     """스레드 안전 설정 저장소 (API 키는 DPAPI 암호문으로만 저장)."""
 
@@ -1140,6 +1196,8 @@ class ConfigStore:
         }
         self._load_backup_failed = False
         self._unread = False
+        self._file_ok = False  # 디스크의 설정 파일이 제대로 된 내용인지 (직전 사본으로 남겨도 되는지)
+        self._unknown: dict[str, Any] = {}
         self._startup_warning: str = ""
         self._secrets_version: int = 0
         self._unprotect_cache: dict[tuple[int, int, str], str] = {}
@@ -1205,6 +1263,62 @@ class ConfigStore:
         except OSError:
             return False
 
+    @property
+    def _prev_path(self) -> Path:
+        return self._path.with_name(f"{self._path.name}.prev")
+
+    def _keep_prev_copy_locked(self) -> str:
+        """설정이 비었거나 깨졌을 때, 직전 사본을 다음 저장이 덮지 못할 이름으로 옮기고 알릴 말을 돌려줍니다."""
+        if not self._prev_path.is_file():
+            return ""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        kept = self._path.with_name(f"{self._path.name}.prev.{stamp}.bak")
+        try:
+            replace_with_retry(self._prev_path, kept)
+        except OSError:
+            return ""
+        return f" 바로 전 설정은 자료 폴더의 {kept.name} 에 있어요. 투위치를 끄고 이름을 {self._path.name} 으로 바꾸면 돌아와요."
+
+    def _blank_in_rescue_copies_locked(self, gone: list[str]) -> None:
+        """설정이 깨졌을 때 남긴 사본(.corrupt · .prev 의 .bak)에서도 지운 키만 비웁니다. 되살릴 때 쓸 나머지 설정은 그대로 둬요."""
+        for pattern in ("corrupt", "prev"):
+            for copy in self._path.parent.glob(f"{self._path.name}.{pattern}.*.bak"):
+                try:
+                    old = copy.read_bytes()
+                    new = old
+                    for enc in gone:
+                        new = new.replace(enc.encode("utf-8"), b"")
+                    if new != old:
+                        atomic_write_bytes(copy, new, durable=False)
+                except OSError:
+                    continue  # 잠긴 사본 하나 때문에 키 지우기가 막히지 않게 해요.
+
+    def _write_file_locked(self, payload: dict[str, Any]) -> None:
+        """저장하면서 바로 전 내용을 사본 하나로 남깁니다. 지우거나 바꾼 키가 사본에 남으면 사본도 지워요."""
+        old: bytes = b""
+        if self._file_ok:
+            try:
+                old = self._path.read_bytes()
+            except OSError:
+                # 앞 내용을 못 봤으면 지운 키가 사본에 남는지 알 수 없어, 사본을 치워요.
+                try:
+                    self._prev_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        atomic_write_json(self._path, payload)
+        self._file_ok = True
+        try:
+            text = json.dumps(payload, ensure_ascii=False)
+            # 이번에 빠진 암호문이 하나라도 있으면 옛 사본을 남기지 않아요.
+            gone = [enc for enc in _ENC_VALUE_RE.findall(old.decode("utf-8", "replace")) if enc not in text]
+            if gone:
+                self._blank_in_rescue_copies_locked(gone)
+                self._prev_path.unlink(missing_ok=True)
+            elif old:
+                atomic_write_bytes(self._prev_path, old, durable=False)
+        except OSError:
+            pass  # 사본은 덤이에요. 설정은 이미 저장했어요.
+
     def _load(self, retry_delays: tuple[float, ...], *, known: bool = False) -> None:
         """known=True 는 설정 파일이 있는 것을 이미 아는 경우입니다. 그때는 파일이 안 보여도 첫 실행으로 치지 않습니다."""
         with self._lock:
@@ -1231,6 +1345,9 @@ class ConfigStore:
                     return
                 self._startup_warning = "설정 파일을 읽지 못해 잠시 기본값으로 보여 드려요. 저장된 설정은 그대로 있고, 읽히는 대로 다시 불러올게요. 다른 프로그램이 config.json을 열고 있는지 확인해 주세요."
                 return
+            if not raw_bytes.strip():
+                self._startup_warning = "설정 파일이 비어 있어 기본값으로 불러왔어요." + self._keep_prev_copy_locked()
+                return
             try:
                 raw = json.loads(raw_bytes.decode("utf-8-sig"))
             except Exception:
@@ -1238,16 +1355,19 @@ class ConfigStore:
                     self._load_backup_failed = True
                     self._startup_warning = "설정 파일이 손상되었고 백업에도 실패해 덮어쓰기를 중단했어요. config.json을 먼저 확인해 주세요."
                 else:
-                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요."
+                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요." + self._keep_prev_copy_locked()
                 return
             if not isinstance(raw, dict):
                 if not self._backup_corrupt_file_locked():
                     self._load_backup_failed = True
                     self._startup_warning = "설정 파일이 손상되었고 백업에도 실패해 덮어쓰기를 중단했어요. config.json을 먼저 확인해 주세요."
                 else:
-                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요."
+                    self._startup_warning = "설정 파일이 손상되어 백업(.corrupt.*.bak) 후 기본값으로 불러왔어요." + self._keep_prev_copy_locked()
                 return
+            self._file_ok = True
             self._config = _sanitize_config(raw)
+            known = {*DEFAULT_CONFIG, *_SECRET_FIELDS, "api_profiles", "key_origins"}
+            self._unknown = {k: v for k, v in raw.items() if k not in known}  # 새 판이 적은 칸은 그대로 돌려 적어요.
             for field in _SECRET_FIELDS:
                 val = raw.get(field, "")
                 self._secrets_enc[field] = val if isinstance(val, str) else ""
@@ -1390,7 +1510,7 @@ class ConfigStore:
             self._load_backup_failed = False
         cfg_src = self._config if config is None else config
         enc_src = self._secrets_enc if secrets_enc is None else secrets_enc
-        payload = _copy_plain(cfg_src)
+        payload = {**self._unknown, **_copy_plain(cfg_src)}
         payload["api_profiles"] = [
             {
                 "id": p["id"],
@@ -1425,7 +1545,7 @@ class ConfigStore:
             "access_token",
         ):
             payload.pop(forbidden, None)
-        atomic_write_json(self._path, payload)
+        self._write_file_locked(payload)
 
     def get_config(self) -> dict[str, Any]:
         """내부용 설정 사본(시크릿 미포함)을 반환합니다."""
@@ -1452,6 +1572,7 @@ class ConfigStore:
         """UI/API 응답용 공개 설정 딕셔너리(평문·암호문 키 미포함)."""
         with self._lock:
             out = _copy_plain(self._config)
+            out.pop("livechat_secret_enc", None)  # 잠근 등록 값은 화면으로 보내지 않아요.
             out["ended_models"] = models.ended_choices(self._config)
             out["openai_tts_models"] = [m["id"] for m in models.openai_tts_models()]
             out["has_openai_key"] = self._key_usable_locked("openai_api_key_enc")
@@ -1591,7 +1712,7 @@ class ConfigStore:
         with self._lock:
             merged = _copy_plain(self._config)
             for k in DEFAULT_CONFIG:
-                if k in ("api_profiles", "active_profile_id", "speaker_avatars", "speaker_colors", "stickers", "active_session_id", "tts_voice_map"):
+                if k in ("api_profiles", "active_profile_id", "speaker_avatars", "speaker_colors", "stickers", "sticker_packs", "active_session_id", "tts_voice_map"):
                     continue
                 if k in patch:
                     if k in _URL_KEYS and (
@@ -1608,6 +1729,7 @@ class ConfigStore:
             new_cfg["speaker_avatars"] = dict(self._config.get("speaker_avatars") or {})
             new_cfg["speaker_colors"] = dict(self._config.get("speaker_colors") or {})
             new_cfg["stickers"] = copy.deepcopy(self._config.get("stickers") or [])
+            new_cfg["sticker_packs"] = _sanitize_sticker_packs(self._config.get("sticker_packs"))
             new_cfg["active_session_id"] = self._config.get("active_session_id", "")
             new_cfg["tts_voice_map"] = copy.deepcopy(self._config.get("tts_voice_map") or {})
 
@@ -2011,38 +2133,104 @@ class ConfigStore:
                 self._save_locked()
             return dict(colors)
 
-    @_transactional
-    def add_sticker(self, item: dict[str, Any]) -> dict[str, Any]:
-        """커스텀 스티커 메타데이터를 추가합니다 (최대 120개)."""
+    @staticmethod
+    def _new_sticker(item: Any, taken: set[str], pack: str) -> dict[str, Any]:
+        """새 스티커 한 줄. 쓸 수 있는 id 가 오면 그대로 써요(내보낸 묶음을 다시 넣으면 옛 대화의 스티커도 돌아와요)."""
         if not isinstance(item, dict):
             raise ValueError("스티커 정보는 객체여야 합니다.")
         fn = str(item.get("filename") or "").strip().lower()
         if not _STICKER_FILENAME_RE.fullmatch(fn):
             raise ValueError("올바르지 않은 스티커 파일 이름입니다.")
-        name = (str(item.get("name") or "").strip() or "스티커")[:32]
-        speaker = str(item.get("speaker") or "").strip()[:40]
-        hint = str(item.get("hint") or "").strip()[:80]
-        animated = bool(item.get("animated", False))
+        sid = str(item.get("id") or "").strip().lower()
+        while not _STICKER_ID_RE.fullmatch(sid) or sid in taken:
+            sid = f"st_{uuid.uuid4().hex[:8]}"
+        taken.add(sid)
+        return {
+            "id": sid,
+            **_sticker_labels(item),
+            "filename": fn,
+            "animated": bool(item.get("animated", False)),
+            "pack": pack,
+        }
+
+    @_transactional
+    def add_sticker(self, item: dict[str, Any]) -> dict[str, Any]:
+        """커스텀 스티커 하나를 「기본」 묶음에 추가합니다 (최대 MAX_STICKERS 개)."""
         with self._lock:
             stickers = copy.deepcopy(self._config.get("stickers") or [])
             if len(stickers) >= MAX_STICKERS:
                 raise ValueError(f"스티커는 최대 {MAX_STICKERS}개까지 등록할 수 있습니다.")
-            existing_ids = {s["id"] for s in stickers}
-            sid = str(item.get("id") or "").strip().lower()
-            while not _STICKER_ID_RE.fullmatch(sid) or sid in existing_ids:
-                sid = f"st_{uuid.uuid4().hex[:8]}"
-            entry = {
-                "id": sid,
-                "name": name,
-                "speaker": speaker,
-                "hint": hint,
-                "filename": fn,
-                "animated": animated,
-            }
+            entry = self._new_sticker(item, {s["id"] for s in stickers}, BASE_PACK)
             stickers.append(entry)
             self._config["stickers"] = stickers
             self._save_locked()
             return dict(entry)
+
+    @_transactional
+    def add_sticker_pack(self, name: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """스티커 여러 장을 새 묶음 하나로 한 번에 넣습니다. 다 못 넣으면 하나도 넣지 않아요."""
+        with self._lock:
+            packs = _sanitize_sticker_packs(self._config.get("sticker_packs"))
+            stickers = copy.deepcopy(self._config.get("stickers") or [])
+            if not items:
+                raise ValueError("묶음에 넣을 그림이 없어요.")
+            if len(packs) >= MAX_STICKER_PACKS:
+                raise ValueError(f"묶음은 「기본」까지 {MAX_STICKER_PACKS}개를 둘 수 있어요. 안 쓰는 묶음을 빼 주세요.")
+            left = MAX_STICKERS - len(stickers)
+            if len(items) > left:
+                raise ValueError(f"스티커는 모두 {MAX_STICKERS}개까지예요. 지금은 {max(0, left)}개를 더 넣을 수 있는데 이 묶음은 {len(items)}개예요.")
+            ids = {p["id"] for p in packs}
+            pid = f"pk_{uuid.uuid4().hex[:8]}"
+            while pid in ids:
+                pid = f"pk_{uuid.uuid4().hex[:8]}"
+            want = _one_line(name, 28) or "묶음"
+            names = {p["name"] for p in packs}
+            pack_name, n = want, 2
+            while pack_name in names:
+                pack_name, n = f"{want} {n}", n + 1
+            pack = {"id": pid, "name": pack_name, "on": True, "memo": ""}
+            taken = {s["id"] for s in stickers}
+            stickers.extend(self._new_sticker(item, taken, pid) for item in items)
+            self._config["sticker_packs"] = [*packs, pack]
+            self._config["stickers"] = stickers
+            self._save_locked()
+            return dict(pack)
+
+    @_transactional
+    def update_sticker_pack(self, pack_id: str, *, on: bool | None = None, memo: str | None = None) -> None:
+        """묶음을 켜고 끄거나 말투 메모를 바꿉니다."""
+        with self._lock:
+            packs = _sanitize_sticker_packs(self._config.get("sticker_packs"))
+            pack = next((p for p in packs if p["id"] == pack_id), None)
+            if pack is None:
+                raise ValueError("그 묶음을 찾을 수 없어요.")
+            if on is not None:
+                pack["on"] = bool(on)
+            if memo is not None:
+                pack["memo"] = _one_line(memo, MAX_PACK_MEMO)
+            self._config["sticker_packs"] = packs
+            self._save_locked()
+
+    @_transactional
+    def delete_sticker_pack(self, pack_id: str) -> list[dict[str, Any]]:
+        """묶음과 그 안의 스티커를 목록에서 뺍니다. 빠진 스티커를 돌려줘요(파일 지우기는 부른 쪽 몫)."""
+        with self._lock:
+            packs = _sanitize_sticker_packs(self._config.get("sticker_packs"))
+            if pack_id == BASE_PACK:
+                raise ValueError("「기본」 묶음은 뺄 수 없어요. 안 쓰면 꺼 주세요.")
+            if pack_id not in {p["id"] for p in packs}:
+                raise ValueError("그 묶음을 찾을 수 없어요.")
+            stickers = copy.deepcopy(self._config.get("stickers") or [])
+            self._config["sticker_packs"] = [p for p in packs if p["id"] != pack_id]
+            self._config["stickers"] = [s for s in stickers if s.get("pack") != pack_id]
+            self._save_locked()
+            return [s for s in stickers if s.get("pack") == pack_id]
+
+    def sticker_pack_counts(self) -> list[dict[str, Any]]:
+        """묶음 목록에 스티커 수를 붙여 돌려줍니다."""
+        with self._lock:
+            counts = Counter(s.get("pack") or BASE_PACK for s in self._config.get("stickers") or [])
+            return [{**p, "count": counts[p["id"]]} for p in self._config.get("sticker_packs") or []]
 
     @_transactional
     def update_sticker(
@@ -2062,13 +2250,11 @@ class ConfigStore:
             if found is None:
                 raise ValueError("해당 스티커를 찾을 수 없습니다.")
             if name is not None:
-                cleaned_name = str(name).strip()[:32]
-                if cleaned_name:
-                    found["name"] = cleaned_name
+                found["name"] = _one_line(name, 32) or found["name"]
             if speaker is not None:
-                found["speaker"] = str(speaker).strip()[:40]
+                found["speaker"] = _one_line(speaker, 40)
             if hint is not None:
-                found["hint"] = str(hint).strip()[:80]
+                found["hint"] = _one_line(hint, 80)
             self._config["stickers"] = stickers
             self._save_locked()
             return copy.deepcopy(stickers)

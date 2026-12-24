@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
 import contextlib
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -31,6 +32,7 @@ from PIL import Image, ImageOps
 from . import capture as capture_mod
 from . import card_loader
 from . import config as config_mod
+from . import features
 from . import llm_client
 from . import tts as tts_mod
 from .tts import TTSError
@@ -57,6 +59,7 @@ from .config import (
 from .diagnostics import run_diagnostics
 from .dock import WindowDocker
 from .engine import WatcherEngine
+from .instance import key_cookie
 from .pilot import PilotError
 from .storage import atomic_write_bytes, replace_with_retry
 
@@ -72,6 +75,7 @@ MAX_STICKER_BATCH = 40
 MAX_STICKER_FILE_BYTES = 8 * 1024 * 1024
 MAX_STICKER_TOTAL_BYTES = 30 * 1024 * 1024
 STICKER_MAX_PX = 256
+_UPLOAD_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")  # 화면의 고르기 창이 받는 것과 같은 목록
 _STICKER_FILENAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:png|webp|gif|jpg|jpeg)$")
 _STICKER_MIME = {
     ".png": "image/png",
@@ -101,10 +105,27 @@ _SAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/design-shared.css": ("design-shared.css", "text/css; charset=utf-8"),
+    "/theme.css": ("theme.css", "text/css; charset=utf-8"),
+    "/icons.css": ("icons.css", "text/css; charset=utf-8"),
+    "/parts.css": ("parts.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/shared-info.js": ("shared-info.js", "application/javascript; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/overlay.css": ("overlay.css", "text/css; charset=utf-8"),
+    "/overlay.js": ("overlay.js", "application/javascript; charset=utf-8"),
 }
+# 로컬 열쇠 없이 여는 길: 누구에게나 같은 화면 파일과, 자막 전용 열쇠를 스스로 보는 방송 자막(app/features/overlay.py).
+_KEYLESS_PATHS = frozenset({*_STATIC_FILES, "/favicon.svg", "/favicon.png", "/favicon.ico", "/overlay", "/overlay/events"}) - {"/", "/index.html"}
+_NO_KEY_PAGE = """<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>투위치</title>
+<link rel="stylesheet" href="/design-shared.css"><link rel="stylesheet" href="/theme.css">
+<style>body{display:grid;place-content:center;min-height:100vh;margin:0;padding:var(--tw-page);box-sizing:border-box;background:var(--bg);color:var(--text);font:var(--ds-text-body)/var(--ds-leading-body) var(--font);letter-spacing:var(--tracking);word-break:keep-all}h1{margin:0 0 var(--ds-space-md);color:var(--title);font-size:var(--ds-text-window-title)}p{margin:0}</style>
+</head><body><main><h1>이 창으로는 열 수 없어요</h1><p>대화를 지키려고 투위치가 직접 연 창에서만 보여요.<br>투위치를 한 번 더 켜 주세요. 이미 켜져 있으면 창만 새로 열려요.</p></main></body></html>
+""".encode()
+
+_FEATURE_FILE_RE = re.compile(r"/(features/[a-z0-9_]+\.(js|css))")  # web/features 바로 아래 파일만 내줘요.
+_FEATURE_TYPES = {"js": _STATIC_FILES["/app.js"][1], "css": _STATIC_FILES["/style.css"][1]}
 
 
 _REQ_SECRET_FIELDS = (
@@ -169,6 +190,31 @@ def _store_by_hash(dest_dir: Path, data: bytes, ext: str) -> str:
     if not dest.is_file():
         atomic_write_bytes(dest, data)
     return fname
+
+
+_PICTURE_LOCK = threading.Lock()  # 올리기와 지우기가 엇갈려, 막 쓰기 시작한 파일을 지우지 않게 해요.
+
+
+def _free_or_same(path: Path, data: bytes) -> bool:
+    """이 이름에 저장해도 되는지. 비어 있거나 똑같은 파일이면 돼요. 폴더이거나 못 읽는 파일이면 비켜 가요."""
+    if not os.path.lexists(path):
+        return True
+    try:
+        return path.is_file() and not path.is_symlink() and path.read_bytes() == data
+    except OSError:
+        return False
+
+
+def _remove_unused_picture(folder: Path, filename: str, used: Iterable[str]) -> None:
+    """설정에서 빠진 사진 · 스티커 파일을 지웁니다. 다른 곳에서 같은 그림을 쓰고 있으면 두어요."""
+    name = str(filename or "")
+    if name in set(used) or not (_AVATAR_FILENAME_RE.fullmatch(name) or _STICKER_FILENAME_RE.fullmatch(name)):
+        return
+    try:
+        if not folder.is_symlink():
+            (folder / name).unlink(missing_ok=True)
+    except OSError:
+        pass  # 파일이 하나 남을 뿐이에요.
 
 
 def _sanitize_upload_filename(raw_name: str) -> str:
@@ -461,6 +507,7 @@ def _decode_image_base64(raw: Any) -> bytes:
 class GameBuddyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"
+    request_queue_size = 64
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -479,7 +526,9 @@ class GameBuddyHTTPServer(ThreadingHTTPServer):
         logs_dir: Path | None = None,
         cards_dir: Path | None = None,
         docker: WindowDocker | None = None,
+        access_key: str = "",
     ) -> None:
+        self.access_key = access_key  # 로컬 열쇠. 빈 글자면 묻지 않아요(시험). start.py 는 늘 새로 만들어 넣어요.
         self.config_store = config_store
         self.engine = engine
         self.docker = docker if docker is not None else _make_default_docker(config_store)
@@ -527,7 +576,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "허용되지 않은 Host 헤더입니다."}, status=HTTPStatus.FORBIDDEN)
             return False
         sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sfs == "cross-site":
+        # 같은 PC 의 다른 포트 페이지(same-site)가 게임 화면이나 대화를 열어 가지 못하게 해요. 주소를 눌러 여는 것은 돼요.
+        if sfs == "cross-site" or (sfs == "same-site" and self.path.startswith("/api/")):
             self._send_json({"ok": False, "error": "교차 출처(cross-site) 요청은 허용되지 않습니다."}, status=HTTPStatus.FORBIDDEN)
             return False
         return True
@@ -540,6 +590,39 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if origin.strip().rstrip("/").lower() in self._allowed_origins():
             return True
         self._send_json({"ok": False, "error": "허용되지 않은 Origin 요청입니다."}, status=HTTPStatus.FORBIDDEN)
+        return False
+
+    def _has_key(self) -> bool:
+        if not self.server.access_key:
+            return True
+        want = key_cookie(self.server.server_address[1], self.server.access_key).encode()
+        cookies = str(self.headers.get("Cookie") or "").split(";")
+        return any(secrets.compare_digest(c.strip().encode(), want) for c in cookies)
+
+    def _refuse_no_key(self) -> None:
+        self._send_json({"ok": False, "error": "투위치가 직접 연 창에서만 쓸 수 있어요. 투위치를 한 번 더 켜면 창이 새로 열려요."}, status=HTTPStatus.FORBIDDEN)
+
+    def _let_in(self, path: str, query: str) -> bool:
+        """로컬 열쇠를 봐요. 주소에 실려 온 열쇠는 쿠키로 바꾸고 주소에서 지워요. False 면 답을 이미 보냈어요."""
+        if path in _KEYLESS_PATHS or _FEATURE_FILE_RE.fullmatch(path):
+            return True
+        front = path in ("/", "/index.html")
+        given = (urllib.parse.parse_qs(query).get("k") or [""])[0] if front else ""
+        if self.server.access_key and secrets.compare_digest(given.encode(), self.server.access_key.encode()):
+            cookie = key_cookie(self.server.server_address[1], self.server.access_key)
+            self._send_bytes(
+                b"",
+                "text/html; charset=utf-8",
+                status=HTTPStatus.SEE_OTHER,
+                extra_headers={"Location": "/", "Set-Cookie": f"{cookie}; Path=/; HttpOnly; SameSite=Strict"},
+            )
+            return False
+        if self._has_key():
+            return True
+        if front:
+            self._send_bytes(_NO_KEY_PAGE, "text/html; charset=utf-8", status=HTTPStatus.FORBIDDEN)
+        else:
+            self._refuse_no_key()
         return False
 
     def _graceful_close_after_early_error(self) -> None:
@@ -586,6 +669,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def end_headers(self) -> None:
+        # 다른 사이트가 투위치 화면을 액자(iframe)로 겹쳐 놓고 대신 누르게 하지 못하게 해요.
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        super().end_headers()
+
     def _send_bytes(
         self,
         data: bytes,
@@ -601,8 +690,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         early_close = (
             getattr(self, "command", "") == "POST"
-            and not getattr(self, "_body_consumed", False)
-            and int(status) in (400, 403, 411, 413)
+            and not getattr(self, "_body_consumed", False)  # 안 읽은 본문이 같은 연결의 다음 요청으로 읽히지 않게 닫아요.
         )
         if early_close:
             self.close_connection = True
@@ -621,6 +709,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             self._graceful_close_after_early_error()
 
     def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
+        # 화면이 아는 판을 알려 줬으면 답에 딸린 상태도 그 뒤에 바뀐 덩이만 보내요.
+        if isinstance(obj, dict) and isinstance(obj.get("state"), dict):
+            boot, _, known = str(self.headers.get("X-State-Rev") or "").partition(".")
+            if known.isascii() and known.isdecimal():
+                obj = {**obj, "state": self.server.engine.state_since(obj["state"], boot, int(known))}
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
@@ -727,8 +820,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         parsed_url = urllib.parse.urlsplit(self.path)
         path = parsed_url.path
         try:
-            if path in _STATIC_FILES:
-                fname, ctype = _STATIC_FILES[path]
+            if not self._let_in(path, parsed_url.query):
+                return
+            feature_file = _FEATURE_FILE_RE.fullmatch(path)
+            if path in _STATIC_FILES or feature_file:
+                fname, ctype = _STATIC_FILES[path] if feature_file is None else (feature_file[1], _FEATURE_TYPES[feature_file[2]])
                 target = (self.server.web_dir / fname).resolve()
                 web_root = self.server.web_dir.resolve()
                 if web_root not in target.parents or not target.is_file():
@@ -777,6 +873,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             handler_name = _GET_ROUTES.get(path)
             if handler_name is not None:
                 getattr(self, handler_name)(parsed_url.query)
+                return
+            if path in features.GET_ROUTES:
+                features.GET_ROUTES[path](self, parsed_url.query)
                 return
 
             self._send_json({"ok": False, "error": "요청한 경로를 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
@@ -992,14 +1091,20 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         q = self.server.engine.subscribe()
         next_ping = time.monotonic() + SSE_PING_INTERVAL
         try:
-            init_payload = json.dumps(self.server.engine.get_state(), ensure_ascii=False)
-            self.wfile.write(f"event: state\ndata: {init_payload}\n\n".encode("utf-8"))
+            # 붙을 때 한 번만 통째로 주고, 뒤로는 이 화면에 마지막으로 보낸 판 뒤에 바뀐 덩이만 보내요.
+            first = self.server.engine.get_state()
+            boot, sent_rev = first["state_boot"], first["state_rev"]
+            self.wfile.write(f"event: state\ndata: {json.dumps(first, ensure_ascii=False)}\n\n".encode("utf-8"))
             self.wfile.flush()
             while not self.server.engine._shutdown_event.is_set():  # noqa: SLF001
                 try:
                     ev, data = q.get(timeout=min(1.0, max(0.01, next_ping - time.monotonic())))
                     if ev is None:
                         break
+                    if ev == "state":
+                        rev = int(data.get("state_rev") or 0)
+                        data = self.server.engine.state_since(data, boot, sent_rev)
+                        sent_rev = max(rev, sent_rev)
                     body = json.dumps(data, ensure_ascii=False)
                     self.wfile.write(f"event: {ev}\ndata: {body}\n\n".encode("utf-8"))
                     self.wfile.flush()
@@ -1025,6 +1130,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if not self._check_origin_csrf():
             return
+        if not self._has_key():
+            self._refuse_no_key()
+            return
         self._req_secrets = []
         slow_timeout = _SLOW_POST_TIMEOUTS.get(path)
         if slow_timeout is not None:
@@ -1033,6 +1141,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             handler_name = _POST_ROUTES.get(path)
             if handler_name is not None:
                 getattr(self, handler_name)()
+                return
+            if path in features.POST_ROUTES:
+                features.POST_ROUTES[path](self)
                 return
 
             self._send_json({"ok": False, "error": "요청한 경로를 찾을 수 없습니다."}, status=HTTPStatus.NOT_FOUND)
@@ -1580,7 +1691,11 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         speaker = str(body.get("speaker") or "").strip()
         if not speaker:
             raise ValueError("화자 이름(speaker)이 필요합니다.")
-        avatars = self.server.config_store.delete_speaker_avatar(speaker)
+        store = self.server.config_store
+        with _PICTURE_LOCK:
+            old = (store.get_config().get("speaker_avatars") or {}).get(speaker, "")
+            avatars = store.delete_speaker_avatar(speaker)
+            _remove_unused_picture(store.path.parent / "avatars", old, avatars.values())
         self.server.engine.broadcast_state()
         self._send_json({"ok": True, "speaker_avatars": avatars})
 
@@ -1623,7 +1738,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
     def _post_stickers_delete(self) -> None:
         body = self._read_json()
         sid = str(body.get("id") or "").strip()
-        stickers = self.server.config_store.delete_sticker(sid)
+        store = self.server.config_store
+        with _PICTURE_LOCK:
+            before = store.get_config().get("stickers") or []
+            stickers = store.delete_sticker(sid)
+            used = [s["filename"] for s in stickers]
+            for gone in before:
+                _remove_unused_picture(store.path.parent / "stickers", gone["filename"], used)
         self.server.engine.broadcast_state()
         self._send_json({"ok": True, "stickers": stickers})
 
@@ -1782,6 +1903,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     req_voice_id = str(resolved_entry.get("voice_id") or "").strip()
                 if not req_lang:
                     req_lang = str(resolved_entry.get("lang") or "").strip()
+        started = time.monotonic()
         try:
             synth_res = tts_mod.synthesize_speech(
                 cfg=cfg,
@@ -1797,6 +1919,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except TTSError as exc:
             self._send_tts_error(exc, raw_key)
             return
+        self.server.engine.note_voice_time(time.monotonic() - started, cached=bool(hit))
         resp_headers: dict[str, str] = {"X-TTS-Cache": "hit" if hit else "miss"}
         try:
             req_speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
@@ -1869,7 +1992,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         try:
             atomic_write_bytes(tmp, file_bytes)
             card_loader.load_card(tmp, source="upload")
-            replace_with_retry(tmp, dest)
+            # 이름은 같고 내용이 다른 카드가 이미 있으면 덮어쓰지 않고 「이름 (2)」로 나란히 둬요.
+            stem, n = dest.stem, 1
+            with _PICTURE_LOCK:
+                while not _free_or_same(dest, file_bytes):
+                    n += 1
+                    dest = dest_dir / f"{stem} ({n}){dest.suffix}"
+                replace_with_retry(tmp, dest)
             tmp = None
         finally:
             if tmp is not None:
@@ -1897,7 +2026,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             raise PayloadTooLarge("프로필 사진 크기는 10MB 이하만 가능해요.")
 
         try:
-            with Image.open(io.BytesIO(img_bytes)) as opened:
+            with Image.open(io.BytesIO(img_bytes), formats=_UPLOAD_IMAGE_FORMATS) as opened:
                 im = ImageOps.exif_transpose(opened)
                 has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
                 conv = im.convert("RGBA" if has_alpha else "RGB")
@@ -1917,8 +2046,13 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             raise ValueError("손상되었거나 지원하지 않는 이미지 파일이에요.") from exc
 
-        fname = _store_by_hash(self.server.config_store.path.parent / "avatars", png_bytes, ".png")
-        avatars = self.server.config_store.set_speaker_avatar(speaker, fname)
+        store = self.server.config_store
+        folder = store.path.parent / "avatars"
+        with _PICTURE_LOCK:
+            old = (store.get_config().get("speaker_avatars") or {}).get(speaker, "")
+            fname = _store_by_hash(folder, png_bytes, ".png")
+            avatars = store.set_speaker_avatar(speaker, fname)
+            _remove_unused_picture(folder, old, avatars.values())
         self.server.engine.broadcast_state()
         self._send_json(
             {
@@ -1970,7 +2104,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             total_decoded += len(img_bytes)
 
             try:
-                with Image.open(io.BytesIO(img_bytes)) as opened:
+                with Image.open(io.BytesIO(img_bytes), formats=_UPLOAD_IMAGE_FORMATS) as opened:
                     fmt = (opened.format or "").upper()
                     is_anim = bool(getattr(opened, "is_animated", False) and getattr(opened, "n_frames", 1) > 1)
                     if is_anim and fmt in ("GIF", "WEBP"):
@@ -1993,18 +2127,18 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 errors.append({"index": idx, "name": name, "error": "손상되었거나 지원하지 않는 이미지입니다."})
                 continue
 
-            fname = _store_by_hash(stickers_dir, out_bytes, ext)
-
             try:
-                entry = self.server.config_store.add_sticker(
-                    {
-                        "name": name,
-                        "speaker": item.get("speaker", ""),
-                        "hint": item.get("hint", ""),
-                        "filename": fname,
-                        "animated": animated_flag,
-                    }
-                )
+                with _PICTURE_LOCK:
+                    fname = _store_by_hash(stickers_dir, out_bytes, ext)
+                    entry = self.server.config_store.add_sticker(
+                        {
+                            "name": name,
+                            "speaker": item.get("speaker", ""),
+                            "hint": item.get("hint", ""),
+                            "filename": fname,
+                            "animated": animated_flag,
+                        }
+                    )
                 added.append(entry)
             except ValueError as exc:
                 errors.append({"index": idx, "name": name, "error": str(exc)})
@@ -2021,6 +2155,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         )
 
 
+class NoFreePort(OSError):
+    """쓸 수 있는 포트를 하나도 못 찾았어요."""
+
+
 def create_server(
     config_store: ConfigStore,
     engine: WatcherEngine,
@@ -2029,6 +2167,7 @@ def create_server(
     logs_dir: Path | None = None,
     cards_dir: Path | None = None,
     docker: WindowDocker | None = None,
+    access_key: str = "",
 ) -> tuple[GameBuddyHTTPServer, int]:
     """preferred_port부터 최대 +20 범위에서 빈 포트를 찾아 서버를 생성합니다."""
     start_port = max(1024, min(65535, int(preferred_port)))
@@ -2045,9 +2184,10 @@ def create_server(
                 logs_dir=logs_dir,
                 cards_dir=cards_dir,
                 docker=dock_inst,
+                access_key=access_key,
             )
             engine.set_port(port)
             return srv, port
         except OSError as exc:
             last_err = exc
-    raise OSError(f"포트 {start_port}~{end_port}을(를) 모두 사용할 수 없습니다.") from last_err
+    raise NoFreePort(f"포트 {start_port}~{end_port}을(를) 모두 사용할 수 없습니다.") from last_err

@@ -35,7 +35,7 @@
   const DEFAULT_VERTEX_REGION = "global";
   const DEFAULT_VERTEX_MODEL = CHAT.gemini.standard;
 
-  // 화자 이름표 색은 style.css 의 --tw-spk-1 ~ 6 에서 와요(색 값을 여기에 적지 않아요).
+  // 화자 이름표 색은 theme.css 의 --tw-spk-1 ~ 6 에서 와요(색 값을 여기에 적지 않아요).
   const SPEAKER_TONE_COUNT = 6;
 
   const CARD_EXT_RE = /\.(png|json|txt|md)$/i;
@@ -92,7 +92,7 @@
   const PILOT_TTS_HEARTBEAT_MS = 14000;
   const CHAT_DOM_MAX = 500;
   const CHAT_INPUT_PLACEHOLDER_DEFAULT = "지금 장면에 대해 말을 걸어 보세요...";
-  const CHAT_INPUT_PLACEHOLDER_PENDING = "확인 대기 중인 동작이 있어요 · 대답하거나 위 버튼으로 진행하세요...";
+  const CHAT_INPUT_PLACEHOLDER_PENDING = "위에서 고르거나 대답해 주세요";
   const SSE_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000];
   const MSG_DELETE_CONFIRM_MS = 3000;
   const SERVER_GONE_MS = 6000;
@@ -104,6 +104,9 @@
   const QUICK_CHIPS_GAME = ["화이팅!", "무서워...", "스크롤 내려봐", "뒤로 가봐", "잠깐 멈춰", "자세히 읽어줘"];
   const VALID_NOTIFY_SOUNDS = new Set(["off", "soft", "pop"]);
   const VALID_REASONING_EFFORTS = new Set(["", "none", "minimal", "low", "medium", "high"]);
+  const TTS_STREAM_STALL_MS = 20000;
+  const TTS_STREAM_PROVIDERS = new Set(["elevenlabs", "openai_tts"]);
+  const TTS_NO_RETRY_STATUS = new Set([401, 402, 403, 429, 504]); // 키 · 잔액 · 한도 · 시간 초과는 옛 길로 불러도 같아요.
   const VALID_TTS_PROVIDERS = new Set(["browser", "elevenlabs", "openai_tts", "voicevox"]);
   const VALID_TTS_LANGS = new Set(["same", "ja", "ko", "en"]);
   const VALID_TTS_SPEAKER_LANGS = new Set(["", "ja", "ko", "en"]);
@@ -114,7 +117,7 @@
   const SPEAKER_LEADING_DECOR_RE = /^[\s\p{Extended_Pictographic}\p{So}\p{Sk}\uFE0E\uFE0F\u200D\u00B7\u2022\u2013\u2014\-_:;|/\\~]+/u;
   const PICKED_HWND_KEY = "twoitch.pickedHwnd";
   const STAGE_GUIDE_DEFAULT = "선택한 게임 창이 여기에 쏙 올라와요 · Alt+Tab으로 다른 창 가면 함께 내려가요";
-  const STAGE_GUIDE_NO_WINDOW = "게임을 켜고 왼쪽에서 대상 창을 고르면 자동으로 가운데에 들어가요";
+  const STAGE_GUIDE_NO_WINDOW = "게임을 켜고 설정의 보기 탭에서 대상 창을 고르면 자동으로 가운데에 들어가요";
   const STAGE_GUIDE_FAILED = "자동 배치에 실패했어요. 오른쪽 위 '다시 맞추기'를 눌러 주세요";
   const DOCK_RETRY_MAX = 4;
   const DOCK_RETRY_MS = 150;
@@ -170,6 +173,7 @@
     appFaviconPng48: $("appFaviconPng48"),
     appFaviconIco: $("appFaviconIco"),
     statusPill: $("statusPill"),
+    statusTarget: $("statusTarget"),
     statusText: $("statusText"),
     counterBadge: $("counterBadge"),
     themeSelect: $("themeSelect"),
@@ -514,6 +518,7 @@
     memoryWaitText: $("memoryWaitText"),
     btnMemoryNow: $("btnMemoryNow"),
     btnScrollBottom: $("btnScrollBottom"),
+    scrollBottomFace: $("scrollBottomFace"),
     composerForm: $("composerForm"),
     chkAttachScreen: $("chkAttachScreen"),
     btnQuickChips: $("btnQuickChips"),
@@ -778,6 +783,9 @@
     profileDeleteConfirmTimer: null,
   };
 
+  // 기능 파일이 듣고 있는 것. 마지막 값은 .last 에 있어요.
+  const featureHooks = { config: new Set(), state: new Set(), events: new Map() };
+
   /* ---------- Utilities ---------- */
 
   function clearChildren(node) {
@@ -847,6 +855,7 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
     }
+    if (known.all) opts.headers["X-State-Rev"] = `${known.boot}.${known.rev}`; // 답에 딸린 상태도 바뀐 덩이만 받아요
     const res = await fetch(url, opts);
     if (res.status === 204) return null;
     const contentType = res.headers.get("content-type") || "";
@@ -862,6 +871,7 @@
       err.status = res.status;
       throw err;
     }
+    if (url === "/api/config") noteConfig(payload);
     return payload;
   }
 
@@ -898,7 +908,7 @@
   function syncThemeChrome(theme, opts = {}) {
     const t = normalizeTheme(theme) || "default";
     const notify = Boolean(opts && opts.notify === true);
-    const caption = cssColorToHex("var(--ds-face-0)") || (el.themeColorMeta && el.themeColorMeta.getAttribute("content")) || "";
+    const caption = cssColorToHex("var(--head)") || (el.themeColorMeta && el.themeColorMeta.getAttribute("content")) || "";
     if (el.themeColorMeta && el.themeColorMeta.getAttribute("content") !== caption) {
       el.themeColorMeta.setAttribute("content", caption);
     }
@@ -1037,10 +1047,9 @@
     ];
   }
 
-  function ensureReadableColor(hex, isLight) {
+  function ensureReadableColor(hex, isLight, bg) {
     const clean = normalizeHexColor(hex);
-    if (!clean) return null;
-    const bg = isLight ? [255, 255, 255] : [24, 24, 27];
+    if (!clean || !bg) return null;
     const alpha = isLight ? 0.11 : 0.17;
     const minRatio = 4.5;
     const orig = hexToRgb(clean);
@@ -1129,11 +1138,22 @@
       .join("")}`;
   }
 
+  // 이름 색을 견줄 면은 theme.css 의 --tw-name-ground 예요. 낮밤이 바뀔 때만 다시 읽어요.
+  function nameGroundRgb() {
+    const theme = document.documentElement.dataset.theme || "";
+    if (!state.nameGround || state.nameGround.theme !== theme) {
+      const rgb = hexToRgb(cssColorToHex("var(--tw-name-ground)"));
+      if (!rgb) return null;
+      state.nameGround = { theme, rgb };
+    }
+    return state.nameGround.rgb;
+  }
+
   function pickSpeakerTheme(speaker) {
     const light = isLightTheme(state.theme);
     const custom = findSpeakerColor(speaker);
     if (custom) {
-      const readable = ensureReadableColor(custom, light);
+      const readable = ensureReadableColor(custom, light, nameGroundRgb());
       if (readable) return readable;
     }
     const key = normalizeSpeakerName(speaker) || String(speaker || "");
@@ -1676,7 +1696,7 @@
     if (!sel) return;
     const locked = isTargetLocked();
     sel.disabled = locked;
-    sel.title = locked ? "감시나 대리 플레이를 멈추면 다른 창을 고를 수 있어요" : "";
+    sel.title = locked ? "보기나 대리 플레이를 멈추면 다른 창을 고를 수 있어요" : "";
     const known = state.targetHwnd ? String(state.targetHwnd) : "";
     if (locked && state.pickedHwnd !== null) setPickedHwnd(null);
     // 고른 창이 목록에서 사라졌으면 지난 게임으로 돌아가지 않고 빈칸으로 둬요.
@@ -1930,7 +1950,7 @@
       if (!hwnd) {
         state.dockActive = false;
         setStageGuide(STAGE_GUIDE_NO_WINDOW);
-        showToast("먼저 왼쪽에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
+        showToast("먼저 설정의 보기 탭에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
         return;
       }
       await enableDockWithRetry(hwnd, { maximizeApp: true });
@@ -1951,7 +1971,7 @@
   async function fitDockNow() {
     const hwnd = getValidTargetHwnd();
     if (!hwnd) {
-      showToast("먼저 왼쪽에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
+      showToast("먼저 설정의 보기 탭에서 게임 창을 고른 뒤 '다시 맞추기'를 누르세요.", "warn");
       return;
     }
     const ok = await enableDock(hwnd, { maximizeApp: false });
@@ -2075,7 +2095,8 @@
     const pauseLabel = state.paused ? "재개" : "일시정지";
     if (el.btnPause.textContent !== pauseLabel) el.btnPause.textContent = pauseLabel;
     el.btnPause.setAttribute("aria-label", pauseLabel);
-    el.btnPause.title = `${pauseLabel} (F9)`;
+    const pauseKey = hotkeyName("pause");
+    el.btnPause.title = pauseKey ? `${pauseLabel} (${pauseKey})` : pauseLabel;
     el.btnPause.setAttribute("aria-pressed", state.paused ? "true" : "false");
     el.btnPause.classList.toggle("btn-warn-active", Boolean(state.paused));
     el.btnPause.disabled = !state.running;
@@ -2128,6 +2149,11 @@
   function syncTopStatusPill() {
     if (!el.statusPill || !el.statusText) return;
     el.statusPill.title = "";
+    if (el.statusTarget) {
+      const target = state.running && !state.quitting && !state.sseDisconnected ? state.targetTitle || "" : "";
+      if (el.statusTarget.textContent !== target) el.statusTarget.textContent = target;
+      el.statusTarget.hidden = !target;
+    }
     if (state.quitting) {
       el.statusPill.dataset.status = "idle";
       el.statusText.textContent = "종료했어요";
@@ -2168,7 +2194,7 @@
       el.statusText.textContent = `쿨다운 대기 (${Math.ceil(state.cooldownRemainingSec)}s)`;
     } else {
       el.statusPill.dataset.status = normalizeStatus(state.status);
-      el.statusText.textContent = state.statusText || (state.running ? "감시 중" : "대기 중");
+      el.statusText.textContent = state.statusText || (state.running ? "보는 중" : "대기 중");
     }
   }
 
@@ -2186,9 +2212,50 @@
     }
   }
 
-  function applyState(data) {
-    if (!data || typeof data !== "object") return;
+  // 서버는 붙을 때 상태를 통째로 한 번 주고, 뒤로는 판 번호와 함께 바뀐 덩이만 줘요.
+  // 여기서 다시 온전한 상태로 맞춰, 아래 applyState 는 늘 통째로 받은 것처럼 그려요.
+  const known = { boot: "", rev: 0, all: null };
+
+  function mergeState(data) {
+    if (data.state_rev === undefined) return data;
+    const { config: _config, state_boot: boot, state_rev: rev, state_delta: isDelta, sessions_changed: rooms, sessions_order: order, ...parts } = data;
+    const sameServer = known.all !== null && boot === known.boot;
+    if (!isDelta) {
+      if (sameServer && rev < known.rev) return null; // 늦게 온 답이에요. 더 새 상태를 이미 받았어요.
+      Object.assign(known, { boot, rev, all: parts });
+      return known.all;
+    }
+    if (!sameServer) {
+      syncState(); // 바탕이 없으면 바뀐 덩이만으로는 못 그려요.
+      return null;
+    }
+    // 바탕에 없는 칸은 기능이 한 번만 얹어 보낸 것이라 기억하지 않고 이번에만 써요.
+    const once = {};
+    const fresh = rev >= known.rev;
+    for (const [key, val] of Object.entries(parts)) {
+      if (!(key in known.all)) once[key] = val;
+      else if (fresh && key !== "features") known.all[key] = val;
+    }
+    if (fresh) {
+      if (parts.features) {
+        const features = { ...known.all.features, ...parts.features };
+        for (const name of Object.keys(features)) if (features[name] === null) delete features[name];
+        known.all.features = features;
+      }
+      if (rooms || order) {
+        const byId = new Map([...known.all.sessions, ...(rooms || [])].map((room) => [room.id, room]));
+        known.all.sessions = (order || known.all.sessions.map((room) => room.id)).map((id) => byId.get(id));
+      }
+      known.rev = rev;
+    } else if (!Object.keys(once).length) return null;
+    return { ...known.all, ...once };
+  }
+
+  function applyState(received) {
+    if (!received || typeof received !== "object") return;
     noteServerBack();
+    const data = mergeState(received);
+    if (!data) return;
     const wasRunning = state.running;
     if (typeof data.running === "boolean") state.running = data.running;
     if (wasRunning && !state.running) scheduleDockUpdate(500); // 게임이 꺼져 멈춘 것이면 극장 안내도 맞춰요
@@ -2372,6 +2439,7 @@
     if (typeof data.busy === "boolean") syncRegenerateButtons();
 
     syncPreviewPolling();
+    tellFeatures(featureHooks.state, data);
   }
 
   function renderWatchModeUi(forceSelect = false) {
@@ -2460,7 +2528,7 @@
       }
       clearPreviewImage(
         el.chkPreview.checked
-          ? "감시를 시작하면 화면 미리보기가 표시됩니다."
+          ? "보기를 시작하면 화면 미리보기가 표시됩니다."
           : "미리보기 표시가 꺼져 있습니다."
       );
       return;
@@ -2571,6 +2639,7 @@
     if (!cfg || typeof cfg !== "object") return;
     const force = Boolean(opts.forceControls);
     const onlyPatched = Boolean(opts.onlyPatched);
+    if (!onlyPatched) noteConfig(cfg);
 
     if (typeof cfg.provider === "string") {
       if (cfg.provider === "gemini_native" || cfg.provider === "vertex_sa" || cfg.provider === "openai_compat") {
@@ -5459,11 +5528,13 @@
     return url;
   }
 
-  function putTtsBlobCache(key, blob) {
-    if (state.ttsBlobCache.has(key)) {
-      return putTtsBlobUrlCache(key, state.ttsBlobCache.get(key));
+  // 다 받은 음성만 다시 틀 수 있게 둬요. 흘려 받은 것은 서버가 저장해 둬서 다시 불러도 값이 안 들어요.
+  function keepTtsSource(key, source) {
+    if (source && !source.stream) {
+      source.url = putTtsBlobUrlCache(key, source.url);
+      if (source.effectiveSpeed > 0) state.ttsBlobEffectiveSpeed.set(key, source.effectiveSpeed);
     }
-    return putTtsBlobUrlCache(key, URL.createObjectURL(blob));
+    return source;
   }
 
   function getTtsBlobCache(key) {
@@ -5615,13 +5686,67 @@
     if (entry.controller) {
       try { entry.controller.abort(); } catch {}
     }
-    if (entry.blobUrl) {
-      try { URL.revokeObjectURL(entry.blobUrl); } catch {}
-      entry.blobUrl = "";
+    dropTtsSource(entry.source);
+    entry.source = null;
+  }
+
+  function dropTtsSource(source) {
+    if (source && !source.stream) {
+      try { URL.revokeObjectURL(source.url); } catch {}
     }
   }
 
-  async function fetchTtsAudioBlob(item, controller, meta = null) {
+  function releaseAudio(audio) {
+    if (audio._feed) {
+      audio._feed.controller.abort();
+      URL.revokeObjectURL(audio._feed.url);
+    }
+    try {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.onabort = null;
+      audio.onloadedmetadata = null;
+      audio.ontimeupdate = null;
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load(); // 흘려 받던 연결을 바로 놓아요. 안 놓으면 다음 요청이 밀려요.
+    } catch {}
+  }
+
+  // <audio> 에 주소만 주면 엣지가 MP3 를 끝까지 받은 뒤에야 틀어서, 받는 조각을 직접 넣어 줘요.
+  function feedAudio(audio, url) {
+    const media = new MediaSource();
+    const feed = { controller: new AbortController(), url: URL.createObjectURL(media), cut: false };
+    audio._feed = feed;
+    media.addEventListener("sourceopen", async () => {
+      let fed = false;
+      try {
+        const buffer = media.addSourceBuffer("audio/mpeg");
+        const res = await fetch(url, { signal: feed.controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const reader = res.body.getReader();
+        for (let part = await reader.read(); !part.done; part = await reader.read()) {
+          const added = new Promise((resolve) => buffer.addEventListener("updateend", resolve, { once: true }));
+          buffer.appendBuffer(part.value);
+          await added;
+          fed = true;
+        }
+      } catch {
+        feed.cut = true; // 받은 데까지는 들려주고 끝내요.
+        feed.controller.abort();
+      }
+      if (media.readyState === "open") media.endOfStream(fed ? undefined : "network");
+    }, { once: true });
+    audio.src = feed.url;
+  }
+
+  // 조각을 넣을 수 없는 브라우저에 표 주소를 바로 주면, 끊겼을 때 그 주소를 다시 불러 소리도 못 내고 값만 또 나가요. 그래서 옛 길로 가요.
+  function canStreamTts(provider) {
+    if (!window.MediaSource || !MediaSource.isTypeSupported("audio/mpeg")) return false;
+    return TTS_STREAM_PROVIDERS.has(provider) && (featureHooks.config.last || {}).tts_stream !== false;
+  }
+
+  async function requestTts(path, item, controller) {
     const provider = item.provider || state.ttsProvider;
     const speakBody = {
       text: item.text,
@@ -5633,25 +5758,45 @@
     if (provider === "openai_tts") {
       speakBody.reuse_key = el.chkOpenaiTtsReuse ? Boolean(el.chkOpenaiTtsReuse.checked) : true;
     }
-    const res = await fetch("/api/tts/speak", {
+    const res = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(speakBody),
       signal: controller ? controller.signal : undefined,
     });
-    const ct = (res.headers && res.headers.get("content-type")) || "";
-    if (!res.ok || ct.includes("application/json")) {
+    if (!res.ok) {
       const errObj = await res.json().catch(() => null);
-      throw new Error((errObj && errObj.error) || `HTTP ${res.status}`);
+      const err = new Error((errObj && errObj.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
-    if (meta && res.headers && typeof res.headers.get === "function") {
-      const rawEff = res.headers.get("X-TTS-Effective-Speed");
-      const parsedEff = rawEff !== null && rawEff !== undefined && String(rawEff).trim() !== "" ? Number(rawEff) : NaN;
-      if (Number.isFinite(parsedEff) && parsedEff > 0) {
-        meta.effectiveSpeed = parsedEff;
+    return res;
+  }
+
+  // 틀 수 있는 주소를 돌려줘요. stream 이면 한 번만 틀 수 있는 표이고, 아니면 다 받은 음성이에요.
+  // MP3 가 아니라 이어 틀 수 없으면 null 이에요. 옛 길로 받으면 이미 받고 있는 음성에 이어져 값이 또 나가지 않아요.
+  async function openTtsStream(item, controller) {
+    const got = await (await requestTts("/api/tts/stream", item, controller)).json();
+    if (!got.url) return null;
+    return { url: String(got.url), effectiveSpeed: Number(got.speed) || 0, stream: true };
+  }
+
+  async function openTtsWhole(item, controller) {
+    const res = await requestTts("/api/tts/speak", item, controller);
+    const effectiveSpeed = Number(res.headers.get("X-TTS-Effective-Speed")) || 0;
+    return { url: URL.createObjectURL(await res.blob()), effectiveSpeed, stream: false };
+  }
+
+  async function openTtsAudio(item, controller) {
+    if (canStreamTts(item.provider || state.ttsProvider) && !item._prefetchFailed) {
+      try {
+        const source = await openTtsStream(item, controller);
+        if (source) return source;
+      } catch (err) {
+        if ((controller && controller.signal.aborted) || TTS_NO_RETRY_STATUS.has(err.status)) throw err;
       }
     }
-    return res.blob();
+    return openTtsWhole(item, controller);
   }
 
   function prefetchNextTtsItem(runId) {
@@ -5675,25 +5820,20 @@
     if (state.ttsPrefetch && state.ttsPrefetch.key === nextKey) return;
     cancelTtsPrefetch();
     const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const meta = {};
-    const entry = { key: nextKey, controller, blobUrl: "", effectiveSpeed: 0, aborted: false, promise: null };
+    const entry = { key: nextKey, controller, source: null, aborted: false, promise: null };
     state.ttsPrefetch = entry;
-    entry.promise = fetchTtsAudioBlob(next, controller, meta)
-      .then((blob) => {
-        if (entry.aborted || runId !== state.ttsRunId) return "";
-        if (state.ttsPrefetch === entry || entry.claimed) {
-          entry.blobUrl = URL.createObjectURL(blob);
-          entry.effectiveSpeed = meta.effectiveSpeed || 0;
-          return entry.blobUrl;
-        }
-        return "";
+    // 미리 받기가 실패하면 그 대사 차례에 옛 길로 한 번만 더 해요.
+    entry.promise = (canStreamTts(provider) ? openTtsStream(next, controller) : Promise.resolve(null))
+      .then((source) => source || openTtsWhole(next, controller))
+      .then((source) => {
+        if (!entry.aborted && runId === state.ttsRunId && (state.ttsPrefetch === entry || entry.claimed)) entry.source = source;
+        else dropTtsSource(source);
       })
       .catch(() => {
         if (!entry.aborted && runId === state.ttsRunId) {
           next._prefetchFailed = true;
         }
         if (state.ttsPrefetch === entry) state.ttsPrefetch = null;
-        return "";
       });
   }
 
@@ -5750,15 +5890,7 @@
       state.ttsAbort = null;
     }
     if (state.ttsAudio) {
-      try {
-        state.ttsAudio.pause();
-        state.ttsAudio.onended = null;
-        state.ttsAudio.onerror = null;
-        state.ttsAudio.onabort = null;
-        state.ttsAudio.onloadedmetadata = null;
-        if (typeof state.ttsAudio.removeAttribute === "function") state.ttsAudio.removeAttribute("src");
-        else state.ttsAudio.src = "";
-      } catch {}
+      releaseAudio(state.ttsAudio);
       state.ttsAudio = null;
     }
     if (state.ttsUtterance) {
@@ -5803,15 +5935,7 @@
       state.ttsAbort = null;
     }
     if (state.ttsAudio) {
-      try {
-        state.ttsAudio.pause();
-        state.ttsAudio.onended = null;
-        state.ttsAudio.onerror = null;
-        state.ttsAudio.onabort = null;
-        state.ttsAudio.onloadedmetadata = null;
-        if (typeof state.ttsAudio.removeAttribute === "function") state.ttsAudio.removeAttribute("src");
-        else state.ttsAudio.src = "";
-      } catch {}
+      releaseAudio(state.ttsAudio);
       state.ttsAudio = null;
     }
     if (state.ttsUtterance) {
@@ -5851,12 +5975,15 @@
     );
   }
 
-  function playAudioUrl(url, runId, playbackRate = 1.0) {
+  // 스스로 못 튼 까닭만 돌려줘요: "failed"(소리가 나기 전) · "cut"(듣던 중). 다 들었거나 사람이 멈췄으면 빈 값이에요.
+  function playAudioUrl(url, runId, playbackRate = 1.0, stream = false) {
     return new Promise((resolve) => {
       if (runId !== state.ttsRunId) { resolve(); return; }
       const AudioCtor = window.Audio;
       if (typeof AudioCtor !== "function") { resolve(); return; }
-      const audio = new AudioCtor(url);
+      const audio = new AudioCtor();
+      if (stream) feedAudio(audio, url);
+      else audio.src = url;
       audio.volume = state.ttsVolume;
       const rateNum = Number(playbackRate);
       const rate = Number.isFinite(rateNum) ? Math.max(0.5, Math.min(2.0, rateNum)) : 1.0;
@@ -5874,40 +6001,37 @@
           window.clearTimeout(timer);
           timer = null;
         }
-        try {
-          audio.onended = null;
-          audio.onerror = null;
-          audio.onabort = null;
-          audio.onloadedmetadata = null;
-        } catch {}
+        releaseAudio(audio);
         if (state.ttsAudio === audio) state.ttsAudio = null;
         if (state.ttsWaitResolve === done) state.ttsWaitResolve = null;
         resolve(result);
       };
+      const broken = () => done(audio.currentTime > 0 ? "cut" : "failed");
       const armTimeout = (ms) => {
         if (timer) window.clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          try { audio.pause(); } catch {}
-          done();
-        }, ms);
+        timer = window.setTimeout(broken, ms);
       };
-      armTimeout(45000);
-      audio.onloadedmetadata = () => {
+      armTimeout(stream ? TTS_STREAM_STALL_MS : 45000);
+      // 흘려 받는 동안은 길이를 몰라요. 소리가 나아가고 있으면 계속 기다려요.
+      if (stream) audio.ontimeupdate = () => armTimeout(TTS_STREAM_STALL_MS);
+      else audio.onloadedmetadata = () => {
         if (Number.isFinite(audio.duration) && audio.duration > 0) {
           // 느린 배속에서는 실제 재생 시간이 길어지므로 배속으로 나눠 잘림을 막아요.
           armTimeout(Math.max(20000, Math.min(360000, Math.ceil((audio.duration * 1000) / rate) + 10000)));
         }
       };
       state.ttsWaitResolve = done;
-      audio.onended = () => done();
-      audio.onerror = () => done();
+      audio.onended = () => (audio._feed && audio._feed.cut ? broken() : done());
+      audio.onerror = broken;
       audio.onabort = () => done();
       try {
         const p = audio.play();
         if (p && typeof p.catch === "function") {
           p.catch((err) => {
+            if (settled) return; // 그 사이 건너뛰었으면 다음 대사를 멈추지 않아요.
             const isNotAllowed = Boolean(err && (err.name === "NotAllowedError" || /notallowed/i.test(String(err.message || ""))));
-            done();
+            if (isNotAllowed) done();
+            else broken();
             if (isNotAllowed && runId === state.ttsRunId) {
               if (!state.ttsAutoplayWarned) {
                 state.ttsAutoplayWarned = true;
@@ -6028,72 +6152,64 @@
     }
 
     const cacheKey = buildTtsCacheKey(provider, text, voiceId, lang);
-    let blobUrl = getTtsBlobCache(cacheKey);
-    let effectiveSpeed = blobUrl ? (state.ttsBlobEffectiveSpeed.get(cacheKey) || 0) : 0;
-    if (!blobUrl && state.ttsPrefetch && state.ttsPrefetch.key === cacheKey) {
+    const stopped = () => runId !== state.ttsRunId || state.ttsSkipRequested;
+    let source = null;
+    const cachedUrl = getTtsBlobCache(cacheKey);
+    if (cachedUrl) {
+      source = { url: cachedUrl, effectiveSpeed: state.ttsBlobEffectiveSpeed.get(cacheKey) || 0, stream: false };
+    } else if (state.ttsPrefetch && state.ttsPrefetch.key === cacheKey) {
       const entry = state.ttsPrefetch;
       state.ttsPrefetch = null;
       entry.claimed = true;
       state.ttsAbort = entry.controller || null;
-      if (!entry.blobUrl && entry.promise) {
-        await entry.promise;
-      }
+      await entry.promise;
       if (state.ttsAbort === entry.controller) state.ttsAbort = null;
-      if (runId !== state.ttsRunId || state.ttsSkipRequested) {
-        state.ttsSkipRequested = false;
-        if (entry.blobUrl) {
-          try { URL.revokeObjectURL(entry.blobUrl); } catch {}
-          entry.blobUrl = "";
-        }
+      if (stopped()) {
+        dropTtsSource(entry.source);
         return;
       }
-      if (entry.blobUrl) {
-        blobUrl = putTtsBlobUrlCache(cacheKey, entry.blobUrl);
-        effectiveSpeed = entry.effectiveSpeed || 0;
-        if (effectiveSpeed > 0) state.ttsBlobEffectiveSpeed.set(cacheKey, effectiveSpeed);
-        entry.blobUrl = "";
-      }
-    } else if (state.ttsPrefetch && state.ttsPrefetch.key !== cacheKey) {
+      source = keepTtsSource(cacheKey, entry.source);
+    } else if (state.ttsPrefetch) {
       const next = state.ttsQueue[0];
       const nextKey = next && !next.previewUrl && (next.provider || state.ttsProvider) !== "browser"
         ? buildTtsCacheKey(next.provider || state.ttsProvider, next.text, next.voiceId || "", next.lang || "")
         : "";
       if (!nextKey || state.ttsPrefetch.key !== nextKey) cancelTtsPrefetch();
     }
-    if (!blobUrl) {
+
+    const open = async (how) => {
       const controller = typeof AbortController === "function" ? new AbortController() : null;
-      const meta = {};
       state.ttsAbort = controller;
       try {
-        const blob = await fetchTtsAudioBlob(item, controller, meta);
-        if (state.ttsAbort === controller) state.ttsAbort = null;
-        if (runId !== state.ttsRunId || state.ttsSkipRequested) {
-          state.ttsSkipRequested = false;
-          return;
-        }
-        blobUrl = putTtsBlobCache(cacheKey, blob);
-        effectiveSpeed = meta.effectiveSpeed || 0;
-        if (effectiveSpeed > 0) state.ttsBlobEffectiveSpeed.set(cacheKey, effectiveSpeed);
+        const got = await how(item, controller);
+        if (!stopped()) return keepTtsSource(cacheKey, got);
+        dropTtsSource(got);
       } catch (err) {
+        if (!stopped()) showToast(`음성 재생 실패: ${formatError(err)}`, "err");
+      } finally {
         if (state.ttsAbort === controller) state.ttsAbort = null;
-        if (runId !== state.ttsRunId || state.ttsSkipRequested) {
-          state.ttsSkipRequested = false;
-          return;
-        }
-        showToast(`음성 재생 실패: ${formatError(err)}`, "err");
-        return;
       }
-    }
-    if (state.ttsSkipRequested) {
-      state.ttsSkipRequested = false;
+      return null;
+    };
+    const play = (src) => {
+      const resolvedEff = src.effectiveSpeed > 0 ? src.effectiveSpeed : getDefaultEffectiveTtsSpeed(provider, state.ttsSpeed);
+      state.ttsCurrentProvider = provider;
+      state.ttsCurrentEffectiveSpeed = resolvedEff;
+      prefetchNextTtsItem(runId);
+      return playAudioUrl(src.url, runId, computeAudioPlaybackRate(provider, state.ttsSpeed, resolvedEff), src.stream);
+    };
+
+    if (!source) source = await open(openTtsAudio);
+    if (!source || stopped()) return;
+    const result = await play(source);
+    if (!source.stream || !result || stopped()) return;
+    if (result === "cut") {
+      // 듣던 대사를 처음부터 다시 틀면 같은 말이 겹치고 값도 또 나가요.
+      showToast("음성이 중간에 끊겼어요.", "warn");
       return;
     }
-    const resolvedEff = effectiveSpeed > 0 ? effectiveSpeed : getDefaultEffectiveTtsSpeed(provider, state.ttsSpeed);
-    const playbackRate = computeAudioPlaybackRate(provider, state.ttsSpeed, resolvedEff);
-    state.ttsCurrentProvider = provider;
-    state.ttsCurrentEffectiveSpeed = resolvedEff;
-    prefetchNextTtsItem(runId);
-    await playAudioUrl(blobUrl, runId, playbackRate);
+    source = await open(openTtsWhole);
+    if (source && !stopped()) await play(source);
   }
 
   async function drainTtsQueue() {
@@ -8360,7 +8476,7 @@
   async function startWatcher() {
     const raw = el.windowSelect.value;
     if (!raw) {
-      showToast("먼저 감시할 게임 창을 선택하세요.", "warn");
+      showToast("먼저 볼 게임 창을 선택하세요.", "warn");
       return;
     }
     const hwnd = Number(raw);
@@ -8370,13 +8486,13 @@
     try {
       const res = await apiFetch("/api/watcher/start", { method: "POST", body: { hwnd, title } });
       if (res && res.state) applyState(res.state);
-      showToast("화면 감시를 시작했습니다.", "ok");
+      showToast("화면 보기를 시작했어요.", "ok");
       if (state.layoutMode === "theater" && Number.isInteger(hwnd) && hwnd > 0) {
         enableDockWithRetry(hwnd, { maximizeApp: false });
       }
     } catch (err) {
       el.btnStart.disabled = state.running;
-      showToast(`감시 시작 실패: ${formatError(err)}`, "err");
+      showToast(`보기 시작 실패: ${formatError(err)}`, "err");
     }
   }
 
@@ -8385,10 +8501,10 @@
     try {
       const res = await apiFetch("/api/watcher/stop", { method: "POST" });
       if (res && res.state) applyState(res.state);
-      showToast("화면 감시를 중지했습니다.");
+      showToast("화면 보기를 멈췄어요.");
     } catch (err) {
       el.btnStop.disabled = !state.running;
-      showToast(`감시 중지 실패: ${formatError(err)}`, "err");
+      showToast(`보기 멈춤 실패: ${formatError(err)}`, "err");
     }
   }
 
@@ -8458,7 +8574,7 @@
     });
     state.autoFollow = true;
     state.unreadBelow = 0;
-    el.btnScrollBottom.dataset.unread = "0";
+    el.scrollBottomFace.dataset.unread = "0";
     el.btnScrollBottom.hidden = true;
   }
 
@@ -9335,6 +9451,18 @@
     return ed;
   }
 
+  // 초는 따로 감싸서 좁은 폰에서만 접어요(글 도구가 한 줄에 서게).
+  function fillTime(node, ts) {
+    const m = /^(\d{1,2}:\d{2})(:\d{2})$/.exec(ts);
+    node.textContent = m ? m[1] : ts;
+    if (!m) return;
+    const sec = document.createElement("span");
+    sec.className = "msg-sec";
+    sec.textContent = m[2];
+    node.title = ts;
+    node.appendChild(sec);
+  }
+
   function buildMessageNode(msg, opts = {}) {
     const role = String(msg.role || "assistant").toLowerCase();
     const text = String(msg.text || "");
@@ -9429,7 +9557,7 @@
       if (ts) {
         const tsSpan = document.createElement("span");
         tsSpan.className = "msg-ts";
-        tsSpan.textContent = ts;
+        fillTime(tsSpan, ts);
         meta.appendChild(tsSpan);
       }
       if (msg.has_image) meta.appendChild(createImageBadge());
@@ -9446,7 +9574,7 @@
       if (ts) {
         const tsSpan = document.createElement("span");
         tsSpan.className = "msg-ts";
-        tsSpan.textContent = ts;
+        fillTime(tsSpan, ts);
         meta.appendChild(tsSpan);
       }
       if (msg.has_image) meta.appendChild(createImageBadge());
@@ -9558,7 +9686,7 @@
         scrollToBottom(false);
       } else {
         state.unreadBelow += 1;
-        el.btnScrollBottom.dataset.unread = String(Math.min(99, state.unreadBelow));
+        el.scrollBottomFace.dataset.unread = String(Math.min(99, state.unreadBelow));
         el.btnScrollBottom.hidden = false;
       }
     }
@@ -9944,6 +10072,7 @@
     if (isReconnect) clearMessageDrafts();
     const es = new EventSource("/api/events");
     state.sse = es;
+    for (const name of featureHooks.events.keys()) listenForFeatures(es, name);
 
     es.onopen = () => {
       state.sseRetryAttempt = 0;
@@ -9951,8 +10080,7 @@
       noteServerBack();
       if (isReconnect) {
         clearMessageDrafts();
-        syncState();
-        loadMessages({ preserveView: true });
+        loadMessages({ preserveView: true }); // 상태는 이 연결이 맨 먼저 통째로 보내 줘요
       } else {
         syncTopStatusPill();
       }
@@ -10935,7 +11063,7 @@
       state.autoFollow = near;
       if (near) {
         state.unreadBelow = 0;
-        el.btnScrollBottom.dataset.unread = "0";
+        el.scrollBottomFace.dataset.unread = "0";
         el.btnScrollBottom.hidden = true;
       } else if (el.chatList.children.length > 0) {
         el.btnScrollBottom.hidden = false;
@@ -11038,10 +11166,10 @@
           return;
         }
       }
-      if (ev.key === "F8" && !state.hotkeys.f8) {
+      if (ev.key === hotkeyName("capture") && !state.hotkeys.f8) {
         ev.preventDefault();
         captureNow();
-      } else if (ev.key === "F9" && !state.hotkeys.f9) {
+      } else if (ev.key === hotkeyName("pause") && !state.hotkeys.f9) {
         ev.preventDefault();
         if (state.running) {
           togglePause();
@@ -11069,6 +11197,61 @@
       }
     });
   }
+
+  /* ---------- 기능 파일(web/features)이 쓰는 문 ---------- */
+
+  // 지금 단축키 이름. 화면의 단축키 표에 적힌 글자가 원본이에요(빈 글자면 꺼진 것).
+  function hotkeyName(action) {
+    const kbd = document.querySelector(`kbd[data-hotkey="${action}"]`);
+    return kbd ? kbd.textContent.trim() : "";
+  }
+
+  // 기능 하나가 틀려도 본 화면은 그대로 돌게 해요.
+  function tellFeatures(fns, data) {
+    if (!fns) return;
+    fns.last = data; // 듣는 쪽이 바로 getConfig() 를 불러도 새 값이 나오게 먼저 적어요.
+    for (const fn of [...fns]) {
+      try {
+        fn(data);
+      } catch (err) {
+        console.error("[기능 오류]", err);
+      }
+    }
+  }
+
+  function noteConfig(cfg) {
+    if (cfg && typeof cfg === "object" && cfg !== featureHooks.config.last) tellFeatures(featureHooks.config, cfg);
+  }
+
+  function listenForFeatures(es, name) {
+    es.addEventListener(name, (ev) => tellFeatures(featureHooks.events.get(name), parseEventData(ev.data)));
+  }
+
+  // 듣기 시작하고, 이미 받아 둔 값이 있으면 한 번 바로 알려요. 돌려준 함수를 부르면 그만 들어요.
+  function hookFeature(fns, fn) {
+    fns.add(fn);
+    if (fns.last !== undefined) tellFeatures([fn], fns.last);
+    return () => fns.delete(fn);
+  }
+
+  window.TW = Object.freeze({
+    apiFetch,
+    getConfig: () => featureHooks.config.last || {}, // 마지막으로 받은 설정(고쳐 쓰지 않아요)
+    patchConfig: savePartialConfig, // (바꿀 값, 다 됐을 때 알릴 말) → 저장됐는지. 실패하면 스스로 알려요
+    onConfig: (fn) => hookFeature(featureHooks.config, fn),
+    onState: (fn) => hookFeature(featureHooks.state, fn), // 기능 상태는 data.features.<이름>
+    onEvent(name, fn) {
+      if (!featureHooks.events.has(name)) {
+        featureHooks.events.set(name, new Set());
+        if (state.sse) listenForFeatures(state.sse, name);
+      }
+      const fns = featureHooks.events.get(name);
+      fns.add(fn);
+      return () => fns.delete(fn);
+    },
+    toast: showToast, // (글, "ok" | "info" | "warn" | "err")
+    slot: (name) => document.querySelector(`[data-slot="${name}"]`),
+  });
 
   /* ---------- Bootstrap ---------- */
 

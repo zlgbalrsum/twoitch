@@ -1,0 +1,26 @@
+/* 단축키 바꾸기. 색과 크기는 theme.css · design-shared.css 값만 써요. */
+.hotkey-line {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-sm);
+}
+
+.hotkey-line .field-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hotkey-pick {
+  min-width: 96px;
+}
+
+.hotkey-pick.is-picking {
+  border-color: var(--accent-icon);
+  background: var(--accent-soft);
+  color: var(--title);
+}
+
+/* 끈 단축키는 글자를 비워 둬요(app.js 가 그 글자를 읽어요). 보이는 것만 「꺼짐」이에요. */
+kbd[data-hotkey]:empty::after {
+  content: "꺼짐";
+}

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 import contextlib
+import copy
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
 import functools
 import hashlib
 import inspect
+import itertools
 import json
 import math
 import os
@@ -22,11 +25,16 @@ from typing import Any
 
 from . import capture as default_capture
 from . import card_loader
+from . import cost
+from . import features
 from . import llm_client as default_llm
+from . import models
 from . import pilot as pilot_mod
+from . import report
 from . import speed
 from . import tts as tts_mod
 from .config import ConfigStore
+from .hotkeys import HOTKEY_IDS, key_names
 from .pilot import (
     GamePilot,
     PilotError,
@@ -60,11 +68,19 @@ _PASTEL_PALETTE = [
 _PLAYER_COLOR = "#5b8def"
 _SYSTEM_COLOR = "#94a3b8"
 _MAX_STORED_MESSAGES = 400
+# 답은 한 줄씩 오는데 방 파일은 통째로 다시 써야 해서, 이만큼 모았다가 한 번에 써요. 답이 끝나면 기다리지 않아요.
+_SAVE_BATCH_SEC = 1.5
+_SAVE_RETRY_SEC = 10.0
 _NOTICE_REPEAT_SEC = 30.0
 _DELTA_COALESCE_AT = 16
 _AUTO_SUMMARIZE_RETRY_SEC = 300.0
 _STABILITY_DIFF_LIMIT = 1.2
-_FLAT_STD_LIMIT = 3.0
+_HURRY_POLL_SEC = 0.25
+_HURRY_MAX_SEC = 4.0  # 계속 움직이는 화면에서 CPU 를 계속 쓰지 않게
+_HURRY_BEFORE_COOLDOWN_SEC = 1.0
+_FLAT_STD_LIMIT = default_capture.FLAT_STD_LIMIT
+_MOVING_MIN_SEC = 6.0  # 쿨다운을 아주 짧게 둔 때도, 글자가 써지는 중인 화면을 섣불리 보내지 않아요.
+_BLANK_NOTICE_SEC = 25.0  # 로딩 · 암전은 보통 이 안에 끝나요. 더 길면 화면을 못 찍는 것으로 보고 알려요.
 _PILOT_HISTORY_MAXLEN = 6
 _PILOT_CLIENT_TYPING_TTL = 4.0
 _PILOT_CLIENT_TTS_TTL = 28.0
@@ -246,6 +262,32 @@ def _sticker_name_map(cfg: dict[str, Any]) -> dict[str, str]:
         if isinstance(st, dict) and st.get("id") and st.get("name"):
             out[str(st["id"])] = str(st["name"])
     return out
+
+
+MAX_MESSAGE_CHARS = 12000
+_ANSWER_NOT_SAVED = "답은 받았는데 저장을 못 했어요."
+
+
+def _why_not_saved(exc: BaseException) -> str:
+    """파일 경로(사용자 이름이 들어 있어요) 없이 저장 실패의 까닭만 적습니다."""
+    return str(getattr(exc, "strerror", None) or (type(exc).__name__ if isinstance(exc, OSError) and exc.filename else exc))[:200]
+
+
+_HISTORY_MESSAGE_CHARS = 4000
+
+
+def _checked_length(text: str) -> str:
+    if len(text) > MAX_MESSAGE_CHARS:
+        raise ValueError(f"한 번에 {MAX_MESSAGE_CHARS:,}자까지 보낼 수 있어요. 지금은 {len(text):,}자예요.")
+    return text
+
+
+def _clip_for_history(text: str) -> str:
+    """지난 대화의 아주 긴 한 마디는 앞뒤만 실어요. 저장된 글은 그대로예요."""
+    if len(text) <= _HISTORY_MESSAGE_CHARS:
+        return text
+    head = _HISTORY_MESSAGE_CHARS * 3 // 4
+    return f"{text[:head]}\n[...]\n{text[head - _HISTORY_MESSAGE_CHARS:]}"
 
 
 def render_stickers_for_llm(text: str, sticker_map: dict[str, str]) -> str:
@@ -494,6 +536,8 @@ def _format_screen_context(effective_mode: str, title: str, *, is_pilot: bool = 
             f"{title_part} "
             "Match the visible genre and mood (horror/mystery, story, slice-of-life, action, etc.).]"
         )
+    if clean_title:
+        return f'[Screen Context: Not watching right now. Last viewed window title: "{clean_title}".]'
     return ""
 
 
@@ -604,6 +648,7 @@ class WatcherEngine:
         self._status = "idle"
         self._status_text = "대기 중"
         self._target_hwnd: int = 0
+        self._suggested_hwnd: int | None = None  # 지난번 게임 창. 고르는 칸에만 미리 보이고, 화면은 읽지 않아요.
         self._target_title: str = ""
         self._proc_name_cache_hwnd: int = 0
         self._proc_name_cache_val: str = ""
@@ -611,12 +656,25 @@ class WatcherEngine:
         self._last_diff: float = 0.0
         self._cooldown_until: float = 0.0
         self._sent_count: int = 0
-        self._hotkeys: dict[str, bool] = {"f8": False, "f9": False}
+        self._reaction_no = 0
+        self._spent: dict[str, Any] = {"calls": 0, "priced": 0, "usd": 0.0}  # 켠 뒤로 부른 횟수와 어림값
+        self._hotkeys: dict[str, bool] = dict.fromkeys(HOTKEY_IDS, False)
+        self._hotkey_names = key_names(self._store.get_config())
+        self._hotkeys_manager: Any = None
+        self._hotkeys_held: dict[str, str] | None = None  # 지금 맡겨 둔 키 이름. None 이면 놓은 것이에요.
+        self._hotkeys_lock = threading.RLock()
+        self._job_pilot = False  # 지금 하는 일이 대리 플레이인지
 
         self._prev_sig: Any = None
         self._last_sent_sig: Any = None
         self._recent_sent_sigs: deque[Any] = deque(maxlen=4)
         self._stable_since: float | None = None
+        self._stable_sig: Any = None
+        self._hurry_until: float | None = None  # 장면이 멈추기를 기다리며 자주 살피는 것을 그만둘 때
+        self._pending_since: float | None = None  # 달라진 화면을 보내려고 기다리기 시작한 때
+        self._blank_since: float | None = None  # 한 가지 색만 찍히기 시작한 때
+        self._blank_text: str = ""  # 비어 있지 않으면 상태 글에 「보는 중」 대신 보여 줘요.
+        self._blank_told = False
         self._latest_preview: bytes | None = None
         self._latest_send_jpeg: bytes | None = None
         self._warned_no_key = False
@@ -716,24 +774,40 @@ class WatcherEngine:
         self._sessions_cache: list[dict[str, Any]] | None = None
         self._sessions_cache_stat: tuple[int, int] | None = None
 
-        self._last_sent_state: dict[str, Any] | None = None
+        self._state_boot = os.urandom(4).hex()  # 다시 켠 서버의 판 번호를 앞 서버의 것과 견주지 않게 해요.
+        self._state_rev = 0
+        self._state_values: dict[tuple[str, ...], Any] = {}
+        self._state_key_revs: dict[tuple[str, ...], int] = {}  # 고치지 않고 새로 갈아 끼워요(잠금 없이 읽어요).
+        self._state_tickets = itertools.count(1)
+        self._state_ticket = 0
+        self._sent_state_rev = 0
+        self._unsaved = ""  # 아직 방 파일에 안 쓴 답이 있으면, 못 썼을 때 알릴 말
+        self._save_due: float | None = None
+        self._save_wake = threading.Event()
         self._repeat_notices: dict[str, float] = {}
         self._auto_summarize_after: float = 0.0
 
         self._subscribers: list[queue.Queue[tuple[str | None, dict[str, Any]]]] = []
+        self._listeners: list[queue.Queue[tuple[str | None, dict[str, Any]]]] = []  # 방송 자막처럼 보는 화면으로 치지 않는 쪽
         self._sub_lock = threading.Lock()
 
         self._job_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=8)
         self._shutdown_event = threading.Event()
 
         self._autoload_saved_card()
+        self._room_warning = ""
+        self._locked_sid = ""  # 켤 때 잠겨 있어 못 연 마지막 방
+        self._room_opened: tuple[str, int] = ("", 0)
+        self._room_retry_at = 0.0
         self._load_or_init_session()
 
         self._poll_thread = threading.Thread(target=self._poll_loop, name="watcher-poll", daemon=True)
         self._worker_thread = threading.Thread(target=self._worker_loop, name="llm-worker", daemon=True)
         self._pilot_thread = threading.Thread(target=self._pilot_loop, name="pilot-loop", daemon=True)
+        self._save_thread = threading.Thread(target=self._save_loop, name="room-save", daemon=True)
         self._poll_thread.start()
         self._worker_thread.start()
+        self._save_thread.start()
         self._pilot_thread.start()
 
     @property
@@ -762,6 +836,7 @@ class WatcherEngine:
 
     def _apply_loaded_session_locked(self, sess: dict[str, Any]) -> None:
         self._active_session_id = str(sess["id"])
+        self._unsaved, self._save_due = "", None
         self._session_title = str(sess.get("title") or "기본 대화방")
         self._session_game_title = str(sess.get("game_title") or "")
         raw_sm = str(sess.get("source_mode") or "").strip().lower()
@@ -836,7 +911,28 @@ class WatcherEngine:
             return
         if not self._active_session_id:
             return
-        game_title = self._target_title or self._session_game_title
+        self._note_room_source_locked(source_mode_override, source_process_override)
+        if self._unsaved:
+            # 모으는 동안에는 넘친 대화도 옮기지 않았어요. 보관과 방 파일 쓰기가 붙어 있어야 그 사이에 꺼져도 두 곳에 겹치지 않아요.
+            self._trim_messages_locked()
+        self._sessions.save_session(
+            {
+                "id": self._active_session_id,
+                "title": self._session_title,
+                "game_title": self._session_game_title,
+                "source_mode": self._session_source_mode,
+                "source_process": self._session_source_process,
+                "author_note": self._session_author_note,
+                "messages": self._messages_with_old_answer_locked(),
+                "memory_summary": self._memory_summary,
+                "summarized_count": self._summarized_count,
+            }
+        )
+        self._unsaved, self._save_due = "", None
+        self._sessions_cache = None
+
+    def _note_room_source_locked(self, source_mode_override: str | None, source_process_override: str | None) -> None:
+        """이 방이 어떤 화면을 보며 나눈 대화인지 처음 한 번 적어 둡니다."""
         if self._target_title:
             self._session_game_title = self._target_title
         if not self._session_source_mode and any(m.get("role") in ("user", "assistant") for m in self._messages):
@@ -854,25 +950,79 @@ class WatcherEngine:
                     h_cur = int(self._target_hwnd or self._pilot_hwnd or 0)
                     if h_cur and self._proc_name_cache_hwnd == h_cur:
                         self._session_source_process = str(self._proc_name_cache_val or "").strip().lower()[:80]
-        self._sessions.save_session(
-            {
-                "id": self._active_session_id,
-                "title": self._session_title,
-                "game_title": game_title,
-                "source_mode": self._session_source_mode,
-                "source_process": self._session_source_process,
-                "author_note": self._session_author_note,
-                "messages": self._messages_with_old_answer_locked(),
-                "memory_summary": self._memory_summary,
-                "summarized_count": self._summarized_count,
-            }
-        )
-        self._sessions_cache = None
+
+    def _save_soon_locked(self, source_mode_override: str | None, source_process_override: str | None) -> None:
+        """받은 답을 잠깐 모았다가 씁니다. 사용자가 한 일(보내기 · 고치기 · 지우기 …)은 되돌릴 수 있어야 해서 여기로 오지 않아요."""
+        self._note_room_source_locked(source_mode_override, source_process_override)
+        self._unsaved = _ANSWER_NOT_SAVED
+        if self._shutdown_event.is_set():
+            self._write_unsaved_locked()
+        elif self._save_due is None:
+            self._save_due = time.monotonic() + _SAVE_BATCH_SEC
+            self._save_wake.set()
+
+    def _write_unsaved_locked(self) -> None:
+        if not self._unsaved:
+            return
+        with contextlib.suppress(Exception):  # 알리는 것까지 실패해도 답을 받던 일꾼과 저장 일꾼이 멈추면 안 돼요.
+            self._save_or_tell_locked(self._unsaved)
+        if self._unsaved:
+            self._save_due = time.monotonic() + _SAVE_RETRY_SEC
+            self._save_wake.set()
+
+    def save_unsaved(self, timeout: float = 1.5) -> None:
+        """모아 둔 답을 지금 씁니다. 콘솔이 닫힐 때처럼 오래 못 기다리는 곳에서 불러요."""
+        if self._lock.acquire(timeout=timeout):
+            try:
+                self._write_unsaved_locked()
+            finally:
+                self._lock.release()
+
+    def _save_loop(self) -> None:
+        while not self._shutdown_event.is_set():
+            self._save_wake.wait()
+            with self._lock:
+                due = self._save_due
+                if due is None:
+                    self._save_wake.clear()
+                    continue
+                left = due - time.monotonic()
+                if left <= 0:
+                    self._write_unsaved_locked()
+            if left > 0:
+                self._shutdown_event.wait(left)
+                continue
+            try:
+                self._broadcast_state_if_changed()  # 방 목록의 개수와 시각이 바뀌었어요.
+            except Exception:
+                pass
+
+    def _save_or_tell_locked(self, text: str, **kwargs: Any) -> None:
+        """저장이 안 돼도 하던 일을 이어 가고 까닭만 알려요. 대화는 메모리에 있어 다음 저장 때 같이 적혀요."""
+        try:
+            self._save_active_session_locked(**kwargs)
+        except Exception as exc:
+            self._emit_repeating_notice(f"{text} 화면에는 그대로 있고, 다음에 저장할 때 같이 적어요. ({_why_not_saved(exc)})", "error")
+
+    def _save_or_undo_locked(self, undo: Callable[[], None], what: str) -> None:
+        """저장하지 못하면 undo 로 메모리도 되돌려, 화면 속 대화와 파일이 어긋나지 않게 해요."""
+        try:
+            self._save_active_session_locked()
+        except Exception as exc:
+            undo()
+            raise OSError(f"대화를 저장하지 못해 {what}. 디스크에 빈자리가 있는지 보고 다시 해 주세요. ({_why_not_saved(exc)})") from exc
+
+    def _drop_message_locked(self, msg: dict[str, Any]) -> None:
+        self._messages = [m for m in self._messages if m is not msg]
 
     def _load_or_init_session(self) -> None:
         cfg_sid = str(self._store.get_config().get("active_session_id") or "").strip().lower()
         sess = self._sessions.load_session(cfg_sid) if cfg_sid else None
         created = False
+        why = self._sessions.why_unreadable(cfg_sid) if cfg_sid and sess is None else ""
+        if why:
+            self._room_warning = f"마지막에 쓰던 {why} 우선 다른 방을 열었어요."
+            self._locked_sid = cfg_sid if "잠겨" in why else ""
         if sess is None:
             # 마지막으로 쓰던 방을 못 찾아도 빈 방을 늘리지 않고, 남아 있는 가장 최근 방부터 엽니다.
             for item in self._sessions.list_sessions():
@@ -884,8 +1034,39 @@ class WatcherEngine:
             created = True
         with self._lock:
             self._apply_loaded_session_locked(sess)
-        if (created or cfg_sid != sess["id"]) and not getattr(self._store, "unread", False):
+            self._room_opened = (self._active_session_id, self._next_msg_id)
+        if (created or cfg_sid != sess["id"]) and not self._locked_sid and not getattr(self._store, "unread", False):
             self._store.set_active_session_id(sess["id"])
+
+    def _recover_room(self) -> None:
+        """켤 때 잠겨 있던 마지막 방이 풀렸으면 돌아갑니다. 그사이 다른 방에서 말을 했으면 알리기만 해요."""
+        sid = self._locked_sid
+        if not sid:
+            return
+        sess = self._sessions.load_session(sid)
+        why = self._sessions.why_unreadable(sid) if sess is None else ""
+        if "잠겨" in why:
+            return
+        with self._lock:
+            untouched = (self._active_session_id, self._next_msg_id) == self._room_opened and not self._busy and not self._clear_undo
+            self._locked_sid = ""
+            self._room_warning = f"마지막에 쓰던 {why} 우선 다른 방을 열었어요." if why else ""
+            if sess is not None and untouched:
+                self._apply_loaded_session_locked(sess)
+            now_open = self._active_session_id
+        try:
+            self._store.set_active_session_id(now_open)  # 다음에 켤 때 지금 쓰는 방부터 열어요.
+        except OSError:
+            pass
+        if sess is None or (not untouched and self._active_session_id == sid):
+            self.broadcast_state()
+            return
+        if untouched:
+            self._broadcast("messages_reload", {})
+            self.emit_notice("잠겨 있던 마지막 방을 다시 열었어요.", "info")
+        else:
+            self.emit_notice(f"잠겨 있던 방 「{sess['title']}」을 다시 읽을 수 있어요. 대화방 목록에서 골라 주세요.", "info", logged="잠겨 있던 방을 다시 읽을 수 있어요.")
+        self.broadcast_state()
 
     def _recover_settings(self) -> None:
         """시작할 때 잠겨 있던 설정 파일이 풀렸으면 원래 설정으로 돌아갑니다."""
@@ -902,10 +1083,49 @@ class WatcherEngine:
         with self._lock:
             self._port = int(port)
 
-    def set_hotkeys_status(self, status: dict[str, bool]) -> None:
-        with self._lock:
-            self._hotkeys = {"f8": bool(status.get("f8")), "f9": bool(status.get("f9"))}
-        self.broadcast_state()
+    def attach_hotkeys(self, manager: Any) -> None:
+        """전역 단축키를 맡깁니다. 감시나 대리 플레이를 하는 동안만 잡고, 끝나면 다른 프로그램에 돌려줘요."""
+        with self._hotkeys_lock:
+            self._hotkeys_manager = manager
+
+    def _sync_hotkeys(self) -> None:
+        with self._hotkeys_lock:
+            # self._lock 을 쥔 채 불리기도 해서, 여기서는 그 잠금을 다시 기다리지 않아요(서로 기다리다 멈출 수 있어요).
+            manager = self._hotkeys_manager
+            names = self._hotkey_names if self._hotkeys_wanted() else None
+            if manager is None or names == self._hotkeys_held:
+                return
+            if self._hotkeys_held is not None:
+                manager.stop()
+            self._hotkeys_held = names
+            status = manager.start(names) if names is not None else {}
+            self._hotkeys = {action: bool(status.get(action)) for action in HOTKEY_IDS}
+        taken = [name for action, name in (names or {}).items() if name and not status.get(action)]
+        if taken:
+            self._emit_repeating_notice(
+                f"{' · '.join(taken)} 단축키를 못 잡았어요. 다른 프로그램이 쓰고 있어요. 설정의 「단축키」에서 다른 키를 고르거나 화면 단추를 써 주세요.",
+                "warn",
+            )
+
+    def _hotkeys_wanted(self) -> bool:
+        return not self._shutdown_event.is_set() and bool(
+            self._running
+            or self._pilot_auto_running
+            or self._pilot_resume_auto_after_pending
+            or self._pilot_pipeline_active
+            or self._pilot_pending_action is not None
+            or self._pilot_deferred_action is not None
+            or (self._busy and self._job_pilot)
+        )
+
+    def _read_process_name(self, hwnd: int) -> str:
+        getter = getattr(self._capture, "get_window_process_name", None)
+        if not callable(getter):
+            getter = getattr(getattr(self._pilot, "_api", None), "get_process_name", None)
+        try:
+            return _normalize_process_name(str(getter(hwnd) or "")) if callable(getter) else ""
+        except Exception:
+            return ""
 
     def _get_process_name_cached(self, hwnd: int, *, force: bool = False) -> str:
         """같은 hwnd에 대해 프로세스 이름을 캐시해 폴링 오버헤드를 없앱니다."""
@@ -916,21 +1136,7 @@ class WatcherEngine:
             with self._lock:
                 if self._proc_name_cache_hwnd == h:
                     return self._proc_name_cache_val
-        val = ""
-        cap_getter = getattr(self._capture, "get_window_process_name", None)
-        if callable(cap_getter):
-            try:
-                val = _normalize_process_name(str(cap_getter(h) or ""))
-            except Exception:
-                val = ""
-        else:
-            api = getattr(self._pilot, "_api", None)
-            api_getter = getattr(api, "get_process_name", None) if api is not None else None
-            if callable(api_getter):
-                try:
-                    val = _normalize_process_name(str(api_getter(h) or ""))
-                except Exception:
-                    val = ""
+        val = self._read_process_name(h)
         with self._lock:
             self._proc_name_cache_hwnd = h
             self._proc_name_cache_val = val
@@ -972,6 +1178,7 @@ class WatcherEngine:
             self._warned_no_key = False
             self._consec_failures = 0
             cfg = self._store.get_config()
+            self._hotkey_names = key_names(cfg)
             if self._sent_count < cfg["max_calls"]:
                 self._warned_limit = False
             if not cfg.get("preview_enabled", True):
@@ -983,6 +1190,7 @@ class WatcherEngine:
                 self._clear_pilot_pending_and_deferred_locked()
             self._sync_watch_mode_locked(cfg)
             self._refresh_status_locked(cfg)
+        features.on_config(cfg)
         self.broadcast_state()
 
     def _refresh_status_locked(self, cfg: dict[str, Any], override: tuple[str, str] | None = None) -> None:
@@ -1006,7 +1214,10 @@ class WatcherEngine:
             self._status_text = "화면 안정 대기 중"
         else:
             self._status = "watching"
-            self._status_text = "감시 중"
+            if not self._store.has_credentials(cfg.get("provider")):
+                self._status_text = "키가 없어 쉬는 중"
+            else:
+                self._status_text = self._blank_text or "보는 중"
 
     # --- SSE 구독 ---
     def _wake_pilot(self) -> None:
@@ -1030,21 +1241,32 @@ class WatcherEngine:
         self._sessions_cache_stat = cur_stat
         return items
 
-    def subscribe(self) -> queue.Queue[tuple[str | None, dict[str, Any]]]:
+    def subscribe(self, viewer: bool = True) -> queue.Queue[tuple[str | None, dict[str, Any]]]:
+        """viewer=False 는 듣기만 해요. 앱 창이 닫히면 그것이 붙어 있어도 보기를 멈춰요."""
         q: queue.Queue[tuple[str | None, dict[str, Any]]] = queue.Queue(maxsize=64)
         with self._sub_lock:
+            if not viewer:
+                self._listeners.append(q)
+                return q
             self._subscribers.append(q)
             self._viewer_gone_since = None
         return q
 
     def unsubscribe(self, q: queue.Queue[tuple[str | None, dict[str, Any]]]) -> None:
         with self._sub_lock:
+            if q in self._listeners:
+                self._listeners.remove(q)
+                return
             try:
                 self._subscribers.remove(q)
             except ValueError:
                 return
             if not self._subscribers:
                 self._viewer_gone_since = time.monotonic()
+
+    def has_viewer(self) -> bool:
+        with self._sub_lock:
+            return bool(self._subscribers)
 
     def _check_viewers(self) -> None:
         """보는 화면이 모두 닫힌 채로 있으면 감시와 대리 플레이를 멈춥니다(한 번도 안 붙었으면 그대로)."""
@@ -1057,11 +1279,11 @@ class WatcherEngine:
                 return
         self.stop()
         with self._lock:
-            self._refresh_status_locked(self._store.get_config(), override=("idle", "창이 닫혀 감시를 멈췄어요"))
+            self._refresh_status_locked(self._store.get_config(), override=("idle", "창이 닫혀 보기를 멈췄어요"))
 
     def _broadcast(self, event: str, data: dict[str, Any]) -> None:
         with self._sub_lock:
-            subs = list(self._subscribers)
+            subs = [*self._subscribers, *self._listeners]
         for q in subs:
             with q.mutex:
                 self._push_event_locked(q, event, data)
@@ -1073,6 +1295,11 @@ class WatcherEngine:
         items = q.queue
         if event == "state":
             kept = [it for it in items if it[0] != "state"]
+            for name, old in items:
+                if name == "state":
+                    # 더 새 판의 값을 쓰되, 한쪽에만 얹혀 있던 칸은 잃지 않아요.
+                    newer = old.get("state_rev", 0) > data.get("state_rev", 0)
+                    data = {**data, **old} if newer else {**old, **data}
         elif event == "message_delta" and len(items) >= _DELTA_COALESCE_AT:
             # 초안은 늘 누적된 전체 글이라, 아직 못 보낸 같은 칸의 옛 초안은 필요 없습니다.
             slot = (data.get("turn_id"), data.get("msg_idx"))
@@ -1105,12 +1332,17 @@ class WatcherEngine:
         items.extend(kept)
 
     def broadcast_state(self) -> None:
+        self._sync_hotkeys()
         state = self.get_state()
-        self._last_sent_state = state
+        self._sent_state_rev = max(self._sent_state_rev, state["state_rev"])
         self._broadcast("state", state)
 
-    def emit_notice(self, text: str, level: str = "info") -> None:
-        safe = default_llm.redact(text, self._store.get_all_secrets())
+    def emit_notice(self, text: str, level: str = "info", logged: str | None = None) -> None:
+        """안내 띠를 띄우고 기록에도 남깁니다. 글에 대사나 방 이름이 들어가면 logged 에 그것을 뺀 말을 주세요."""
+        secrets = self._store.get_all_secrets()
+        safe = default_llm.redact(text, secrets)
+        kept = safe if logged is None else default_llm.redact(logged, secrets)
+        self._append_log_line("notices.jsonl", {"ts": datetime.now().isoformat(timespec="seconds"), "level": level, "text": report.scrub(kept)[:500]})
         self._broadcast("notice", {"level": level, "text": safe, "ts": datetime.now().strftime("%H:%M:%S")})
 
     def _emit_repeating_notice(self, text: str, level: str = "warn") -> None:
@@ -1126,25 +1358,79 @@ class WatcherEngine:
         self.emit_notice(text, level)
 
     def _broadcast_state_if_changed(self) -> None:
-        """감시 폴링용: 화면도 상태도 그대로면 전체 상태(대화방 목록 포함)를 다시 보내지 않습니다."""
+        """감시 폴링용: 마지막으로 알린 뒤 바뀐 것이 없으면 아무것도 보내지 않습니다."""
+        self._sync_hotkeys()
         state = self.get_state()
-        if state == self._last_sent_state:
+        if state["state_rev"] <= self._sent_state_rev:
             return
-        self._last_sent_state = state
+        self._sent_state_rev = state["state_rev"]
         self._broadcast("state", state)
+
+    def _stamp_state_locked(self, state: dict[str, Any]) -> dict[str, Any]:
+        """덩이(맨 위 칸 하나 · 기능은 기능마다 · 방 목록은 방마다)별로 마지막에 바뀐 판 번호를 적어 둡니다.
+
+        잠금 안에서 불러 번호와 값의 순서가 같아요.
+        """
+        now = {(key,): val for key, val in state.items() if key != "features"}
+        now.update({("features", name): val for name, val in state["features"].items()})
+        now[("sessions",)] = [room["id"] for room in state["sessions"]]
+        now.update({("sessions", room["id"]): room for room in state["sessions"]})
+        for gone in self._state_values.keys() - now.keys():
+            now[gone] = None
+        changed = [part for part, val in now.items() if part not in self._state_values or self._state_values[part] != val]
+        if changed:
+            self._state_rev += 1
+            self._state_values = now
+            self._state_key_revs = {**self._state_key_revs, **dict.fromkeys(changed, self._state_rev)}
+        return {**state, "state_boot": self._state_boot, "state_rev": self._state_rev}
+
+    def state_since(self, state: dict[str, Any], boot: str, rev: int) -> dict[str, Any]:
+        """get_state() 가 준 상태에서, 화면이 이미 아는 판(rev) 뒤에 바뀐 덩이만 남깁니다. 다른 서버의 판이면 통째로 돌려줘요.
+
+        덩이에 없는 칸(기능이 한 번만 얹어 보내는 것)은 늘 남겨요. 사라진 기능 상태는 null 로 보내요.
+        방 목록은 바뀐 방(sessions_changed)과, 순서나 방이 바뀌었을 때만 번호 차례(sessions_order)로 나눠 보내요.
+        """
+        if boot != self._state_boot or state.get("state_boot") != boot:
+            return state
+        revs = self._state_key_revs
+        out: dict[str, Any] = {"state_delta": True}
+        for key, val in state.items():
+            if key not in ("features", "sessions") and revs.get((key,), rev + 1) > rev:
+                out[key] = val
+        rooms = state.get("sessions") or []
+        changed = [room for room in rooms if revs.get(("sessions", room["id"]), rev + 1) > rev]
+        if changed:
+            out["sessions_changed"] = changed
+        if revs.get(("sessions",), rev + 1) > rev:
+            out["sessions_order"] = [room["id"] for room in rooms]
+        features_now = state.get("features") or {}
+        parts = {part[1]: features_now.get(part[1]) for part, at in revs.items() if part[0] == "features" and at > rev}
+        if parts:
+            out["features"] = parts
+        return out
 
     # --- 상태 / 미리보기 ---
     def get_state(self) -> dict[str, Any]:
-        cfg = self._store.get_config()
-        now = time.monotonic()
+        def read() -> tuple[dict[str, Any], dict[str, Any], Any]:
+            cfg = self._store.get_config()
+            # 기능이 같은 것을 고쳐 가며 돌려줘도 바뀐 줄 알 수 있게 베껴 둬요.
+            return cfg, copy.deepcopy(features.state_extra()), features.active_stickers(cfg)
+
+        ticket = next(self._state_tickets)
+        cfg, feature_state, active_stickers = read()
         with self._lock:
+            if ticket < self._state_ticket:
+                # 나보다 늦게 읽은 쪽이 먼저 들어왔어요. 낡은 값에 새 판 번호가 붙지 않게 다시 읽어요.
+                cfg, feature_state, active_stickers = read()
+            else:
+                self._state_ticket = ticket
+            now = time.monotonic()
             cd_left = round(max(0.0, self._cooldown_until - now), 1)
             watch_mode_cfg, detected_watch_mode = self._resolve_watch_mode_locked(cfg)
             card_summary = None
             if self._card is not None:
                 raw_cohosts = cfg.get("pilot_cohosts")
                 cohosts = [str(x).strip() for x in raw_cohosts if str(x).strip()] if isinstance(raw_cohosts, list) else []
-                clean_title = sanitize_window_title(self._target_title)
                 use_pilot_sum = bool(cfg.get("pilot_enabled", False) and (self._pilot_auto_running or self._pilot_deferred_action is not None))
                 stickers_sig = tuple(
                     (
@@ -1153,7 +1439,7 @@ class WatcherEngine:
                         str(st.get("speaker") or ""),
                         str(st.get("hint") or ""),
                     )
-                    for st in (cfg.get("stickers") or [])
+                    for st in (active_stickers or [])
                     if isinstance(st, dict)
                 )
                 cache_key = (
@@ -1163,7 +1449,6 @@ class WatcherEngine:
                     cfg["prompt_mode"],
                     cfg["output_lang"],
                     cfg["user_note"],
-                    clean_title,
                     str(cfg.get("persona_name") or ""),
                     str(cfg.get("persona_desc") or ""),
                     str(cfg.get("emoji_mode") or "auto"),
@@ -1190,12 +1475,11 @@ class WatcherEngine:
                         prompt_mode=cfg["prompt_mode"],
                         output_lang=cfg["output_lang"],
                         user_note=cfg["user_note"],
-                        game_title=clean_title,
                         include_entries=False,
                         persona_name=str(cfg.get("persona_name") or ""),
                         persona_desc=str(cfg.get("persona_desc") or ""),
                         emoji_mode=str(cfg.get("emoji_mode") or "auto"),
-                        stickers=cfg.get("stickers"),
+                        stickers=active_stickers,
                         sticker_mode=str(cfg.get("sticker_mode") or "auto"),
                         memory_summary=self._memory_summary,
                         tts_enabled=bool(cfg.get("tts_enabled", False)),
@@ -1219,7 +1503,7 @@ class WatcherEngine:
             _tts_active, tts_playing_eff, typing_active = self._client_wait_flags_locked(now)
             pilot_phase = self._compute_pilot_phase_locked(cfg, now)
             self._pilot_last_phase = pilot_phase
-            config_warning = str(getattr(self._store, "startup_warning", "") or "")
+            config_warning = str(getattr(self._store, "startup_warning", "") or "") or self._room_warning or models.voice_ending(cfg)
             eff_mode_now = detected_watch_mode if detected_watch_mode in ("game", "video", "general") else ""
             ua_msg_cnt = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
             session_context_mismatch = bool(
@@ -1228,7 +1512,7 @@ class WatcherEngine:
                 and self._session_source_mode != eff_mode_now
                 and ua_msg_cnt >= 2
             )
-            return {
+            return self._stamp_state_locked({
                 "running": self._running,
                 "paused": self._paused,
                 "busy": self._busy,
@@ -1238,7 +1522,7 @@ class WatcherEngine:
                 "speed_waiting": {k: w.public() for k, w in self._speed_waiting.items() if not w.opened},
                 "status": self._status,
                 "status_text": self._status_text,
-                "target_hwnd": self._target_hwnd,
+                "target_hwnd": self._target_hwnd or self._suggested_hwnd or 0,
                 "target_title": self._target_title,
                 "watch_mode": watch_mode_cfg,
                 "detected_watch_mode": detected_watch_mode,
@@ -1250,8 +1534,13 @@ class WatcherEngine:
                 "session_source_mode": self._session_source_mode,
                 "session_author_note": self._session_author_note,
                 "sent_count": self._sent_count,
+                "spent": {**self._spent, "usd": round(self._spent["usd"], 6), "text": self.spent_text()},
                 "max_calls": int(cfg["max_calls"]),
-                "hotkeys": dict(self._hotkeys),
+                # f8 · f9 는 web/app.js 가 읽는 옛 이름이에요(키가 바뀌어도 f8 = 지금 보기 · f9 = 일시정지).
+                "hotkeys": {**self._hotkeys, "f8": self._hotkeys["capture"], "f9": self._hotkeys["pause"]},
+                "hotkey_names": dict(self._hotkey_names),
+                "hotkeys_wanted": self._hotkeys_wanted(),
+                "features": feature_state,
                 "card": card_summary,
                 "port": self._port,
                 "active_session_id": self._active_session_id,
@@ -1278,7 +1567,7 @@ class WatcherEngine:
                     "tts_playing": tts_playing_eff,
                     "typing": typing_active,
                 },
-            }
+            })
 
     def get_preview_jpeg(self) -> bytes | None:
         with self._lock:
@@ -1289,6 +1578,7 @@ class WatcherEngine:
         cfg = self._store.get_config()
         raw_cohosts = cfg.get("pilot_cohosts")
         cohosts = [str(x).strip() for x in raw_cohosts if str(x).strip()] if isinstance(raw_cohosts, list) else []
+        active_stickers = features.active_stickers(cfg)
         with self._lock:
             _, detected_watch_mode = self._resolve_watch_mode_locked(cfg)
             return card_loader.summarize_card_public(
@@ -1297,12 +1587,11 @@ class WatcherEngine:
                 prompt_mode=cfg["prompt_mode"],
                 output_lang=cfg["output_lang"],
                 user_note=cfg["user_note"],
-                game_title=sanitize_window_title(self._target_title),
                 include_entries=True,
                 persona_name=str(cfg.get("persona_name") or ""),
                 persona_desc=str(cfg.get("persona_desc") or ""),
                 emoji_mode=str(cfg.get("emoji_mode") or "auto"),
-                stickers=cfg.get("stickers"),
+                stickers=active_stickers,
                 sticker_mode=str(cfg.get("sticker_mode") or "auto"),
                 memory_summary=self._memory_summary,
                 tts_enabled=bool(cfg.get("tts_enabled", False)),
@@ -1376,11 +1665,10 @@ class WatcherEngine:
             "prompt_mode": cfg["prompt_mode"],
             "output_lang": cfg["output_lang"],
             "user_note": cfg["user_note"],
-            "game_title": sanitize_window_title(self._target_title),
             "persona_name": str(cfg.get("persona_name") or ""),
             "persona_desc": str(cfg.get("persona_desc") or ""),
             "emoji_mode": str(cfg.get("emoji_mode") or "auto"),
-            "stickers": cfg.get("stickers"),
+            "stickers": features.active_stickers(cfg),
             "sticker_mode": str(cfg.get("sticker_mode") or "auto"),
             "memory_summary": self._memory_summary,
             "tts_enabled": bool(cfg.get("tts_enabled", False)),
@@ -1436,7 +1724,29 @@ class WatcherEngine:
     def _check_pilot_target(self, hwnd: int) -> None:
         with self._lock:
             if self._running and self._target_hwnd and self._target_hwnd != hwnd:
-                raise ValueError("감시 중인 창과 다른 창이에요. 감시를 멈춘 뒤 다시 시작해 주세요.")
+                raise ValueError("보고 있는 창과 다른 창이에요. 보기를 멈춘 뒤 다시 시작해 주세요.")
+
+    def suggest_window(self, windows: list[dict[str, Any]]) -> None:
+        """켤 때 한 번, 지난번에 본 프로그램의 창이 딱 하나면 미리 골라 둡니다. 감시는 사용자가 켜야 시작해요."""
+        with self._lock:
+            if self._suggested_hwnd is not None or self._target_hwnd:
+                return
+            self._suggested_hwnd = 0  # 고르는 도중에 바꾸지 않게 한 번만 봐요.
+        want = str(self._store.get_config().get("last_process") or "")
+        if not want:
+            return
+        same = [int(w["hwnd"]) for w in windows if self._read_process_name(int(w["hwnd"])) == want]
+        if len(same) == 1:
+            with self._lock:
+                self._suggested_hwnd = same[0]
+            self.broadcast_state()
+
+    def _remember_process(self, name: str) -> None:
+        if name and name != self._store.get_config().get("last_process"):
+            try:
+                self._store.update({"last_process": name})
+            except (OSError, ValueError):
+                pass  # 다음에 직접 고르면 돼요.
 
     def start(self, hwnd: int, title: str | None = None) -> dict[str, Any]:
         h_int = int(hwnd)
@@ -1450,6 +1760,7 @@ class WatcherEngine:
             fetched_title = ""
         resolved_title = fetched_title or (title or "").strip()
         proc_name = self._get_process_name_cached(h_int, force=True)
+        self._remember_process(proc_name)
         cfg = self._store.get_config()
         with self._lock:
             if (self._target_hwnd and self._target_hwnd != h_int) or (self._pilot_hwnd and self._pilot_hwnd != h_int):
@@ -1474,6 +1785,10 @@ class WatcherEngine:
             self._last_sent_sig = None
             self._stable_since = None
             self._last_diff = 0.0
+            self._pending_since = None
+            self._blank_since = None
+            self._blank_text = ""
+            self._blank_told = False
             self._warned_no_key = False
             self._warned_limit = False
             self._sync_watch_mode_locked(cfg, proc=proc_name)
@@ -1483,7 +1798,7 @@ class WatcherEngine:
             if at_limit:
                 self._warned_limit = True
         if at_limit:
-            self.emit_notice(_LIMIT_MESSAGE, "warn")
+            self.emit_notice(self._limit_words(), "warn")
         self.broadcast_state()
         return self.get_state()
 
@@ -1527,12 +1842,26 @@ class WatcherEngine:
             return ""
         if self._running:
             return "일시정지 중이라 화면을 보내지 않아요. 다시 시작한 뒤 눌러 주세요."
-        return "감시가 꺼져 있어 화면을 보내지 않아요. 「감시 시작」을 누른 뒤 다시 해 주세요."
+        return "보기가 꺼져 있어 화면을 보내지 않아요. 「보기 시작」을 누른 뒤 다시 해 주세요."
 
     def _limit_reached_locked(self, cfg: dict[str, Any]) -> bool:
         """이미 보냈거나 보내려고 줄 서 있는 요청까지 더해 호출 한도에 닿았는지 봅니다."""
         waiting = self._job_queue.qsize() + (1 if self._in_job else 0)
         return self._sent_count + waiting >= int(cfg.get("max_calls", 60))
+
+    def spent_text(self) -> str:
+        """켠 뒤로 AI 를 부른 횟수와 어림값 한 줄. 한 번도 안 불렀으면 빈 글."""
+        with self._lock:
+            calls, priced, usd = self._spent["calls"], self._spent["priced"], self._spent["usd"]
+        if not calls:
+            return ""
+        if not priced:
+            return f"켠 뒤로 AI 를 {calls}번 불렀고, 값은 알 수 없는 연결이에요."
+        known = "" if priced == calls else f"값을 아는 {priced}번에 "
+        return f"켠 뒤로 AI 를 {calls}번 불렀고, {known}약 ${usd:.4f} 썼어요(음성은 빼고 셈한 어림값)."
+
+    def _limit_words(self) -> str:
+        return f"{_LIMIT_MESSAGE} {self.spent_text()}".rstrip()
 
     def _note_failure_locked(self, exc: Exception) -> str:
         """연달아 실패하면 감시를 일시정지하고, 멈췄으면 알릴 말을 돌려줍니다."""
@@ -1555,7 +1884,7 @@ class WatcherEngine:
         self._pilot_next_ts = 0.0
         self._clear_pilot_pending_and_deferred_locked()
         why = "키 · 잔액 · 권한 문제로 거절돼" if fatal else f"AI 호출이 {self._consec_failures}번 이어서 실패해"
-        return f"{why} 감시를 일시정지했어요. 연결 설정을 확인한 뒤 다시 시작해 주세요."
+        return f"{why} 보기를 일시정지했어요. 연결 설정을 확인한 뒤 다시 시작해 주세요."
 
     def stop_watcher(self) -> dict[str, Any]:
         """stop()의 호환 별칭입니다."""
@@ -1619,7 +1948,8 @@ class WatcherEngine:
             self._write_pilot_log(cleared_deferred.get("action") or {}, "cancelled", error="paused_f9")
         if stopped_pilot:
             self._wake_pilot()
-            self.emit_notice("일시정지(F9)로 대리 플레이를 즉시 멈췄어요.", "info")
+            key = self._hotkey_names["pause"]
+            self.emit_notice(f"일시정지{f'({key})' if key else ''}로 대리 플레이를 즉시 멈췄어요.", "info")
         self.broadcast_state()
         return self.get_state()
 
@@ -1648,6 +1978,8 @@ class WatcherEngine:
         tts: str = "",
         pilot_turn_id: str = "",
         pilot_msg_idx: int | None = None,
+        trim: bool = True,
+        outside: bool = False,
     ) -> dict[str, Any]:
         now_dt = datetime.now()
         msg = {
@@ -1665,9 +1997,12 @@ class WatcherEngine:
         if pilot_turn_id:
             msg["pilot_turn_id"] = str(pilot_turn_id)[:64]
             msg["pilot_msg_idx"] = int(pilot_msg_idx) if pilot_msg_idx is not None else 0
+        if outside:
+            msg["outside"] = True  # 모르는 사람의 글(방송 채팅)을 읽고 한 답. 대리 플레이와 장기 기억에는 안 넘겨요.
         self._next_msg_id += 1
         self._messages.append(msg)
-        self._trim_messages_locked()
+        if trim:
+            self._trim_messages_locked()
         return msg
 
     def _trim_messages_locked(self, *, reopened: bool = False) -> None:
@@ -1699,17 +2034,36 @@ class WatcherEngine:
     def clear_messages(self) -> None:
         """대화를 비웁니다. 비우기 전 내용은 휴지 폴더에 두고 undo_clear 로 되돌릴 수 있습니다."""
         with self._lock:
+            before = (self._messages, self._regen_job, self._clear_undo, self._summarized_count, self._dropped_ua_total)
+            source = (self._session_source_mode, self._session_source_process)
+            trashed = ""
             if self._regen_job is not None:
                 self._drop_partial_answer_locked(self._regen_job)
             kept = self._messages_with_old_answer_locked()
             if kept:
-                self._clear_undo = self._sessions.trash_cleared(self._active_session_id, kept, self._summarized_count)
+                trashed = self._clear_undo = self._sessions.trash_cleared(self._active_session_id, kept, self._summarized_count)
             self._regen_job = None
             self._messages = []
             self._summarized_count = 0
             self._dropped_ua_total = 0
             self._session_source_mode = ""
             self._session_source_process = ""
+
+            def undo() -> None:
+                self._messages, self._regen_job, self._clear_undo, self._summarized_count, self._dropped_ua_total = before
+                self._session_source_mode, self._session_source_process = source
+                if not trashed:
+                    return
+                data = self._sessions.read_cleared(trashed)
+                archived = data["messages"][: data["archived_count"]]
+                if archived:
+                    # 보관분은 휴지 사본에만 남았어요. 메모리로 되살려 두면 다음에 다시 보관돼요(사본은 그대로 둬요).
+                    self._messages = [*archived, *self._messages]
+                    self._summarized_count += sum(1 for m in archived if m.get("role") in ("user", "assistant"))
+                else:
+                    self._sessions.forget_cleared(trashed)
+
+            self._save_or_undo_locked(undo, "비우지 않았어요")
             self._latest_send_jpeg = None
             self._session_epoch += 1
             self._memory_summarize_epoch += 1
@@ -1718,7 +2072,6 @@ class WatcherEngine:
             self._pilot_next_ts = 0.0
             self._pilot_pending_action = None
             self._reset_pilot_session_state_locked()
-            self._save_active_session_locked()
         self._broadcast("messages_cleared", {})
         self.broadcast_state()
 
@@ -1728,6 +2081,8 @@ class WatcherEngine:
             name = self._clear_undo
             if not name:
                 raise ValueError("되돌릴 대화가 없어요.")
+            if self._unsaved:
+                self._save_active_session_locked()
             data = self._sessions.read_cleared(name)
             old = [dict(m) for m in data.get("messages") or [] if isinstance(m, dict)]
             merged = [*old, *self._messages]
@@ -1792,6 +2147,9 @@ class WatcherEngine:
                 return {"state": self.get_state(), "messages": list(self._messages)}
             target = self._sessions.load_session(norm)
             if target is None:
+                why = self._sessions.why_unreadable(norm)
+                if why:
+                    raise RuntimeError(why)
                 raise FileNotFoundError("해당 대화방을 찾을 수 없어요.")
             self._save_active_session_locked()
             self._apply_loaded_session_locked(target)
@@ -1815,6 +2173,7 @@ class WatcherEngine:
             deleting_active = norm == self._active_session_id
             if deleting_active:
                 self._ensure_not_busy_locked()
+                self._write_unsaved_locked()  # 휴지 폴더로 가는 사본에도 마지막 답까지 담겨요.
             deleted = self._sessions.delete_session(norm)
             self._sessions_cache = None
             if deleting_active:
@@ -1845,6 +2204,8 @@ class WatcherEngine:
         removed_id: Any = None
         cancelled_deferred: dict[str, Any] | None = None
         with self._lock:
+            if self._unsaved:
+                self._trim_messages_locked()  # 저장하다 옮기면 되돌릴 자리가 어긋나요.
             found_idx = -1
             for i, m in enumerate(self._messages):
                 mid = m.get("id")
@@ -1855,6 +2216,7 @@ class WatcherEngine:
                 return False
             removed = self._messages.pop(found_idx)
             removed_id = removed.get("id")
+            summarized, sum_epoch = self._summarized_count, self._memory_summarize_epoch
             if removed.get("role") in ("user", "assistant"):
                 ua_before = sum(1 for m in self._messages[:found_idx] if m.get("role") in ("user", "assistant"))
                 if ua_before < self._summarized_count:
@@ -1862,6 +2224,12 @@ class WatcherEngine:
                 ua_left = sum(1 for m in self._messages if m.get("role") in ("user", "assistant"))
                 self._summarized_count = min(self._summarized_count, ua_left)
                 self._memory_summarize_epoch += 1
+
+            def undo() -> None:
+                self._messages.insert(found_idx, removed)
+                self._summarized_count, self._memory_summarize_epoch = summarized, sum_epoch
+
+            self._save_or_undo_locked(undo, "지우지 않았어요")
             deferred = self._pilot_deferred_action
             if deferred is not None:
                 rem_tid = str(removed.get("pilot_turn_id") or "")
@@ -1871,7 +2239,6 @@ class WatcherEngine:
                     self._pilot_deferred_action = None
                     self._pilot_epoch += 1
                     self._pilot_pipeline_active = False
-            self._save_active_session_locked()
         if cancelled_deferred is not None:
             self._wake_pilot()
             self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="message_deleted")
@@ -1887,7 +2254,7 @@ class WatcherEngine:
             return {"ok": False, "status": 400, "error": msg}
         with self._lock:
             if self._limit_reached_locked(cfg):
-                return {"ok": False, "status": 400, "error": _LIMIT_MESSAGE}
+                return {"ok": False, "status": 400, "error": self._limit_words()}
         removed_msgs: list[dict[str, Any]] = []
         removed_ids: list[Any] = []
         cancelled_deferred: dict[str, Any] | None = None
@@ -2032,7 +2399,7 @@ class WatcherEngine:
                     self._summarized_count = count
             self._regen_job = None
             self._trim_messages_locked()
-            self._save_active_session_locked()
+            self._save_or_tell_locked("대화를 저장하지 못했어요." if restore else _ANSWER_NOT_SAVED)
         if restore:
             self._broadcast("messages_reload", {})
         return restore
@@ -2114,19 +2481,21 @@ class WatcherEngine:
         if not target_str:
             return None
         clean_text = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not clean_text or len(clean_text) > 12000:
+        if not clean_text or len(clean_text) > MAX_MESSAGE_CHARS:
             raise ValueError("메시지 내용은 1자 이상 12000자까지 입력할 수 있어요.")
         cfg = self._store.get_config()
         tts_lang = str(cfg.get("tts_lang") or "same").strip().lower()
         output_lang = str(cfg.get("output_lang") or "ko").strip().lower()
         if tts is not None:
-            new_tts = str(tts).replace("\r\n", "\n").replace("\r", "\n").strip()[:12000]
+            new_tts = str(tts).replace("\r\n", "\n").replace("\r", "\n").strip()[:MAX_MESSAGE_CHARS]
         elif tts_lang in ("", "same") or tts_lang == output_lang:
             new_tts = clean_text
         else:
             new_tts = ""
         actual_id: Any = None
         with self._lock:
+            if self._unsaved:
+                self._trim_messages_locked()
             target_msg: dict[str, Any] | None = None
             for m in self._messages:
                 mid = m.get("id")
@@ -2136,10 +2505,14 @@ class WatcherEngine:
                     break
             if target_msg is None:
                 return None
-            target_msg["text"] = clean_text
-            target_msg["tts"] = new_tts
-            target_msg["edited"] = True
-            self._save_active_session_locked()
+            old_msg = dict(target_msg)
+            target_msg.update(text=clean_text, tts=new_tts, edited=True)
+
+            def undo() -> None:
+                target_msg.clear()
+                target_msg.update(old_msg)
+
+            self._save_or_undo_locked(undo, "고치지 않았어요")
         self._broadcast("message_updated", {"id": actual_id, "text": clean_text, "tts": new_tts, "edited": True})
         self.broadcast_state()
         return {"ok": True, "id": actual_id, "text": clean_text, "tts": new_tts, "edited": True}
@@ -2155,7 +2528,7 @@ class WatcherEngine:
             target_sid = str(sid or "").strip().lower() or self._active_session_id
             if not target_sid:
                 return None
-            if target_sid == self._active_session_id:
+            if target_sid == self._active_session_id or self._unsaved:
                 self._save_active_session_locked()
             dup_fn = getattr(self._sessions, "duplicate_session", None)
             if callable(dup_fn):
@@ -2335,8 +2708,8 @@ class WatcherEngine:
         with self._lock:
             if self._limit_reached_locked(cfg):
                 if manual:
-                    self.emit_notice(_LIMIT_MESSAGE, "warn")
-                return {"ok": True, "accepted": False, "reason": _LIMIT_MESSAGE, "state": self.get_state()}
+                    self.emit_notice(self._limit_words(), "warn")
+                return {"ok": True, "accepted": False, "reason": self._limit_words(), "state": self.get_state()}
             if self._memory_summarizing:
                 msg = "이미 대화를 요약 중이에요."
                 if manual:
@@ -2390,10 +2763,16 @@ class WatcherEngine:
                 lines = [
                     f"{m.get('speaker') or m.get('role')}: {render_stickers_for_llm(str(m.get('text') or ''), smap)}"
                     for m in chunk
+                    if not m.get("outside")
                 ]
+                if not lines:
+                    self._summarized_count = end_idx
+                    if manual:
+                        self.emit_notice("방송 채팅에 한 답만 있어서 기억할 대화가 없어요.", "info")
+                    return
                 if self._sent_count >= int(cfg.get("max_calls", 60)):
                     if manual:
-                        self.emit_notice(_LIMIT_MESSAGE, "warn")
+                        self.emit_notice(self._limit_words(), "warn")
                     return
                 self._sent_count += 1
                 existing_mem = self._memory_summary
@@ -2433,12 +2812,16 @@ class WatcherEngine:
                 call_kwargs["vertex_sa"] = vertex_sa
                 call_kwargs["vertex_proxy_key"] = vertex_proxy_key
 
-            self._add_usage_log(call_kwargs, "memory")
+            uncount = self._add_usage_log(call_kwargs, "memory")
 
             def _memory_gone() -> bool:
                 return self._shutdown_event.is_set() or self._active_session_id != target_sid or self._session_epoch != target_epoch
 
-            raw = self._call_at_speed("memory", str(cfg.get("speed_memory") or ""), call_kwargs, _memory_gone)
+            try:
+                raw = self._call_at_speed("memory", str(cfg.get("speed_memory") or ""), call_kwargs, _memory_gone)
+            except Exception:
+                uncount()
+                raise
             if _memory_gone():
                 return
             summary = default_llm.redact(str(raw or "").replace("\r\n", "\n").strip(), secrets)[:MAX_MEMORY_CHARS]
@@ -2524,6 +2907,7 @@ class WatcherEngine:
             with self._lock:
                 job["cancel_epoch"] = self._gen_cancel_epoch
                 job.setdefault("watch_epoch", self._watch_epoch)
+                job.setdefault("asked_at", time.monotonic())
         with self._lock:
             if not self._in_job and self._job_queue.empty():
                 self._job_screen = bool(job.get("image_jpeg"))
@@ -2546,10 +2930,10 @@ class WatcherEngine:
             self.emit_notice("이전 응답을 생성 중이에요.", "info")
             return {"ok": True, "accepted": False, "reason": "이전 응답을 생성 중이에요.", "state": self.get_state()}
         if not hwnd:
-            self.emit_notice("감시할 게임 창을 먼저 선택해 주세요.", "warn")
-            return {"ok": True, "accepted": False, "reason": "감시할 게임 창을 먼저 선택해 주세요.", "state": self.get_state()}
+            self.emit_notice("볼 게임 창을 먼저 선택해 주세요.", "warn")
+            return {"ok": True, "accepted": False, "reason": "볼 게임 창을 먼저 선택해 주세요.", "state": self.get_state()}
         with self._lock:
-            refused = self._screen_off_reason_locked() or (_LIMIT_MESSAGE if self._limit_reached_locked(cfg) else "")
+            refused = self._screen_off_reason_locked() or (self._limit_words() if self._limit_reached_locked(cfg) else "")
         if refused:
             self.emit_notice(refused, "warn")
             return {"ok": True, "accepted": False, "reason": refused, "state": self.get_state()}
@@ -2615,13 +2999,14 @@ class WatcherEngine:
         cleaned = str(text or "").strip()
         if not cleaned:
             raise ValueError("보낼 메시지를 입력해 주세요.")
+        _checked_length(cleaned)
         cfg = self._store.get_config()
         jpeg: bytes | None = None
         is_override = _has_chat_override_keyword(cleaned)
         asked_screen = attach_screen
         with self._lock:
             if self._limit_reached_locked(cfg):
-                return {"ok": False, "accepted": False, "error": _LIMIT_MESSAGE, "reason": _LIMIT_MESSAGE}
+                return {"ok": False, "accepted": False, "error": self._limit_words(), "reason": self._limit_words()}
             attach_screen = asked_screen and not self._screen_off_reason_locked()
             hwnd = self._target_hwnd
             pilot_hwnd = int(self._target_hwnd or self._pilot_hwnd or 0)
@@ -2694,10 +3079,10 @@ class WatcherEngine:
                 has_image=jpeg is not None,
                 trigger="user",
             )
+            self._save_or_undo_locked(lambda: self._drop_message_locked(user_msg), "보내지 않았어요")
             self._pending = False
             job_sid = self._active_session_id
             job_session_epoch = self._session_epoch
-            self._save_active_session_locked()
             cur_cfg = self._store.get_config()
             if integrate_pilot and (
                 not cur_cfg.get("pilot_enabled", False)
@@ -2789,7 +3174,7 @@ class WatcherEngine:
             self._emit_repeating_notice(
                 "화면을 찍지 못해 글만 보냈어요. 게임 창이 최소화되어 있지 않은지 확인해 주세요."
                 if attach_screen
-                else "감시가 꺼져 있거나 일시정지라 화면 없이 글만 보냈어요.",
+                else "보기가 꺼져 있거나 일시정지라 화면 없이 글만 보냈어요.",
                 "info",
             )
 
@@ -3263,14 +3648,65 @@ class WatcherEngine:
         elif not waiting.opened:
             self.emit_notice("앞 답을 반값으로 기다리는 중이라 이번 답은 그다음에 와요. 빨리 받으려면 「지금 바로 받기」를 눌러 주세요.", "info")
 
-    def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> None:
-        """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요."""
+    def _note_reaction_time(self, job: dict[str, Any], started: float, failed: bool = False) -> None:
+        """이번 반응의 「기다림 · AI」 초를 남깁니다. 기다림은 장면이 바뀐 때(채팅은 보낸 때)부터 AI 를 부르기까지예요."""
+        now = time.monotonic()
+        with self._lock:
+            self._reaction_no += 1
+            turn = self._reaction_no
+        rec = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "kind": "timing",
+            "turn": turn,
+            "trigger": "pilot" if job.get("pilot") else str(job.get("trigger") or ""),
+            "wait_sec": round(max(0.0, started - float(job.get("asked_at") or started)), 1),
+            "ai_sec": round(now - started, 1),
+        }
+        if job.get("first_line_at"):
+            rec["first_line_sec"] = round(job["first_line_at"] - started, 1)
+        if failed:
+            rec["failed"] = True
+        self._append_log_line("usage.jsonl", rec)
+
+    def note_voice_time(self, seconds: float, cached: bool) -> None:
+        """목소리를 만드는 데 걸린 초를, 바로 앞 반응 번호와 함께 남깁니다."""
+        self._append_log_line(
+            "usage.jsonl",
+            {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "kind": "timing",
+                "turn": self._reaction_no,
+                "trigger": "voice",
+                "voice_sec": round(seconds, 1),
+                "cached": cached,
+            },
+        )
+
+    def _add_usage_log(self, call_kwargs: dict[str, Any], kind: str) -> Callable[[], None]:
+        """AI 가 알려 준 토큰 수를 usage.jsonl 에 남기게 합니다. 대사 · 화면 · 키는 적지 않아요. 부르기에 실패했을 때 횟수에서 뺄 함수를 돌려줘요."""
         if not _accepts_param(self._llm.call_llm, "on_usage"):
-            return
+            return lambda: None
         cfg = call_kwargs["cfg"]
         field = {"gemini_native": "gemini_model", "vertex_sa": "vertex_model"}.get(str(cfg.get("provider") or ""), "openai_model")
 
+        with self._lock:
+            self._spent["calls"] += 1
+        first, answered = True, False
+
+        def _failed() -> None:
+            if not answered:
+                with self._lock:
+                    self._spent["calls"] -= 1
+
         def _on_usage(usage: dict[str, Any]) -> None:
+            nonlocal first, answered
+            answered = True
+            usd = cost.usd(speed.connection(cfg), str(cfg.get(field) or ""), usage)
+            if usd is not None:
+                with self._lock:
+                    self._spent["usd"] += usd
+                    self._spent["priced"] += int(first)
+                first = False
             self._append_log_line(
                 "usage.jsonl",
                 {
@@ -3283,6 +3719,7 @@ class WatcherEngine:
             )
 
         call_kwargs["on_usage"] = _on_usage
+        return _failed
 
     def _write_pilot_log(
         self,
@@ -3532,7 +3969,7 @@ class WatcherEngine:
             self.broadcast_state()
             raise PilotError(err)
 
-        cleaned_user = str(user_text or "").strip()
+        cleaned_user = _checked_length(str(user_text or "").strip())
         if not _from_auto:
             self._pilot.reset_mouse_anchor()
 
@@ -3583,7 +4020,7 @@ class WatcherEngine:
                         has_image=True,
                         trigger="pilot",
                     )
-                    self._save_active_session_locked()
+                    self._save_or_undo_locked(lambda: self._drop_message_locked(user_msg), "보내지 않았어요")
                 if cur_cfg.get("preview_enabled", True) and preview_jpeg and self._target_hwnd == h:
                     self._latest_preview = preview_jpeg
                 self._last_sent_sig = sig
@@ -3720,10 +4157,12 @@ class WatcherEngine:
         if already_running:
             return {"ok": True, "state": self.get_state()}
         self._wake_pilot()
+        key = self._hotkey_names["pause"]
+        stop_by = f"{key} 키" if key else "「자동 진행 멈춤」 단추"
         if bool(cfg.get("pilot_pause_on_mouse", False)):
-            start_msg = "AI 대리 플레이 자동 모드를 시작했어요. F9 또는 마우스 이동으로 즉시 멈출 수 있어요."
+            start_msg = f"AI 대리 플레이 자동 모드를 시작했어요. {stop_by}나 마우스 이동으로 즉시 멈출 수 있어요."
         else:
-            start_msg = "AI 대리 플레이 자동 모드를 시작했어요. F9를 누르면 언제든 멈출 수 있어요."
+            start_msg = f"AI 대리 플레이 자동 모드를 시작했어요. {stop_by}를 누르면 언제든 멈출 수 있어요."
         self.emit_notice(start_msg, "info")
         self.broadcast_state()
         return {"ok": True, "state": self.get_state()}
@@ -4580,7 +5019,7 @@ class WatcherEngine:
         needs_gate = (
             _call_has_destructive_keyword(action, strict=confirm_choices)
             or action["type"] == "ask_user"
-            or (confirm_choices and bool(action.get("needs_confirm")))
+            or bool(action.get("needs_confirm"))
         )
         if needs_gate:
             with self._lock:
@@ -4608,7 +5047,7 @@ class WatcherEngine:
                 self._record_pilot_history_locked(action, "pending")
             self._write_pilot_log(action, "pending", latency_ms=latency_ms, secrets=secrets)
             desc = action.get("reason") or action["type"]
-            self.emit_notice(f"확인이 필요한 동작이 있어 잠시 멈췄어요: {desc}", "warn")
+            self.emit_notice(f"확인이 필요한 동작이 있어 잠시 멈췄어요: {desc}", "warn", logged="확인이 필요한 동작이 있어 잠시 멈췄어요.")
             return
 
         # 비차단 지연 클릭 판정 (TTS 완료 대기 / 타이핑 유예)
@@ -4747,10 +5186,50 @@ class WatcherEngine:
             next_tick = now + self._poll_interval
             try:
                 self._recover_settings()
+                if self._locked_sid and now >= self._room_retry_at:
+                    self._room_retry_at = now + 5.0
+                    self._recover_room()
                 self._check_viewers()
                 self._poll_once()
+                wait = self._poll_wait(now)
+                # 한 번 찍는 데 오래 걸리는 PC 에서도 숨 돌릴 틈을 둬요.
+                next_tick = max(now + wait, time.monotonic() + min(0.1, wait))
             except Exception as exc:
-                self._emit_repeating_notice(f"감시 중 오류가 발생했어요: {exc}", "error")
+                self._emit_repeating_notice(f"보는 중 오류가 발생했어요: {exc}", "error")
+
+    def _poll_wait(self, now: float) -> float:
+        """다음에 살필 때까지 기다릴 초. 새 장면이 멈추면 바로 보낼 수 있을 때만 잠깐 자주 살펴요."""
+        with self._lock:
+            waiting = (
+                self._running
+                and self._pending
+                and not self._paused
+                and not self._busy
+                and self._cooldown_until - now <= _HURRY_BEFORE_COOLDOWN_SEC
+            )
+            if not waiting:
+                self._hurry_until = None
+                return self._poll_interval
+            if self._hurry_until is None:
+                self._hurry_until = now + _HURRY_MAX_SEC
+            return min(_HURRY_POLL_SEC, self._poll_interval) if now < self._hurry_until else self._poll_interval
+
+    def _note_blank_locked(self, sig: Any, is_blank: bool, now: float) -> tuple[str, str] | None:
+        """한 가지 색만 오래 찍히면 상태 글을 바꾸고, 감시를 켠 동안 한 번만 알릴 말을 돌려줍니다."""
+        if not is_blank:
+            self._blank_since = None
+            self._blank_text = ""
+            return None
+        if self._blank_since is None:
+            self._blank_since = now
+        if now - self._blank_since < _BLANK_NOTICE_SEC:
+            return None
+        look = "검게만" if default_capture.is_dark(sig) else "한 가지 색으로만"
+        self._blank_text = f"화면이 {look} 보여요"
+        if self._blank_told:
+            return None
+        self._blank_told = True
+        return f"게임 화면이 {look} 찍혀서 AI에게 보내지 않고 있어요. 게임 설정에서 「테두리 없는 창 모드」로 바꿔 보세요.{default_capture.blank_tip()}", "warn"
 
     def _poll_once(self) -> None:
         cfg = self._store.get_config()
@@ -4783,7 +5262,7 @@ class WatcherEngine:
                 self._proc_name_cache_val = ""
                 self._sync_watch_mode_locked(cfg)
                 self._refresh_status_locked(cfg, override=("error", "대상 창이 닫혔어요"))
-            self.emit_notice("감시하던 게임 창이 닫혀 감시를 멈췄어요.", "warn")
+            self.emit_notice("보던 게임 창이 닫혀 보기를 멈췄어요.", "warn")
             self.broadcast_state()
             return
 
@@ -4826,6 +5305,8 @@ class WatcherEngine:
         if cfg.get("preview_enabled", True):
             preview_jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
 
+        is_blank = bool(cfg.get("skip_flat", True)) and self._capture.frame_std(sig) < _FLAT_STD_LIMIT
+
         now = time.monotonic()
         should_enqueue: dict[str, Any] | None = None
         need_encode_for_enqueue = False
@@ -4839,6 +5320,7 @@ class WatcherEngine:
             self._sync_watch_mode_locked(cfg, proc=proc_name)
             if preview_jpeg is not None:
                 self._latest_preview = preview_jpeg
+            notice_to_emit = self._note_blank_locked(sig, is_blank, now)
 
             diff_vs_prev = 0.0 if self._prev_sig is None else self._capture.mean_diff(sig, self._prev_sig)
             if self._last_sent_sig is None:
@@ -4854,27 +5336,48 @@ class WatcherEngine:
                 or self._pilot_deferred_action is not None
                 or self._pilot_resume_auto_after_pending
             )
+            if not self._pending:
+                self._pending_since = None  # 앞 장면을 기다리던 때가 새 장면에 이어지지 않게 해요.
             if pilot_auto:
                 self._pending = False
             elif not paused and diff_vs_last_sent >= float(cfg["threshold"]):
                 self._pending = True
 
-            if diff_vs_prev < _STABILITY_DIFF_LIMIT:
-                if self._stable_since is None:
-                    self._stable_since = now
-            else:
+            if self._stable_since is not None and diff_vs_prev < _STABILITY_DIFF_LIMIT:
+                # 자주 살피면 천천히 움직이는 화면도 바로 앞과는 비슷해요. 멈춘 것으로 보기 시작한 때와도 견줘요.
+                ticks = max(1.0, (now - self._stable_since) / self._poll_interval)
+                if self._capture.mean_diff(sig, self._stable_sig) >= _STABILITY_DIFF_LIMIT * ticks:
+                    self._stable_since = None
+            if diff_vs_prev >= _STABILITY_DIFF_LIMIT:
                 self._stable_since = None
+            elif self._stable_since is None:
+                self._stable_since = now
+                self._stable_sig = sig
 
             stable_elapsed = (now - self._stable_since) if self._stable_since is not None else 0.0
             cooldown_left = max(0.0, self._cooldown_until - now)
+            if not self._pending:
+                self._pending_since = None
+            elif self._pending_since is None or is_blank:
+                self._pending_since = now  # 로딩 · 암전은 기다린 시간으로 치지 않아요.
+            need_still = float(cfg["stability_sec"])
+            if self._hurry_until is not None:
+                need_still = max(need_still, min(1.0, self._poll_interval))  # 자주 살필 때도 적어도 앞의 1초와는 견줘요.
+            settled = stable_elapsed >= need_still
+            # 달리기 · 액션 · 영상처럼 끝내 안 멈추는 화면은 쿨다운만큼 기다렸다가 움직이는 채로 한 장 보내요.
+            keeps_moving = (
+                not settled
+                and self._pending_since is not None
+                and now - self._pending_since >= max(float(cfg["cooldown_sec"]), _MOVING_MIN_SEC) + float(cfg["stability_sec"])
+            )
 
-            if self._pending and stable_elapsed >= float(cfg["stability_sec"]) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
+            if self._pending and (settled or keeps_moving) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
                 if self._sent_count >= int(cfg["max_calls"]):
                     self._pending = False
                     if not self._warned_limit:
                         self._warned_limit = True
-                        notice_to_emit = ("설정한 최대 호출 횟수에 도달해 자동 감시를 멈췄어요. 초기화 버튼으로 계속할 수 있어요.", "warn")
-                elif cfg.get("skip_flat", True) and self._capture.frame_std(sig) < _FLAT_STD_LIMIT:
+                        notice_to_emit = (f"설정한 최대 호출 횟수에 도달해 자동 보기를 멈췄어요. 초기화 버튼으로 계속할 수 있어요. {self.spent_text()}".rstrip(), "warn")
+                elif is_blank:
                     self._pending = False
                 else:
                     if not self._store.has_credentials(cfg["provider"]):
@@ -4892,11 +5395,16 @@ class WatcherEngine:
                             auto_prompt = "The screen just changed and settled. React naturally to what is currently visible on screen!"
                         else:
                             auto_prompt = "The game screen just changed and settled. React naturally to what is currently on screen!"
+                        if keeps_moving:
+                            auto_prompt = auto_prompt.replace("just changed and settled", "keeps moving (this is one moment of it)")
                         prev_auto_sent_sig = self._last_sent_sig
                         self._last_sent_sig = sig
+                        asked_at = self._pending_since
                         self._pending = False
+                        self._pending_since = None
                         self._busy = True
                         should_enqueue = {
+                            "asked_at": asked_at,
                             "trigger": "auto",
                             "watch_epoch": watch_epoch,
                             "user_text": auto_prompt,
@@ -5003,10 +5511,11 @@ class WatcherEngine:
             if self._sent_count + 1 >= int(cfg.get("max_calls", 60)):
                 return {}
             self._sent_count += 1
-        self._add_usage_log(kwargs, "tts_repair")
+        uncount = self._add_usage_log(kwargs, "tts_repair")
         try:
             raw = self._llm.call_llm(**kwargs)
         except Exception:
+            uncount()
             return {}
         translated = _parse_tts_repair_list(raw, len(items))
         if not translated:
@@ -5026,8 +5535,8 @@ class WatcherEngine:
         for m in self._messages:
             if m.get("id") == job.get("exclude_msg_id") and m.get("has_image"):
                 m["has_image"] = False
-                self._save_active_session_locked()
-        self._emit_repeating_notice("그사이 감시를 멈추거나 창을 바꿔 화면 없이 글만 보냈어요.", "info")
+                self._save_or_tell_locked("대화를 저장하지 못했어요.")
+        self._emit_repeating_notice("그사이 보기를 멈추거나 창을 바꿔 화면 없이 글만 보냈어요.", "info")
 
     def _process_job(self, job: dict[str, Any]) -> None:
         cfg: dict[str, Any] = {}
@@ -5082,7 +5591,7 @@ class WatcherEngine:
                         self._detach_screen_locked(job)
                 if self._sent_count >= int(cfg.get("max_calls", 60)):
                     # 한도가 하나 남았을 때 거의 동시에 들어온 요청은 앞의 것만 보내요.
-                    self.emit_notice(_LIMIT_MESSAGE, "warn")
+                    self.emit_notice(self._limit_words(), "warn")
                     return
                 self._busy = True
                 self._in_job = True
@@ -5092,6 +5601,7 @@ class WatcherEngine:
                 start_cancel_epoch = job_cancel_epoch if job_cancel_epoch is not None else self._gen_cancel_epoch
                 job_img = job.get("image_jpeg")
                 self._job_screen = bool(job_img)
+                self._job_pilot = is_pilot
                 if isinstance(job_img, (bytes, bytearray)) and job_img:
                     self._latest_send_jpeg = bytes(job_img)
                 job_session_author_note = self._session_author_note
@@ -5108,11 +5618,15 @@ class WatcherEngine:
                 screen_title = self._target_title
                 default_speaker = self._default_speaker_locked(pilot_mode=is_pilot)
                 max_hist = int(cfg.get("max_history", 10))
-                hist_src = [m for m in self._messages if m.get("role") in ("user", "assistant") and m.get("id") != exclude_id]
+                hist_src = [
+                    m
+                    for m in self._messages
+                    if m.get("role") in ("user", "assistant") and m.get("id") != exclude_id and not (is_pilot and m.get("outside"))
+                ]
                 smap = _sticker_name_map(cfg)
                 raw_hist = hist_src[-max_hist:] if max_hist > 0 else []
                 history = [
-                    {**m, "text": render_stickers_for_llm(str(m.get("text") or ""), smap)}
+                    {**m, "text": render_stickers_for_llm(_clip_for_history(str(m.get("text") or "")), smap)}
                     for m in raw_hist
                 ]
             self.broadcast_state()
@@ -5134,6 +5648,12 @@ class WatcherEngine:
             screen_ctx = _format_screen_context(screen_watch_mode, screen_title, is_pilot=is_pilot)
             if screen_ctx:
                 prefix_parts.append(screen_ctx)
+            outside = False
+            if not is_pilot:  # 대리 플레이가 바깥 글(방송 채팅 등)에 휘둘리지 않게, 기능이 붙이는 글은 넣지 않아요.
+                by_screen = job.get("trigger") in ("auto", "manual") or (job.get("trigger") == "regenerate" and exclude_id is None)
+                notes, outside = features.prompt_notes_from(cfg, "watch" if by_screen else "chat")
+                if notes:
+                    prefix_parts.append(notes)
             if prefix_parts:
                 raw_user_text = "\n\n".join(prefix_parts) + f"\n\n{raw_user_text}"
 
@@ -5386,14 +5906,14 @@ class WatcherEngine:
                         tts=tts_txt,
                         pilot_turn_id=turn_id if is_pilot else "",
                         pilot_msg_idx=cur_m_idx if is_pilot else None,
+                        trim=False,
+                        outside=outside,
                     )
                     self._pilot_last_emitted_ts = now_emit
-                    self._save_active_session_locked(
-                        expected_sid=start_sid,
-                        source_mode_override=job_source_mode or None,
-                        source_process_override=job_source_process if job_source_mode else None,
-                    )
+                    self._save_soon_locked(job_source_mode or None, job_source_process if job_source_mode else None)
                 if msg_obj is not None:
+                    job["got_lines"] = True
+                    job.setdefault("first_line_at", time.monotonic())
                     streamed_records.append([msg_obj, spk, txt, tts_txt])
                     if is_pilot and cur_m_idx == 0:
                         already_emitted_lead = True
@@ -5417,9 +5937,9 @@ class WatcherEngine:
 
             if _accepts_param(self._llm.call_llm, "on_warning"):
                 call_kwargs["on_warning"] = self._emit_repeating_notice
-            self._add_usage_log(call_kwargs, str(job.get("trigger") or ""))
+            job["uncount"] = self._add_usage_log(call_kwargs, str(job.get("trigger") or ""))
 
-            t_llm_start = time.monotonic()
+            t_llm_start = job["ai_at"] = time.monotonic()
             # 늦게 와도 되는 것은 사용자가 말을 건 답뿐이에요. 화면 반응 · 대리 플레이는 늘 보통 값으로 바로 받아요.
             is_chat = not is_pilot and exclude_id is not None and job.get("trigger") in ("user", "regenerate")
             chat_way = str(job.get("way") or cfg.get("speed_chat") or "") if is_chat else ""
@@ -5451,6 +5971,8 @@ class WatcherEngine:
                     self.broadcast_state()
                 _clear_draft_once()
                 return
+            self._note_reaction_time(job, t_llm_start)
+            job["ai_at"] = None
             with self._lock:
                 self._consec_failures = 0
             parsed = self._llm.parse_llm_messages(raw, default_speaker=default_speaker)
@@ -5465,6 +5987,8 @@ class WatcherEngine:
                     pass
                 if is_empty_list:
                     self.emit_notice("AI가 이번 장면에는 할 말이 없다고 응답했어요(빈 목록).", "info")
+                elif default_llm._is_unfinished_json(str(raw or "")) and not str(raw).rstrip("` \r\n").endswith("}"):
+                    self.emit_notice("대사가 오기 전에 답이 끊겨 보여 드릴 말이 없어요. 한 번 더 불러 주세요.", "warn")
                 else:
                     self.emit_notice("AI가 빈 응답을 반환했어요 (응답 형식을 해석하지 못함).", "warn")
                 with self._lock:
@@ -5561,6 +6085,8 @@ class WatcherEngine:
                                     tts=tts_txt,
                                     pilot_turn_id=turn_id if is_pilot else "",
                                     pilot_msg_idx=(base_idx + r_idx) if is_pilot else None,
+                                    trim=False,
+                                    outside=outside,
                                 )
                             )
                     elif not same_session and (streamed_records or remaining_prepared) and job_source_mode:
@@ -5580,11 +6106,7 @@ class WatcherEngine:
                             elif self._last_sent_sig is not None:
                                 self._last_commented_sig = self._last_sent_sig
                     if same_session and (new_msgs or updated_stream_events):
-                        self._save_active_session_locked(
-                            expected_sid=start_sid,
-                            source_mode_override=job_source_mode or None,
-                            source_process_override=job_source_process if job_source_mode else None,
-                        )
+                        self._save_soon_locked(job_source_mode or None, job_source_process if job_source_mode else None)
                 all_emitted_tuples = [(rec[1], rec[2], rec[3]) for rec in streamed_records] + (
                     remaining_prepared if new_msgs else []
                 )
@@ -5676,12 +6198,18 @@ class WatcherEngine:
                 except Exception:
                     secrets = []
             err_text = default_llm.redact(str(exc), secrets)
+            if job.get("ai_at") is not None:
+                self._note_reaction_time(job, job["ai_at"], failed=True)
+                if not job.get("got_lines"):
+                    job["uncount"]()
             with self._lock:
                 paused_note = self._note_failure_locked(exc)
                 self._cooldown_until = max(
                     self._cooldown_until,
                     time.monotonic() + min(5.0, float(cfg.get("cooldown_sec", 20))),
                 )
+                if job.get("got_lines"):
+                    self._sent_count += 1  # 답을 받다가 끊긴 것도 값이 나간 한 번이에요.
                 if is_pilot:
                     self._pilot_consec_errors += 1
                     self._pilot_last_error = err_text
@@ -5700,7 +6228,10 @@ class WatcherEngine:
             if is_pilot:
                 self._write_pilot_log({"type": "llm"}, "error", error=err_text, secrets=secrets)
             try:
-                self.emit_notice(f"AI 호출에 실패했어요: {err_text}", "error")
+                if job.get("got_lines"):
+                    self.emit_notice(f"답이 중간에 끊겼어요: {err_text}", "error")
+                else:
+                    self.emit_notice(f"AI 호출에 실패했어요: {err_text}", "error")
                 if paused_note:
                     self.emit_notice(paused_note, "warn")
             except Exception:
@@ -5717,6 +6248,7 @@ class WatcherEngine:
             except Exception:
                 cur_cfg = cfg
             with self._lock:
+                self._write_unsaved_locked()
                 self._in_job = False
                 self._job_idle_event.set()
                 if is_pilot and bool(job.get("pilot_pipeline")):
@@ -5735,9 +6267,11 @@ class WatcherEngine:
             self._pilot_next_ts = 0.0
             self._clear_pilot_pending_and_deferred_locked()
         self._shutdown_event.set()
+        self._save_wake.set()
+        self.save_unsaved()  # 아래에서 기다리는 동안 꺼져도 잃지 않게 먼저 써요.
         self._wake_pilot()
         with self._sub_lock:
-            subs = list(self._subscribers)
+            subs = [*self._subscribers, *self._listeners]
         for q in subs:
             with q.mutex:
                 q.queue.clear()
@@ -5756,3 +6290,5 @@ class WatcherEngine:
         t_sum = self._summarize_thread
         if t_sum is not None and t_sum.is_alive():
             t_sum.join(timeout=2.0)
+        self._save_thread.join(timeout=2.0)
+        self.save_unsaved()

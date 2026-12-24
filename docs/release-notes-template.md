@@ -29,9 +29,9 @@
 <summary><b>처음 설치하기</b></summary>
 <br>
 
-1. ZIP의 압축을 원하는 폴더에 풉니다. [Python 3.10 이상](https://www.python.org/downloads/)이 필요합니다.
-2. `install-deps.bat`을 더블클릭해 필수 패키지 3개(`mss`, `Pillow`, `requests`)를 설치합니다.
-3. `run.bat`을 더블클릭하면 전용 앱 창이 열립니다. AI 키를 넣고 게임 창을 고른 뒤 `감시 시작`을 누릅니다.
+1. ZIP의 압축을 원하는 폴더에 풉니다. [Python 3.11 이상](https://www.python.org/downloads/)이 필요합니다.
+2. `install-deps.bat`을 더블클릭해 필수 패키지 4개(`mss`, `Pillow`, `requests`, `urllib3`)를 설치합니다. `누르고 말하기` 부품은 쓰지 않으면 Enter로 건너뜁니다.
+3. `run.bat`을 더블클릭하면 전용 앱 창이 열립니다. AI 키를 넣고 게임 창을 고른 뒤 `보기 시작`을 누릅니다.
 
 </details>
 
