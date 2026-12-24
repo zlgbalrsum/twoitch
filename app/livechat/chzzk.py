@@ -52,7 +52,7 @@ def _content(res: requests.Response) -> dict[str, Any]:
 def _token(body: dict[str, str]) -> dict[str, str] | None:
     """새 토큰 한 벌. 치지직이 거절하면 None 이에요."""
     res = requests.post(f"{API}/auth/v1/token", json=body, timeout=10)
-    if res.status_code >= 500 or res.status_code == 429:
+    if res.status_code >= 500 or res.status_code in (403, 408, 429):  # 잠깐 막힌 것이라 로그인을 두고 나중에 다시 해요.
         raise OSError
     if not res.ok:
         return None

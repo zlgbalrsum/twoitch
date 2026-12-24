@@ -137,10 +137,10 @@ def _account(load: Load, save: Save) -> tuple[str, str]:
                 break
             body = {"client_id": kept.get("twitch_id", ""), "grant_type": "refresh_token", "refresh_token": old}
             res = requests.post(f"{AUTH}/token", data=body, timeout=10)
-            if res.status_code >= 500:
-                raise OSError
+            if res.status_code in (400, 401):
+                break  # 갱신 토큰이 못 쓰게 됐다는 답은 이 둘뿐이에요.
             if not res.ok:
-                break
+                raise OSError  # 쉬어 달라(429) · 늦음(408) · 잠깐 막힘(403 · 5xx)이면 로그인을 두고 나중에 다시 해요.
             fresh = res.json()
             token = str(fresh["access_token"])
             save(old, {"twitch_access": token, "twitch_refresh": str(fresh["refresh_token"])})
