@@ -16,6 +16,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from . import brand
+
 
 class PilotError(RuntimeError):
     """대리 플레이 창 검증 또는 입력 실행 오류."""
@@ -923,7 +925,7 @@ class GamePilot:
         if proc in BLOCKED_PROCESS_NAMES:
             return True, f"안전을 위해 차단된 프로그램입니다 ({proc})."
         title = str(self._api.get_window_title(h) or "").strip()
-        if "투위치" in title:
+        if brand.SHORT in title:
             return True, "투위치 자체 창에는 입력을 보낼 수 없습니다."
         elev_fn = getattr(self._api, "is_target_elevated_over_current", None)
         if callable(elev_fn):

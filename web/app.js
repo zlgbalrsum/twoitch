@@ -2,6 +2,7 @@
   "use strict";
 
   // 모델 이름은 shared-info.js(생성 파일) 한 곳에서만 와요.
+  const BRAND = globalThis.BRAND; // 제품 이름은 brand.js(생성 파일) 한 곳에서만 와요.
   const CHAT = globalThis.SHARED_INFO.defaults.chat;
   const DEFAULT_ELEVEN_MODEL = globalThis.SHARED_INFO.defaults.voice.elevenlabs;
   const OPENAI_PRESETS = {
@@ -925,7 +926,7 @@
     if (state.lastWindowThemeSent !== t) {
       state.lastWindowThemeSent = t;
       const seq = (state.windowThemeSeq += 1);
-      const appTitle = (document.title || "투위치").trim() || "투위치";
+      const appTitle = (document.title || BRAND.short).trim() || BRAND.short;
       apiFetch("/api/window/theme", {
         method: "POST",
         body: { theme: t, app_title: appTitle },
@@ -1817,7 +1818,7 @@
           dpr: getCurrentDpr(),
           aspect: state.dockAspect || "native",
           maximize_app: opts.maximizeApp !== false,
-          app_title: (document.title || "투위치").trim() || "투위치",
+          app_title: (document.title || BRAND.short).trim() || BRAND.short,
           client_id: PAGE_CLIENT_ID,
         },
       });
@@ -7778,7 +7779,7 @@
     const fmt = rawFmt === "txt" || rawFmt === "json" ? rawFmt : "md";
     triggerFileDownload(
       `/api/sessions/export?id=${encodeURIComponent(String(sid))}&format=${encodeURIComponent(fmt)}`,
-      `twoitch-chat.${fmt}`
+      `${BRAND.slug}-chat.${fmt}`
     );
   }
 
@@ -9874,7 +9875,7 @@
       const res = await apiFetch(`/api/config/import${withAddresses ? "?addresses=1" : ""}`, { method: "POST", body: parsed });
       await loadConfig({ forceControls: true });
       await syncState();
-      showToast(`설정 ${res.applied_keys.length}개를 불러왔어요. 전 설정은 %LOCALAPPDATA%\\game-buddy 폴더의 ${res.backup} 에 있어요. 되돌리려면 그 파일을 「설정 불러오기」 하세요.`, "ok");
+      showToast(`설정 ${res.applied_keys.length}개를 불러왔어요. 전 설정은 자료 폴더의 ${res.backup} 에 있어요. 되돌리려면 그 파일을 「설정 불러오기」 하세요.`, "ok");
       showAdjusted(res);
     } catch (err) {
       showToast(`설정 불러오기 실패: ${formatError(err)}`, "err");
@@ -10904,7 +10905,7 @@
     el.btnSaveLog.addEventListener("click", saveChatLog);
     if (el.btnExportConfig) {
       el.btnExportConfig.addEventListener("click", () => {
-        triggerFileDownload("/api/config/export", "twoitch-config.json");
+        triggerFileDownload("/api/config/export", `${BRAND.slug}-config.json`);
       });
     }
     if (el.btnImportConfig) {

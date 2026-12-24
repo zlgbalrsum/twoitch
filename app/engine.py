@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any
 
+from . import brand
 from . import capture as default_capture
 from . import card_loader
 from . import llm_client as default_llm
@@ -2241,7 +2242,7 @@ class WatcherEngine:
         memory_summary = _clean(snap.get("memory_summary") or "").strip()
         raw_msgs = [m for m in (snap.get("messages") or []) if isinstance(m, dict)]
         safe_title_part = re.sub(r'[\\/:*?"<>|\r\n\t\x00-\x1f]+', "_", title).strip(" .")[:48]
-        filename = f"twoitch-chat-{safe_title_part}.{norm_fmt}" if safe_title_part else f"twoitch-chat.{norm_fmt}"
+        filename = f"{brand.SLUG}-chat-{safe_title_part}.{norm_fmt}" if safe_title_part else f"{brand.SLUG}-chat.{norm_fmt}"
 
         if norm_fmt == "json":
             export_msgs: list[dict[str, Any]] = []
@@ -2500,7 +2501,7 @@ class WatcherEngine:
         safe_title = default_llm.redact(str(title), secrets).replace("\r\n", " ").replace("\n", " ")
         safe_card_name = default_llm.redact(str(card_name), secrets).replace("\r\n", " ").replace("\n", " ")
         lines = [
-            f"# 투위치 대화 기록 ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
+            f"# {brand.SHORT} 대화 기록 ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
             "",
             f"- 대상 창: {safe_title}",
             f"- 캐릭터 카드: {safe_card_name}",

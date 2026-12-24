@@ -28,6 +28,7 @@ import urllib.parse
 
 from PIL import Image, ImageOps
 
+from . import brand
 from . import capture as capture_mod
 from . import card_loader
 from . import config as config_mod
@@ -102,6 +103,7 @@ _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/brand.js": ("brand.js", "application/javascript; charset=utf-8"),
     "/shared-info.js": ("shared-info.js", "application/javascript; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
@@ -854,7 +856,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             status=HTTPStatus.OK,
             cache_control="no-store",
             extra_headers={
-                "Content-Disposition": 'attachment; filename="twoitch-config.json"; filename*=UTF-8\'\'twoitch-config.json'
+                "Content-Disposition": f'attachment; filename="{brand.SLUG}-config.json"; filename*=UTF-8\'\'{brand.SLUG}-config.json'
             },
         )
 
@@ -886,7 +888,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             return
         fname, payload, ctype = exp_res
         ext = fmt if fmt in ("md", "txt", "json") else "md"
-        ascii_fallback = f"twoitch-chat.{ext}"
+        ascii_fallback = f"{brand.SLUG}-chat.{ext}"
         encoded_name = urllib.parse.quote(fname, safe="")
         self._send_bytes(
             payload,
@@ -1404,7 +1406,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         default_aspect = str(self.server.config_store.get_config().get("dock_aspect") or "native")
         aspect = str(body.get("aspect") or default_aspect)
         maximize_app = _bool_field(body.get("maximize_app"), True)
-        app_title = str(body.get("app_title") or "투위치")
+        app_title = str(body.get("app_title") or brand.SHORT)
         client_id = str(body.get("client_id") or "")
         res = self.server.docker.enable(
             game_hwnd=_hwnd_field(game_hwnd or 0),
@@ -1444,7 +1446,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if raw_theme is None or not str(raw_theme).strip():
             raw_theme = self.server.config_store.get_config().get("theme")
         norm_theme = _normalize_theme_key(raw_theme)
-        app_title = str(body.get("app_title") or "투위치").strip()[:120] or "투위치"
+        app_title = str(body.get("app_title") or brand.SHORT).strip()[:120] or brand.SHORT
         pal = THEME_CHROME_PALETTE[norm_theme]
         applied = bool(
             self.server.docker.apply_window_theme(

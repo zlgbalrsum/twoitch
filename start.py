@@ -19,6 +19,7 @@ import threading
 import time
 import webbrowser
 
+from app import brand
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
@@ -154,7 +155,7 @@ def _compute_clamp_rect(
 
 
 def _ensure_app_window_onscreen(
-    title: str = "투위치",
+    title: str = brand.SHORT,
     timeout_sec: float = 6.0,
     stop_event: threading.Event | None = None,
 ) -> bool:
@@ -597,7 +598,7 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
                 if mode == "app" and not stop_clamp.is_set():
                     clamp_thread = threading.Thread(
                         target=_ensure_app_window_onscreen,
-                        kwargs={"title": "투위치", "timeout_sec": 6.0, "stop_event": stop_clamp},
+                        kwargs={"title": brand.SHORT, "timeout_sec": 6.0, "stop_event": stop_clamp},
                         name="app-window-clamp",
                         daemon=True,
                     )
