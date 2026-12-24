@@ -739,6 +739,7 @@
     maxCalls: 60,
     hotkeys: { f8: false, f9: false },
     hasOpenaiKey: false,
+    vaultSlots: {},
     openaiKeyHint: "",
     hasGeminiKey: false,
     geminiKeyHint: "",
@@ -1375,7 +1376,7 @@
   // 시작 안내의 세 단계가 실제 상태를 따라가요.
   function getOnboardingProgress() {
     const hasProfile = Array.isArray(state.apiProfiles) && state.apiProfiles.length > 0;
-    const api = Boolean(state.hasOpenaiKey || state.hasGeminiKey || state.hasVertexSa || hasProfile);
+    const api = Boolean(state.hasOpenaiKey || state.hasGeminiKey || state.hasVertexSa || hasProfile || anyFromVault());
     const win = getValidTargetHwnd() > 0;
     const run = Boolean(state.running);
     return { api, window: win, run };
@@ -2439,6 +2440,7 @@
     if (typeof data.busy === "boolean") syncRegenerateButtons();
 
     syncPreviewPolling();
+    noteKeyVault(data.features && data.features.keyvault);
     tellFeatures(featureHooks.state, data);
   }
 
@@ -2601,7 +2603,20 @@
     }
   }
 
+  // 키 보관함에서 받은 키가 있는 칸. 이름표와 고르기는 features/keyvault.js 가 그려요.
+  function noteKeyVault(info) {
+    if (!info || typeof info.slots !== "object" || JSON.stringify(info.slots) === JSON.stringify(state.vaultSlots)) return;
+    state.vaultSlots = info.slots;
+    updateSecretHints();
+    updateTtsSecretHints();
+    renderOnboarding();
+  }
+
+  const fromVault = (slot) => Boolean(state.vaultSlots[slot] && state.vaultSlots[slot].used);
+  const anyFromVault = () => ["openai", "gemini", "vertex"].some(fromVault);
+
   function secretPlaceholder(slot, has, hint, empty) {
+    if (fromVault(slot)) return "직접 넣을 때만 입력";
     if (has) return `저장됨 (${hint || "등록됨"}) — 바꿀 때만 입력`;
     return (state.heldKeys || []).includes(slot) ? "주소가 바뀌었어요 — 새 주소의 키를 입력하세요" : empty;
   }
@@ -2625,6 +2640,7 @@
         ? "주소가 바뀌어 저장된 JSON을 쓰지 않아요 — 다시 넣어 주세요"
         : "등록된 JSON 없음";
     }
+    el.vertexSaStatus.hidden = fromVault("vertex") && !state.pendingVertexSaJson;
   }
 
   function syncRangeLabels() {
@@ -2693,6 +2709,7 @@
     showEndedModels(cfg.ended_models);
 
     noteHeldKeys(cfg.held_keys);
+    noteKeyVault(cfg.key_vault_info);
     if (cfg.has_openai_key !== undefined) state.hasOpenaiKey = Boolean(cfg.has_openai_key);
     if (cfg.openai_key_hint !== undefined) state.openaiKeyHint = String(cfg.openai_key_hint || "");
     if (cfg.has_gemini_key !== undefined) state.hasGeminiKey = Boolean(cfg.has_gemini_key);
@@ -2891,6 +2908,7 @@
         state.hasOpenaiKey ||
         state.hasGeminiKey ||
         state.hasVertexSa ||
+        anyFromVault() ||
         (Array.isArray(state.apiProfiles) && state.apiProfiles.length > 0);
       // 연결 탭은 패널이 하나라 늘 펼쳐 둬요. 키가 없을 때만 첫 탭을 연결로 맞춰요.
       if (!hasSavedAuth && !readStorage(LS_KEYS.settingsTab)) {
@@ -3378,6 +3396,7 @@
     let sourceText = "";
     if (ms.source === "preset") sourceText = "추천 기본 목록";
     else if (ms.keyMode === "input") sourceText = "입력한 키 사용";
+    else if (ms.keyMode === "vault") sourceText = "보관함 키 사용";
     else if (ms.keyMode === "saved") sourceText = "저장된 키 사용";
     else if (ms.keyMode === "saved_sa") sourceText = "저장된 서비스 계정 사용";
     else if (ms.source === "remote") sourceText = "원격 목록";
@@ -3396,6 +3415,7 @@
 
   function detectModelKeyMode(provider, apiKey) {
     if (apiKey) return "input";
+    if (fromVault({ openai_compat: "openai", gemini_native: "gemini", vertex_sa: "vertex" }[provider])) return "vault";
     if (provider === "openai_compat" && state.hasOpenaiKey) return "saved";
     if (provider === "gemini_native" && state.hasGeminiKey) return "saved";
     if (provider === "vertex_sa" && state.hasVertexSa) return "saved_sa";
@@ -4834,10 +4854,9 @@
         el.elevenKeyStatus.textContent = "등록된 키 없음";
       }
     }
+    if (el.elevenKeyStatus) el.elevenKeyStatus.hidden = fromVault("elevenlabs");
     if (el.elevenApiKey) {
-      el.elevenApiKey.placeholder = state.hasElevenKey
-        ? `저장됨 (${state.elevenKeyHint || "등록됨"}) — 바꿀 때만 입력`
-        : "키를 입력하세요";
+      el.elevenApiKey.placeholder = secretPlaceholder("elevenlabs", state.hasElevenKey, state.elevenKeyHint, "키를 입력하세요");
     }
     if (el.openaiTtsApiKey) {
       el.openaiTtsApiKey.placeholder = secretPlaceholder("openai_tts", state.hasOpenaiTtsKey, state.openaiTtsKeyHint, "키를 입력하세요");

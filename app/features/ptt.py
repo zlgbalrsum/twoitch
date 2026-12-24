@@ -178,7 +178,15 @@ class _Talk:
             if why:
                 raise self._stt.SttError(why)
             engine._sent_count += 1
-        heard = self._stt.by_api(cfg, keys, pcm)
+        try:
+            heard = self._stt.by_api(cfg, keys, pcm)
+        except self._stt.SttError as exc:
+            slot = "vertex" if vertex else "gemini" if cfg["provider"] == "gemini_native" else "openai"
+            secret = (keys.vertex_sa or {}).get("private_key", "") if vertex else keys.api_key
+            _, note = store.vault_refused(slot, secret, exc.status, str(exc), cfg)
+            if not note:
+                raise
+            raise self._stt.SttError(f"{exc} {note}") from exc
         with engine._lock:
             engine._spent["calls"] += 1
             if heard.usd is not None:

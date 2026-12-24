@@ -1,0 +1,77 @@
+"""키 보관함 잇기. 이 PC 에 키 보관함 프로그램이 있으면 거기 등록한 키를 받아 써요. 없으면 아무 일도 안 하고 화면에도 안 보여요.
+
+고르는 규칙은 vault_keys.py, 칸마다의 순서는 config.py 의 ConfigStore 에 있어요. 고리 이름은 features/__init__.py 에 있어요.
+key_vault: 보관함에서 받을지. key_vault_own: 보관함 것 대신 이 앱에 직접 넣은 키를 쓰기로 고른 칸.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from typing import Any
+
+from ..vault_keys import SLOTS
+
+DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": []}
+_FIRST_WAIT_MS = 6000  # 보관함이 막 켜지는 중이면 잠금을 푸는 데 3 ~ 4초 걸려요. 보관함이 없으면 기다리지 않아요.
+
+_lock = threading.Lock()
+_store: Any = None
+_engine: Any = None
+_vault: Any = None
+
+
+def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
+    cfg["key_vault"] = raw.get("key_vault") is not False
+    own = raw.get("key_vault_own")
+    cfg["key_vault_own"] = [slot for slot in SLOTS if slot in own] if isinstance(own, list) else []
+
+
+def start(store: Any) -> None:
+    """프로그램을 켤 때만 불러요. 시험이나 다른 도구는 진짜 보관함에 붙지 않아요."""
+    global _store
+    _store = store
+    on_config(store.get_config())
+
+
+def bind(engine: Any, store: Any, hotkeys: Any) -> None:
+    global _engine
+    _engine = engine
+
+
+def on_config(cfg: dict[str, Any]) -> None:
+    global _vault
+    if _store is None:
+        return
+    from .. import key_vault
+
+    with _lock:
+        if bool(cfg["key_vault"]) == (_vault is not None):
+            return
+        if _vault is not None:
+            _store.attach_vault(None)
+            _vault.close()
+            _vault = None
+            return
+        vault = _vault = key_vault.connect("twoitch")
+    vault.ready(_FIRST_WAIT_MS)
+    with _lock:
+        if _vault is vault:
+            _store.attach_vault(vault)
+            vault.on_change(_changed)
+
+
+def _changed() -> None:
+    if _engine is not None:
+        _engine.on_config_updated()
+
+
+def state_extra() -> dict[str, Any] | None:
+    if _store is None:
+        return None
+    from .. import key_vault
+
+    info = _store.vault_info()
+    if info["state"] == "none" and _vault is None and os.path.isdir(key_vault.home_of()):
+        info["state"] = "closed"  # 보관함은 있는데 이 앱에서 받기를 꺼 뒀어요.
+    return info

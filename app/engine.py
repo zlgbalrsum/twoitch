@@ -3612,18 +3612,39 @@ class WatcherEngine:
             except OSError:
                 pass
 
+    def _call_llm(self, **kwargs: Any) -> str:
+        """AI 를 부릅니다. 키 보관함에서 온 키가 거절되면 보관함의 다음 키로 이어 보내요(거절된 요청에는 값이 안 나가요)."""
+        provider = str(kwargs["cfg"].get("provider") or "")
+        slot = {"gemini_native": "gemini", "vertex_sa": "vertex"}.get(provider, "openai")
+        while True:
+            sa = kwargs.get("vertex_sa") or {}
+            secret = str(sa.get("private_key") or "") if slot == "vertex" else str(kwargs.get("api_key") or "")
+            try:
+                reply = self._llm.call_llm(**kwargs)
+                if self._store.vault_accepted(secret):
+                    self.broadcast_state()
+                return reply
+            except default_llm.LLMError as exc:
+                other, note = self._store.vault_refused(slot, secret, exc.status_code, str(exc), kwargs["cfg"])
+                if note:
+                    self._emit_repeating_notice(note, "warn")
+                    self.broadcast_state()
+                if other is None:
+                    raise
+                kwargs = {**kwargs, **({"vertex_sa": self._store.parse_vault_sa(other)} if slot == "vertex" else {"api_key": other["value"]})}
+
     def _call_at_speed(self, job_kind: str, way: str, call_kwargs: dict[str, Any], gone: Any = None) -> str:
         """고른 속도로 부릅니다. 이 모델 · 연결에 반값 길이 없으면 보통 값으로 바로 받아요."""
         cfg = call_kwargs["cfg"]
         if way != "flex" or speed.why_not(cfg, way) or not _accepts_param(self._llm.call_llm, "way"):
-            return self._llm.call_llm(**call_kwargs)
+            return self._call_llm(**call_kwargs)
         if gone is not None:
             call_kwargs = {**call_kwargs, "should_cancel": gone}
         waiting = speed.Waiting(cfg, on_change=self.broadcast_state)
         with self._lock:
             self._speed_waiting[job_kind] = waiting
         try:
-            return waiting.call(self._llm.call_llm, call_kwargs, self.emit_notice)
+            return waiting.call(self._call_llm, call_kwargs, self.emit_notice)
         finally:
             with self._lock:
                 if self._speed_waiting.get(job_kind) is waiting:
@@ -5513,7 +5534,7 @@ class WatcherEngine:
             self._sent_count += 1
         uncount = self._add_usage_log(kwargs, "tts_repair")
         try:
-            raw = self._llm.call_llm(**kwargs)
+            raw = self._call_llm(**kwargs)
         except Exception:
             uncount()
             return {}

@@ -28,9 +28,9 @@ import traceback
 from types import ModuleType
 from typing import Any
 
-from . import capture, chatter, hotkeys, livechat, overlay, ptt, roi, stickerpacks, vision, voicefast
+from . import capture, chatter, hotkeys, keyvault, livechat, overlay, ptt, roi, stickerpacks, vision, voicefast
 
-MODULES: tuple[ModuleType, ...] = (capture, voicefast, stickerpacks, chatter, hotkeys, vision, ptt, overlay, livechat, roi)
+MODULES: tuple[ModuleType, ...] = (capture, voicefast, stickerpacks, chatter, hotkeys, vision, ptt, overlay, livechat, roi, keyvault)
 
 
 def _name(mod: ModuleType) -> str:

@@ -45,6 +45,8 @@ _LOCAL_FILES = ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
 class SttError(RuntimeError):
     """받아쓰지 못한 까닭. 그대로 화면에 보여 줘요."""
 
+    status: int | None = None  # 서버가 거절한 번호
+
 
 class Keys(NamedTuple):
     api_key: str = ""
@@ -97,7 +99,9 @@ def _post(url: str, headers: dict[str, str], secrets: list[str], **body: Any) ->
     if resp.status_code != 200:
         detail = llm_client._extract_error_detail(resp)
         hint = describe_http_error(resp.status_code, detail)
-        raise SttError(llm_client.redact(f"받아쓰지 못했어요 ({resp.status_code}). {hint or detail}", secrets))
+        refusal = SttError(llm_client.redact(f"받아쓰지 못했어요 ({resp.status_code}). {hint or detail}", secrets))
+        refusal.status = resp.status_code
+        raise refusal
     try:
         return response_json(resp)
     except ValueError as exc:
@@ -138,7 +142,7 @@ def _by_gemini(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str) -> Heard
             sa = keys.vertex_sa or {}
             if not sa:
                 raise SttError("Vertex 서비스 계정이 없어요. 「연결」 탭에서 먼저 저장해 주세요.")
-            url = llm_client.build_vertex_url({**cfg, "vertex_model": model}, str(cfg.get("vertex_project_id") or sa.get("project_id") or ""))
+            url = llm_client.build_vertex_url({**cfg, "vertex_model": model}, llm_client.vertex_project(cfg, sa))
             token = llm_client.get_vertex_access_token(sa)
             secrets.append(token)
             headers = {"Authorization": f"Bearer {token}"}

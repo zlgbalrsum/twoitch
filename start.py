@@ -24,6 +24,7 @@ import time
 import webbrowser
 
 from app import features, report, updates
+from app.features import keyvault
 from app.capture import list_windows
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
@@ -683,6 +684,7 @@ def _tell_new_version(store: ConfigStore, engine: WatcherEngine, stopped: thread
 
 def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
     store = ConfigStore()
+    keyvault.start(store)
     engine = WatcherEngine(store, port=args.port)
     docker = WindowDocker(state_file=store.path.parent / "dock_state.json")
     hotkeys = HotkeyManager(

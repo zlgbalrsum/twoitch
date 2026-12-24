@@ -1688,6 +1688,11 @@ def get_vertex_access_token(sa: dict[str, Any], timeout: int = 15) -> str:
     return token
 
 
+def vertex_project(cfg: dict[str, Any], sa: dict[str, Any]) -> str:
+    """요청을 보낼 프로젝트. 키 보관함의 계정(own_project)은 설정에 적힌 다른 계정의 프로젝트로 가지 않게 자기 것을 써요."""
+    return str(sa.get("own_project") or cfg.get("vertex_project_id") or sa.get("project_id") or "").strip()
+
+
 def build_vertex_url(cfg: dict[str, Any], project_id: str = "") -> str:
     """Vertex AI 공식 엔드포인트 또는 커스텀 중계 URL을 생성합니다."""
     model = str(cfg.get("vertex_model") or models_table.GEMINI_CHAT).strip() or models_table.GEMINI_CHAT
@@ -1906,7 +1911,7 @@ def call_llm(
     if provider == "vertex_sa":
         if not isinstance(vertex_sa, dict) or not vertex_sa.get("private_key"):
             raise LLMError("Vertex AI 서비스 계정 JSON이 설정되어 있지 않습니다.")
-        proj = str(cfg.get("vertex_project_id") or vertex_sa.get("project_id") or "").strip()
+        proj = vertex_project(cfg, vertex_sa)
         url = build_vertex_url(cfg, project_id=proj)
         access_token = get_vertex_access_token(vertex_sa, timeout=min(20, timeout))
         secrets.append(access_token)
@@ -2668,7 +2673,7 @@ def test_connection(
         msg = redact(str(exc), secrets)
         if _THINKING_LIMIT_MSG in msg or "사고(추론) 토큰으로" in msg:
             msg = "연결은 되었지만 응답 토큰이 부족했습니다. 사고(추론) 모델은 설정에서 최대 출력 토큰을 늘려 주세요 (예: 4096~8192)."
-        return {"ok": False, "latency_ms": ms, "reply": "", "error": msg}
+        return {"ok": False, "latency_ms": ms, "reply": "", "error": msg, "status": getattr(exc, "status_code", None)}
 
 
 def _parse_openai_models_payload(data: Any) -> list[dict[str, Any]]:

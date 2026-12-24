@@ -73,6 +73,7 @@
   <link rel="stylesheet" href="./features/overlay.css">
   <link rel="stylesheet" href="./features/livechat.css">
   <link rel="stylesheet" href="./features/roi.css">
+  <link rel="stylesheet" href="./features/keyvault.css">
   <link rel="stylesheet" href="/custom-theme.css">
 </head>
 <body>
@@ -310,6 +311,7 @@
                 <div class="field">
                   <label class="field-label" for="openaiApiKey">API 키</label>
                   <input type="password" id="openaiApiKey" class="control" autocomplete="new-password" placeholder="키를 입력하세요">
+                  <div data-slot="keyvault-openai"></div>
                 </div>
                 <div class="field">
                   <label class="field-label" for="openaiDetail">이미지 해상도</label>
@@ -355,6 +357,7 @@
                 <div class="field">
                   <label class="field-label" for="geminiApiKey">API 키</label>
                   <input type="password" id="geminiApiKey" class="control" autocomplete="new-password" placeholder="키를 입력하세요">
+                  <div data-slot="keyvault-gemini"></div>
                 </div>
               </div>
 
@@ -366,6 +369,7 @@
                   </div>
                   <input type="file" id="vertexSaFile" class="file-control" accept=".json">
                   <span class="hint mono" id="vertexSaStatus">등록된 JSON 없음</span>
+                  <div data-slot="keyvault-vertex"></div>
                 </div>
                 <div class="field">
                   <label class="field-label" for="vertexProjectId">프로젝트 ID</label>
@@ -424,6 +428,7 @@
               </div>
 
               <div class="inline-result" id="testResult" hidden></div>
+              <div data-slot="keyvault"></div>
               <p class="hint">키는 이 PC의 Windows 보안 저장소(DPAPI)로 암호화되어 보관됩니다.</p>
             </div>
           </details>
@@ -698,6 +703,7 @@
                     <button type="button" class="btn btn-sm" id="btnSaveElevenKey">키 저장</button>
                   </div>
                   <span class="hint mono" id="elevenKeyStatus">등록된 키 없음</span>
+                  <div data-slot="keyvault-elevenlabs"></div>
                 </div>
                 <div class="field">
                   <label class="field-label" for="elevenModel">모델명</label>
@@ -768,6 +774,7 @@
                   </div>
                   <input type="password" id="openaiTtsApiKey" class="control" autocomplete="new-password" placeholder="키를 입력하세요">
                 </div>
+                <div data-slot="keyvault-openai_tts"></div>
                 <div class="field">
                   <label class="field-label" for="openaiTtsModel">모델명</label>
                   <div class="input-row model-input-row">
@@ -1613,5 +1620,6 @@
   <script src="./features/overlay.js" defer></script>
   <script src="./features/livechat.js" defer></script>
   <script src="./features/roi.js" defer></script>
+  <script src="./features/keyvault.js" defer></script>
 </body>
 </html>

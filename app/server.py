@@ -770,7 +770,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                     secrets.append(s)
         return llm_client.redact(str(exc), secrets)
 
-    def _resolve_tts_key(self, body: dict[str, Any], provider: str, *, allow_saved_key: bool = True) -> str:
+    def _resolve_tts_key(self, body: dict[str, Any], provider: str, *, allow_saved_key: bool = True, base_url: str = "") -> str:
         raw_key = str(body.get("api_key") or "").strip()
         if not raw_key:
             field = "elevenlabs_api_key" if provider == "elevenlabs" else ("openai_tts_api_key" if provider == "openai_tts" else "")
@@ -781,13 +781,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if not raw_key and provider == "openai_tts":
             reuse_override = body.get("reuse_key")
             if isinstance(reuse_override, bool):
-                if reuse_override:
-                    raw_key = self.server.config_store.get_tts_api_key("openai_tts") or self.server.config_store.get_tts_reuse_key()
-                elif self.server.config_store.to_public_dict().get("has_openai_tts_key"):
-                    raw_key = self.server.config_store.get_tts_api_key("openai_tts")
-                return raw_key
+                return self.server.config_store.get_tts_api_key("openai_tts", reuse=reuse_override, base_url=base_url)
         if not raw_key and provider in ("elevenlabs", "openai_tts"):
-            raw_key = self.server.config_store.get_tts_api_key(provider)
+            raw_key = self.server.config_store.get_tts_api_key(provider, base_url=base_url)
         return raw_key
 
     def _tts_request(self, body: dict[str, Any]) -> tuple[dict[str, Any], str, str, str]:
@@ -803,7 +799,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 else _DEFAULT_ELEVENLABS_BASE
             )
             allow_saved = same_url_origin(base_url, saved_base)
-        raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved)
+        raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved, base_url=base_url)
         keyless = prov == "openai_tts" and is_local_url(base_url)  # 로컬 서버는 키 없이도 써요.
         if not allow_saved and not raw_key and not keyless and prov in ("openai_tts", "elevenlabs"):
             raise ValueError("저장된 주소와 다른 TTS base_url을 사용할 때는 API 키를 직접 입력해 주세요.")
@@ -811,7 +807,15 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
     def _send_tts_error(self, exc: TTSError, raw_key: str) -> None:
         status = max(400, min(599, exc.status_code))
-        self._send_json({"ok": False, "error": self._safe_error(exc, self._req_secrets + [raw_key])}, status=status)
+        error = self._safe_error(exc, self._req_secrets + [raw_key])
+        store = self.server.config_store
+        if raw_key and raw_key not in self._req_secrets:
+            slot = "elevenlabs" if raw_key == store.get_tts_api_key("elevenlabs") else "openai_tts"
+            _, note = store.vault_refused(slot, raw_key, exc.status_code, str(exc))
+            if note:
+                error = f"{error} {note}"
+                self.server.engine.broadcast_state()
+        self._send_json({"ok": False, "error": error}, status=status)
 
     # --- GET ---
     def do_GET(self) -> None:
@@ -1414,6 +1418,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             if not vpk and same_v_origin:
                 vpk = self.server.config_store.get_vertex_proxy_key()
             res = llm_client.test_connection(cfg, "", vertex_sa=sa_obj, vertex_proxy_key=vpk)
+            self._note_vault_refusal(res, "vertex", (sa_obj or {}).get("private_key", ""), cfg)
         else:
             raw_key = str(body.get("api_key") or "").strip()
             if not raw_key:
@@ -1428,15 +1433,25 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             same_origin = same_url_origin(req_base, saved_base)
             if not raw_key:
                 if same_origin:
-                    raw_key = self.server.config_store.get_api_key(cfg["provider"])
+                    raw_key = self.server.config_store.get_api_key(cfg["provider"], cfg)
                 elif not (cfg["provider"] == "openai_compat" and is_local_url(req_base)):  # 로컬 서버는 키 없이 시험해요.
                     raise ValueError("저장된 주소와 다른 base_url을 테스트할 때는 API 키를 직접 입력해 주세요.")
             res = llm_client.test_connection(cfg, raw_key)
+            self._note_vault_refusal(res, "gemini" if cfg["provider"] == "gemini_native" else "openai", raw_key, cfg)
         # 저장하지 않은 값으로 시험했는지 알려 줘요. 시험은 설정을 바꾸지 않아요.
         saved = not any(body.get(f) for f in _REQ_SECRET_FIELDS) and all(
             str(cfg.get(k) or "").rstrip("/") == str(saved_cfg.get(k) or "").rstrip("/") for k in ("provider", *conn_fields)
         )
         self._send_json({**res, "saved": saved})
+
+    def _note_vault_refusal(self, res: dict[str, Any], slot: str, secret: str, cfg: dict[str, Any]) -> None:
+        """시험한 키가 키 보관함의 것인데 거절됐으면 어느 키인지 알려요. 다시 통하면 거절 표시를 풀어요."""
+        if res.get("ok") and self.server.config_store.vault_accepted(secret):
+            self.server.engine.broadcast_state()
+        _, note = self.server.config_store.vault_refused(slot, secret, res.pop("status", None), str(res.get("error") or ""), cfg)
+        if note:
+            res["error"] = f"{res.get('error') or ''} {note}".strip()
+            self.server.engine.broadcast_state()
 
     def _post_models(self) -> None:
         body = self._read_json()
@@ -1462,7 +1477,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             allow_saved = same_url_origin(base_url, saved_base)
         if not raw_key and prov in ("openai_compat", "gemini_native"):
             if allow_saved:
-                raw_key = self.server.config_store.get_api_key(prov)
+                url_field = "gemini_base_url" if prov == "gemini_native" else "openai_base_url"
+                raw_key = self.server.config_store.get_api_key(prov, {**cfg, url_field: base_url or cfg[url_field]})
             elif not (prov == "openai_compat" and is_local_url(base_url)):  # 로컬 서버는 키 없이 조회해요.
                 raise ValueError("저장된 주소와 다른 base_url에서 모델을 조회할 때는 API 키를 직접 입력해 주세요.")
         vpk = str(body.get("vertex_proxy_key") or "").strip() or (raw_key if prov == "vertex_sa" else "")
