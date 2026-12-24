@@ -588,22 +588,35 @@ def _spot(img: Image.Image, rect: Region) -> bytes | None:
     return rgb.resize(size, Image.Resampling.BILINEAR, box=box).tobytes()
 
 
-def _spots_change(new: Any, old: Any, shift: float = 0.0) -> float:
-    """가장 많이 바뀐 네모의 평균 변화(0~255). 화면 전체가 고르게 밝아진 만큼(shift)은 뺍니다.
+def keep_unseen_spots(new: Any, before: Any) -> None:
+    """AI 에게 보낸 화면(new)에서 안 보인 네모에, 그 앞에 보낸 화면(before)의 모습을 이어 적습니다. AI 가 마지막으로 본 모습입니다."""
+    seen = getattr(before, "spots", {})
+    for rect, spot in getattr(new, "spots", {}).items():
+        if spot is None:
+            new.spots[rect] = seen.get(rect)
 
+
+def _spots_change(new: Any, old: Any, shift: float = 0.0, sent: bool = False) -> float:
+    """가장 많이 바뀐 네모의 평균 변화(0~255). 화면 전체가 고르게 밝아진 만큼(shift)까지는 바뀐 것으로 치지 않습니다.
+
+    체력 막대처럼 배경 위에 덧그린 것은 배경만 밝아질 때 그대로라서, 그대로인 점도 배경만큼 밝아진 점도 0 으로 봅니다.
     체력 막대는 밝기가 같은 초록에서 빨강으로도 바뀌어서 색도 봅니다. 회색만 있는 곳에서는 화면 전체와 눈금이 같습니다.
     네모를 그리기 전에 찍은 화면에는 네모 서명이 없으니, 그때는 네모를 그린 뒤 처음 찍힌 모습과 견줍니다.
+    old 가 AI 에게 보낸 화면(sent)이면 그 네모가 화면 밖이었을 때도 그렇게 합니다. 안 그러면 그사이의 변화를 놓칩니다.
     """
     spots = getattr(new, "spots", None)
     if not spots:
         return 0.0
     before, first = getattr(old, "spots", {}), _watched[1]
     most = 0.0
+    low, high = min(0.0, shift), max(0.0, shift)
     for rect, now in spots.items():
-        was = before[rect] if rect in before else first.get(rect)
+        was = before.get(rect)
+        if was is None and (sent or rect not in before):
+            was = first.get(rect)
         if now is None or was is None or was == now:
             continue
-        gaps = [abs(a - b - shift) for a, b in zip(now, was)]
+        gaps = [max(a - b - high, low - (a - b), 0.0) for a, b in zip(now, was)]
         points = sorted(map(max, gaps[0::3], gaps[1::3], gaps[2::3]))
         most = max(most, sum(points[: len(points) - int(len(points) * _SPOT_SKIP)]) / len(points))
     return most
@@ -665,7 +678,7 @@ def scene_change(a: Any, b: Any) -> float:
     cells = [total / (cell_w * cell_h) for total in cells]
     upper, lower = sorted(cells[:32]), sorted(cells[32:])
     whole = max(sum(cells) / len(cells), upper[-2] * _UPPER_CELL_WEIGHT, lower[-2] * _DIALOGUE_CELL_WEIGHT)
-    return max(whole, _spots_change(a, b, shift))
+    return max(whole, _spots_change(a, b, shift, sent=True))
 
 
 def frame_std(a: Any) -> float:
