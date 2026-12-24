@@ -2944,11 +2944,13 @@ class WatcherEngine:
 
         img = self._capture.capture_client_rgb(hwnd, cfg["max_width"])
         if img is None:
-            self.emit_notice("화면 캡처에 실패했어요. 창이 최소화되어 있지 않은지 확인해 주세요.", "warn")
+            failed = default_capture.window_failed_text()
+            reason = f"{failed}." if failed else "화면 캡처에 실패했어요. 창이 최소화되어 있지 않은지 확인해 주세요."
+            self.emit_notice(reason, "warn")
             return {
                 "ok": True,
                 "accepted": False,
-                "reason": "화면 캡처에 실패했어요. 창이 최소화되어 있지 않은지 확인해 주세요.",
+                "reason": reason,
                 "state": self.get_state(),
             }
         sig = self._capture.frame_signature(img)
@@ -3983,7 +3985,8 @@ class WatcherEngine:
         self._adopt_pilot_window(h)
         img, sig, preview_jpeg, send_jpeg = self._capture_pilot_frame(h, cfg)
         if img is None:
-            err = "화면 캡처에 실패했어요. 게임 창이 화면에 보이고 최소화되어 있지 않은지 확인해 주세요."
+            failed = default_capture.window_failed_text()
+            err = f"{failed}." if failed else "화면 캡처에 실패했어요. 게임 창이 화면에 보이고 최소화되어 있지 않은지 확인해 주세요."
             with self._lock:
                 self._pilot_last_error = err
             self.emit_notice(err, "warn")
@@ -5315,7 +5318,7 @@ class WatcherEngine:
                 if self._capture.is_window_minimized(hwnd):
                     self._refresh_status_locked(cfg, override=("paused" if paused else "watching", "대상 창이 최소화되어 있어요"))
                 else:
-                    self._refresh_status_locked(cfg, override=("watching", "화면을 캡처할 수 없어요"))
+                    self._refresh_status_locked(cfg, override=("watching", default_capture.window_failed_text() or "화면을 캡처할 수 없어요"))
                 changed = (self._status, self._status_text) != prev_status
             if changed or mode_changed or title_changed:
                 self.broadcast_state()

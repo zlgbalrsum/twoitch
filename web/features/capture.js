@@ -70,8 +70,8 @@
   TW.onConfig((cfg) => picking || show(cfg.capture_method));
   TW.onState((data) => {
     const live = (data.features && data.features.capture) || {};
-    const text = live.fallback
-      ? "지금은 창만 찍지 못해 화면 자리로 찍고 있어요. 겹친 창도 찍힐 수 있어요."
+    const text = live.failed
+      ? "지금은 창만 찍지 못해서 AI에게 화면을 보내지 않고 있어요."
       : [
         live.border && "이 윈도우에서는 노란 테두리를 끌 수 없어요. 보기를 멈추면 사라져요.",
         live.hdr && "HDR 화면이라 색을 맞춰 찍고 있어요. 색이 이상하면 「화면 자리」로 바꿔 보세요.",

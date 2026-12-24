@@ -19,7 +19,7 @@ def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
 def bind(engine: Any, store: Any, hotkeys: Any) -> None:
     global _engine
     _engine = engine
-    capture.on_fallback = _tell_fallback
+    capture.on_window_failed = _tell_window_failed
     capture.keep_open = lambda: _watching(engine)
     on_config(store.get_config())
 
@@ -28,9 +28,13 @@ def on_config(cfg: dict[str, Any]) -> None:
     capture.set_method(str(cfg.get("capture_method") or "screen"))
 
 
-def _tell_fallback() -> None:
+def _tell_window_failed() -> None:
     if _engine is not None:
-        _engine.emit_notice("창만 찍지 못해서 화면 자리로 찍고 있어요. 위에 겹친 창도 같이 찍힐 수 있어요.", "warn")
+        _engine.emit_notice(
+            "창만 찍지 못해서 AI에게 화면을 보내지 않고 있어요. 계속 이러면 게임 창을 다시 띄우거나, "
+            "겹친 창까지 찍혀도 괜찮을 때만 「찍는 방식」을 「화면 자리」로 바꿔 주세요.",
+            "warn",
+        )
 
 
 def _watching(engine: Any) -> bool:
@@ -45,7 +49,7 @@ def state_extra() -> dict[str, Any] | None:
     if _engine is not None and not _watching(_engine):
         capture.close_window_shots()  # 열린 것이 없으면 거의 공짜예요. 막 찍기 시작한 것도 이걸로 알아채요.
     info = capture.window_info()
-    return {"fallback": info["fallback"], "border": info["border"], "hdr": info["hdr"]}
+    return {"failed": info["failed"], "border": info["border"], "hdr": info["hdr"]}
 
 
 def _get_support(handler: Any, query: str) -> None:

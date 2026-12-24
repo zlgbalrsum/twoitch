@@ -309,7 +309,7 @@ def list_windows() -> list[dict[str, Any]]:
 METHODS = ("screen", "window")
 _INFO_SEC = 5.0
 
-_CLOSED = {"open": False, "fallback": False, "border": False, "hdr": False}
+_CLOSED = {"open": False, "failed": False, "border": False, "hdr": False}
 
 _method = "screen"
 _window_mod: ModuleType | None = None
@@ -318,7 +318,8 @@ _window_round = 0  # 닫을 때마다 늘어, 닫는 사이에 찍던 것을 알
 _window_told = 0  # 「창만」이 안 된다고 이미 알린 창
 _window_seen = (0, 0.0)  # 테두리 · HDR 을 마지막으로 물어본 창과 시각
 _window_info: dict[str, Any] = dict(_CLOSED)
-on_fallback: Callable[[], None] | None = None  # 「창만」이 안 돼 화면 자리로 찍은 첫 순간에 창마다 한 번 불립니다.
+_window_missed = False  # 마지막 「창만」 한 장이 실패했는가. 세션을 닫아도 남아, 방금 찍은 쪽이 까닭을 말할 수 있습니다.
+on_window_failed: Callable[[], None] | None = None  # 창이 떠 있는데 「창만」으로 못 찍은 첫 순간에 창마다 한 번 불립니다.
 
 keep_open: Callable[[], bool] = lambda: True  # 찍은 뒤에도 세션을 열어 둘지. 보는 중이 아니면 False 입니다.
 
@@ -349,20 +350,21 @@ def get_method() -> str:
 
 
 def set_method(name: str) -> None:
-    global _method, _window_told
+    global _method, _window_told, _window_missed
     name = name if name in METHODS else "screen"
     with _window_lock:
         if name == _method:
             return
         _method = name
         _window_told = 0
+        _window_missed = False
         was_open = _reset_window_locked()
     if was_open:
         _close_soon()
 
 
 def window_info() -> dict[str, Any]:
-    """open: 찍기 세션을 열었는가 · fallback: 지금 화면 자리로 대신 찍는가 · border: 노란 테두리를 못 껐는가 · hdr."""
+    """open: 찍기 세션을 열었는가 · failed: 창이 떠 있는데 못 찍고 있는가 · border: 노란 테두리를 못 껐는가 · hdr."""
     return dict(_window_info)
 
 
@@ -393,6 +395,11 @@ def blank_tip() -> str:
     return "" if _method == "window" else " 그래도 같으면 「찍는 방식」을 「창만」으로 바꿔 보세요."
 
 
+def window_failed_text() -> str:
+    """그림을 못 받은 바로 뒤에 묻습니다. 「창만」이 안 돼서였으면 보일 말, 아니면 빈 글입니다."""
+    return "창만 찍지 못해서 화면을 보내지 않고 있어요" if _method == "window" and _window_missed else ""
+
+
 def _set_window_info(started: int, seen: tuple[int, float] | None = None, told: int = 0, **values: bool) -> bool:
     """찍기를 시작한 뒤로 닫지 않았을 때만 상태를 적습니다. told 를 주면 그 창을 처음 알리는 때만 True 입니다."""
     global _window_info, _window_seen, _window_told
@@ -411,35 +418,51 @@ def _set_window_info(started: int, seen: tuple[int, float] | None = None, told: 
 def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, dict[str, Any]] | None:
     """대상 창의 안쪽을 고른 방식으로 찍어 (RGB PIL.Image, 메타 딕셔너리)로 반환합니다.
 
-    「창만」이 안 되면 그 자리에서 화면 자리로 찍습니다. 최소화처럼 두 방식 다 못 찍는 때는 None 이고 알리지 않습니다.
+    「창만」이 안 되면 None 입니다. 화면 자리로 대신 찍으면 위에 겹친 다른 창이 AI 로 나가므로 절대 넘어가지 않습니다.
+    최소화처럼 어느 방식으로도 못 찍는 때와, 이미 멈춘 뒤에는 알리지 않습니다.
     """
+    global _window_missed
     with _window_lock:
         started, method = _window_round, _method
     if method != "window":
-        return _note_part(_capture_screen_pil(hwnd, max_width))
+        shot = _capture_screen_pil(hwnd, max_width)
+        # 찍는 사이에 「창만」으로 바꿨으면 겹친 창이 든 이 한 장도 버립니다.
+        return _note_part(shot) if _method != "window" else None
     mod = _load_window_mod()
-    shot = None
+    shot, tried = None, mod is None
     if mod is not None and _set_window_info(started, open=True):  # 그림이 안 나와도 세션은 열렸을 수 있습니다.
-        shot = mod.capture_window_pil(hwnd, max_width)
+        shot, tried = mod.capture_window_pil(hwnd, max_width), True
+    _window_missed = failed = shot is None and tried and _is_window_showing(hwnd)  # 멈춤과 겹쳐 안 찍은 것은 실패가 아닙니다.
     if shot is not None:
         now = time.monotonic()
-        if _window_info["fallback"] or _window_seen[0] != hwnd or now - _window_seen[1] >= _INFO_SEC:
+        if _window_info["failed"] or _window_seen[0] != hwnd or now - _window_seen[1] >= _INFO_SEC:
             mine = next((s for s in mod.status()["sessions"] if s["hwnd"] == int(hwnd)), None)
             border = mine is not None and not mine["border_off"]
             hdr = mine is not None and bool(mine["hdr"])
             seen = (hwnd, now) if mine is not None else (0, 0.0)
-            _set_window_info(started, seen, fallback=False, border=border, hdr=hdr)
+            _set_window_info(started, seen, failed=False, border=border, hdr=hdr)
     else:
-        shot = _capture_screen_pil(hwnd, max_width)
-        failed = shot is not None
-        first = _set_window_info(started, (0, 0.0), int(hwnd) if failed else 0, fallback=failed, border=False, hdr=False)
-        if failed and first and on_fallback is not None:
-            on_fallback()
+        tell = failed and keep_open()
+        first = _set_window_info(started, (0, 0.0), int(hwnd) if tell else 0, failed=failed, border=False, hdr=False)
+        if tell and first and on_window_failed is not None:
+            on_window_failed()
     if mod is not None and started != _window_round:
         _close_soon()  # 찍는 사이에 멈추거나 방식을 바꿨습니다. 그 뒤에 열렸을 세션을 마저 닫습니다.
     elif not keep_open():
         close_window_shots()  # 이미 멈춘 뒤에 찍었습니다. 멈춤 뒤처리는 지나갔으니 여기서 닫습니다.
     return _note_part(shot)
+
+
+def _is_window_showing(hwnd: int) -> bool:
+    """창이 닫히거나 접히거나 숨지 않고 떠 있는가. 화면은 찍지 않습니다."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        u = _get_user32()
+        h_int = int(hwnd)
+        return bool(u.IsWindow(h_int) and u.IsWindowVisible(h_int) and not u.IsIconic(h_int) and not _is_window_cloaked(h_int))
+    except Exception:
+        return False
 
 
 def _capture_screen_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, dict[str, Any]] | None:
@@ -449,7 +472,7 @@ def _capture_screen_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, 
     try:
         u = _get_user32()
         h_int = int(hwnd)
-        if not u.IsWindow(h_int) or not u.IsWindowVisible(h_int) or u.IsIconic(h_int) or _is_window_cloaked(h_int):
+        if not _is_window_showing(h_int):
             return None
         rect = _RECT()
         if not u.GetClientRect(h_int, ctypes.byref(rect)):

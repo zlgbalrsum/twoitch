@@ -6,7 +6,7 @@ import shutil
 from typing import Any
 import uuid
 
-from .capture import FLAT_STD_LIMIT, blank_tip, is_dark
+from .capture import FLAT_STD_LIMIT, blank_tip, is_dark, window_failed_text
 from .config import is_local_url
 
 _PROVIDER_LABELS = {
@@ -58,6 +58,9 @@ def _check_window(state: dict[str, Any], capture_mod: Any) -> dict[str, str]:
     if not state.get("running"):
         return _check("window", title, "warn", "창은 골랐지만 보기가 꺼져 있어요.", "시작 버튼을 눌러 주세요.")
     img = capture_mod.capture_client_rgb(hwnd, 320)
+    failed = window_failed_text() if img is None else ""
+    if failed:
+        return _check("window", title, "error", f"{failed}.", "게임 창을 다시 띄워 보세요. 겹친 창까지 찍혀도 괜찮을 때만 「찍는 방식」을 「화면 자리」로 바꿔 주세요.")
     if img is None:
         return _check("window", title, "error", "창 화면을 읽지 못했어요.", "다른 창에 완전히 가려졌는지 보고, 전체 화면 게임이면 테두리 없는 창 모드로 바꿔 주세요.")
     sig = capture_mod.frame_signature(img)
