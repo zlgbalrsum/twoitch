@@ -100,9 +100,13 @@ class Recording:
 
     def stop(self) -> bytes:
         time.sleep(_TAIL_SEC)
-        with contextlib.suppress(_sounddevice().PortAudioError):  # 듣는 사이 마이크가 빠졌어도 들은 데까지는 써요.
-            self._stream.stop()
-            self._stream.close()
+        lost = _sounddevice().PortAudioError  # 듣는 사이 마이크가 빠졌어도 들은 데까지는 써요.
+        try:
+            with contextlib.suppress(lost):
+                self._stream.stop()
+        finally:  # 멈추지 못했어도 꼭 닫아요. 안 닫으면 마이크가 열린 채 남아요.
+            with contextlib.suppress(lost):
+                self._stream.close()
         return b"".join(self._chunks)
 
 

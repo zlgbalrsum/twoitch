@@ -29,6 +29,7 @@ class _Speech(NamedTuple):
     pcm: bytes
     way: str
     room: str
+    turn: int  # 말할 때의 _Talk._turn
 
 
 class _Talk:
@@ -48,6 +49,9 @@ class _Talk:
         self._picked = dict(DEFAULTS)
         self._recording: ptt.Recording | None = None
         self._way = self._room = ""
+        self._turn = 0  # 끄거나 길을 바꿀 때마다 올려요. 그 앞에 한 말은 다시 켜도 안 보내요.
+        self._turn_way = ""
+        self._pressed = 0
         self._since = 0.0
         self._todo: queue.SimpleQueue[_Speech] = queue.SimpleQueue()
         self._waiting = 0
@@ -64,6 +68,10 @@ class _Talk:
         while True:
             cfg = self._store.get_config()
             self._picked = {name: cfg[name] for name in DEFAULTS}
+            way = cfg["ptt_way"] if cfg["ptt_enabled"] else ""
+            if way != self._turn_way:
+                self._turn_way = way
+                self._turn += 1
             name = self._wanted(cfg)  # 잠금 밖에서 읽고, 그사이 바뀌었으면 한 번 더 돌아요.
             with self._sync_lock:
                 if name == self._held_name:
@@ -75,6 +83,7 @@ class _Talk:
                 threading.Thread(target=ptt.warm_up, name="ptt-warm-up", daemon=True).start()
 
     def _down(self) -> None:
+        self._pressed = self._turn
         cfg = self._store.get_config()
         self._way = cfg["ptt_way"]
         why = self._why_not_now(cfg)
@@ -104,7 +113,7 @@ class _Talk:
                 self._engine._emit_repeating_notice("너무 짧아서 보내지 않았어요. 키를 누르고 있는 동안 말해 주세요.", "info")
             else:
                 self._count(1)
-                self._todo.put(_Speech(pcm, self._way, self._room))
+                self._todo.put(_Speech(pcm, self._way, self._room, self._pressed))
         self._engine.broadcast_state()
 
     def _why_not_now(self, cfg: dict[str, Any]) -> str:
@@ -144,15 +153,21 @@ class _Talk:
                 self._count(-1)
                 self._engine.broadcast_state()
 
+    def _allowed(self, speech: _Speech) -> bool:
+        """말한 뒤로 끄거나 길을 바꾸지 않았는가. 허락한 길로만 보내요."""
+        cfg = self._store.get_config()
+        return cfg["ptt_enabled"] and cfg["ptt_way"] == speech.way and speech.turn == self._turn
+
     def _deliver(self, speech: _Speech) -> None:
         why = ptt.why_silent(speech.pcm)
         if why:
             self._engine.emit_notice(why, "warn")
             return
-        cfg = self._store.get_config()
-        if not cfg["ptt_enabled"] or cfg["ptt_way"] != speech.way:
-            return  # 그사이 끄거나 길을 바꿨어요. 허락한 길로만 보내요.
+        if not self._allowed(speech):
+            return
         text = self._hear_by_api(speech.pcm) if speech.way == "api" else self.local.hear(speech.pcm)
+        if not self._allowed(speech):  # 받아쓰는 몇 초 사이에 껐을 수도 있어요.
+            return
         if not text:
             self._engine.emit_notice("말을 알아듣지 못했어요. 조금 더 또렷하게 다시 말해 주세요.", "warn")
             return
