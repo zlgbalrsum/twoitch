@@ -173,7 +173,7 @@ class _Talk:
 
     def _hear_by_api(self, pcm: bytes) -> str:
         store, engine = self._store, self._engine
-        stopped = store.wait_for_key(store.key_stop)
+        stopped = store.wait_for_key()
         if stopped:
             raise self._stt.SttError(f"{stopped} {vault_text.WHERE_CHAT}")
         with store._lock:  # 연결과 그 연결의 열쇠를 한 짝으로 읽어요.

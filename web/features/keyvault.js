@@ -1,4 +1,4 @@
-// 키 보관함 — 키 칸 아래에 지금 쓰는 키와 고르기를 보여요. 고른 키를 못 쓰면 고칠 때까지 까닭이 남아요.
+// 키 보관함 — 키 칸 아래에 지금 쓰는 키와 고르기를 보여요. 쓰던 키나 고른 키를 못 쓰면 고칠 때까지 까닭이 남아요.
 // 보관함이 없는 PC 에서는 멈춘 것이 있을 때만 그려요. 키 값은 화면에 안 와요. 글은 app/vault_text.py 가 원본이에요.
 (() => {
   "use strict";
@@ -25,38 +25,82 @@
   box.append(make("label", "check-row", {}, toggle, toggleName), about);
   box.hidden = true;
 
-  const PICKS = ["vault", "own", "auto"];
   const lines = new Map();
   for (const slot of SLOTS) {
     const text = make("span", "hint", { "aria-live": "polite" });
-    const links = {};
-    for (const pick of PICKS) {
-      links[pick] = make("button", "link-btn", { type: "button" });
-      links[pick].addEventListener("click", () => choose(slot, pick));
-    }
-    const line = make("div", "keyvault-line", {}, text, ...PICKS.map((pick) => links[pick]));
+    const menu = make("select", "control control-compact");
+    menu.addEventListener("change", () => choose(slot, menu.value));
+    const line = make("div", "keyvault-line", {}, text, menu);
     line.hidden = true;
     TW.slot(`keyvault-${slot}`).append(line);
-    lines.set(slot, { line, text, links });
+    lines.set(slot, { line, text, menu, drawn: "" });
   }
 
-  // 멈춘 동안 대화 위에 남는 띠. 단추는 그 키 칸으로 가요.
-  const stopText = make("span", "session-mismatch-text");
-  const again = make("button", "btn btn-primary btn-xs", { type: "button" });
-  const stopBar = make(
+  // 멈춘 동안 대화 위에 남는 띠. 채팅과 음성이 다른 까닭으로 멈추면 한 줄씩이에요.
+  const bars = [0, 1].map(() => {
+    const text = make("span", "session-mismatch-text");
+    const keep = make("button", "btn btn-xs", { type: "button" });
+    const again = make("button", "btn btn-primary btn-xs", { type: "button" });
+    const bar = make(
+      "div",
+      "session-mismatch-banner banner",
+      { role: "status", "aria-live": "polite" },
+      text,
+      make("div", "session-mismatch-actions", {}, keep, again),
+    );
+    bar.hidden = true;
+    TW.slot("keyvault-stop").append(bar);
+    const row = { bar, text, keep, again, slot: "" };
+    keep.addEventListener("click", async () => {
+      keep.disabled = true;
+      await choose(row.slot, "own");
+      keep.disabled = false;
+    });
+    again.addEventListener("click", () => {
+      const { line, menu } = lines.get(row.slot);
+      TW.reveal(line.closest("details.panel"), menu);
+    });
+    return row;
+  });
+
+  // 받기를 끄는 창. 멈출 연결이 있을 때만 열려요.
+  const offTitle = make("h2", "modal-title", { id: "keyVaultOffTitle" });
+  const offNames = make("ul", "keyvault-names");
+  const offNote = make("p", "hint");
+  const offKeep = make("button", "btn", { type: "button" });
+  const offGo = make("button", "btn btn-primary", { type: "button" });
+  const offWindow = make(
     "div",
-    "session-mismatch-banner banner",
-    { role: "status", "aria-live": "polite" },
-    stopText,
-    make("div", "session-mismatch-actions", {}, again),
+    "modal-backdrop",
+    { role: "dialog", "aria-modal": "true", "aria-labelledby": "keyVaultOffTitle" },
+    make("div", "modal-card", {}, make("div", "modal-head", {}, offTitle), offNames, offNote, make("div", "btn-row", {}, offKeep, offGo)),
   );
-  stopBar.hidden = true;
-  TW.slot("keyvault-stop").append(stopBar);
-  again.addEventListener("click", () => {
-    const slot = info.stops[0];
-    if (!slot) return;
-    const { line, links } = lines.get(slot);
-    TW.reveal(line.closest("details.panel"), PICKS.map((pick) => links[pick]).find((link) => !link.hidden));
+  offWindow.hidden = true;
+  document.body.append(offWindow);
+
+  function askOff() {
+    put(offTitle, info.off.title);
+    offNames.replaceChildren(...info.off.names.map((name) => make("li", "", {}, name)));
+    put(offNote, say("off_note"));
+    put(offKeep, say("off_keep"));
+    put(offGo, say("off_go"));
+    offWindow.hidden = false;
+    offKeep.focus();
+  }
+  function closeOff() {
+    offWindow.hidden = true;
+    toggle.focus();
+  }
+  offKeep.addEventListener("click", closeOff);
+  offGo.addEventListener("click", () => {
+    closeOff();
+    receive(false);
+  });
+  offWindow.addEventListener("click", (ev) => ev.target === offWindow && closeOff());
+  offWindow.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    ev.stopPropagation();
+    closeOff();
   });
 
   function aboutText() {
@@ -76,45 +120,71 @@
     return say(found.pin ? "used_pinned" : "used", found.label);
   }
 
+  // 고를 수 있는 것: 자동 · 이 주소로 보낼 수 있는 보관함 키 모두 · 직접 넣은 키. 골라 둔 키가 없어졌으면 고를 수 없는 채로 보여요.
+  function drawMenu(entry, found) {
+    const at = info.slots[found.via] || found;
+    const pin = found.pin === "vault" ? info.pick[found.via] : null;
+    const rows = [["auto", say("auto")], ...at.keys.map((key) => [`vault:${key.id}`, say("pin_vault", key.label)])];
+    if (pin && !at.keys.some((key) => key.id === pin.id)) rows.push([`vault:${pin.id}`, say("pin_vault", pin.label), true]);
+    if (at.has_own || found.pin === "own") rows.push(["own", say("pin_own")]);
+    const value = pin ? `vault:${pin.id}` : found.pin || "auto";
+    const drawn = JSON.stringify([rows, value]);
+    if (drawn !== entry.drawn) {
+      entry.menu.replaceChildren(
+        ...rows.map(([name, label, gone]) => make("option", "", { value: name, ...(gone ? { disabled: "" } : {}) }, label)),
+      );
+      entry.menu.value = value;
+      entry.menu.setAttribute("aria-label", say("choose"));
+      entry.drawn = drawn;
+    }
+  }
+
   function draw() {
     box.hidden = info.state === "none";
     toggle.checked = info.state !== "closed";
     put(toggleName, say("toggle"));
     put(about, aboutText());
-    for (const [slot, { line, text, links }] of lines) {
+    for (const [slot, entry] of lines) {
+      const { line, text, menu } = entry;
       const found = info.slots[slot];
       const shared = slot === "openai_tts" && reuse.checked; // 채팅 키를 같이 쓰면 고르기는 채팅 쪽에서 해요. 멈췄을 때만 여기서도 고르게 해요.
       line.hidden = !found || (shared && !found.used && !found.stop);
       if (line.hidden) continue;
       text.className = `hint ${found.stop || (found.used && found.refused) ? "is-err" : found.used ? "is-ok" : ""}`;
       put(text, lineText(found));
-      const at = info.slots[found.via] || found;
-      const mine = found.used && !found.pin;
-      links.vault.hidden = (shared && !found.stop) || !at.offer || (found.used && Boolean(found.pin));
-      links.own.hidden = (shared && !found.stop) || !at.has_own || (found.pin === "own" && !found.stop);
-      links.auto.hidden = (shared && !found.stop) || !found.pin;
-      put(links.vault, mine ? say("pin_this") : say("pin_vault", at.offer ? at.offer.label : ""));
-      put(links.own, say("pin_own"));
-      put(links.auto, say("auto"));
+      menu.hidden = shared && !found.stop;
+      drawMenu(entry, found);
     }
-    stopBar.hidden = !info.stops.length;
-    put(stopText, info.stops.map((slot) => info.slots[slot].stop).filter((text, i, all) => all.indexOf(text) === i).join(" "));
-    put(again, say("again"));
+    const stops = info.stops.filter((slot, i, all) => all.findIndex((other) => info.slots[other].stop === info.slots[slot].stop) === i);
+    bars.forEach((row, i) => {
+      row.slot = stops[i] || "";
+      row.bar.hidden = !row.slot;
+      if (!row.slot) return;
+      const { stop, keep } = info.slots[row.slot];
+      put(row.text, stop);
+      put(row.again, say("again"));
+      put(row.keep, keep);
+      row.keep.hidden = !keep;
+    });
   }
 
-  async function choose(line, pick) {
-    const { links } = lines.get(line);
-    const slot = info.slots[line].via;
-    const offer = (info.slots[slot] || info.slots[line]).offer;
-    const own = info.own.filter((name) => name !== slot);
+  // value 는 "auto" · "own" · "vault:<번호>". 칸의 고르기와 띠의 단추가 함께 써요.
+  async function choose(name, value) {
+    const entry = lines.get(name);
+    const slot = info.slots[name].via;
+    const key = (info.slots[slot] || info.slots[name]).keys.find((item) => `vault:${item.id}` === value);
+    const own = info.own.filter((item) => item !== slot);
     const picks = { ...info.pick };
     delete picks[slot];
-    if (pick === "own") own.push(slot);
-    if (pick === "vault") picks[slot] = offer;
-    const done = pick === "vault" ? say("pinned_vault", offer.label) : say(pick === "own" ? "pinned_own" : "now_auto");
-    for (const link of Object.values(links)) link.disabled = true;
-    await TW.patchConfig({ key_vault_own: own, key_vault_pick: picks }, done);
-    for (const link of Object.values(links)) link.disabled = false;
+    if (value === "own") own.push(slot);
+    if (key) picks[slot] = { id: key.id, label: key.label };
+    const done = key ? say("pinned_vault", key.label) : say(value === "own" ? "pinned_own" : "now_auto");
+    entry.menu.disabled = true;
+    const saved = await TW.patchConfig({ key_vault_own: own, key_vault_pick: picks }, done);
+    entry.menu.disabled = false;
+    if (saved) return;
+    entry.drawn = ""; // 저장하지 못했으면 원래대로 보여요.
+    draw();
   }
 
   // 직접 넣은 키를 지워서 자동으로 돌아간 때. 앞으로 어느 키로 나가는지 그 자리에서 알려요.
@@ -128,11 +198,16 @@
     }
   }
 
-  toggle.addEventListener("change", async () => {
+  async function receive(on) {
     toggle.disabled = true;
-    await TW.patchConfig({ key_vault: toggle.checked }, say(toggle.checked ? "toggled_on" : "toggled_off"));
+    await TW.patchConfig({ key_vault: on }, say(on ? "toggled_on" : "toggled_off"));
     toggle.disabled = false;
     draw(); // 저장하지 못했으면 원래대로 보여요.
+  }
+  toggle.addEventListener("change", () => {
+    if (toggle.checked || !info.off.names.length) return void receive(toggle.checked);
+    toggle.checked = true; // 창에서 끄기로 할 때까지는 켜진 채예요.
+    askOff();
   });
   reuse.addEventListener("change", () => info && draw());
   TW.onState((data) => {

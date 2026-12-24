@@ -7254,9 +7254,7 @@
   }
 
   function getOpenModal() {
-    if (el.shortcutsModal && !el.shortcutsModal.hidden) return el.shortcutsModal;
-    if (el.pilotLogModal && !el.pilotLogModal.hidden) return el.pilotLogModal;
-    return null;
+    return document.querySelector(".modal-backdrop:not([hidden])");
   }
 
   function trapModalTab(ev) {

@@ -5,3 +5,16 @@
   align-items: center;
   gap: var(--ds-space-xs) var(--ds-space-sm);
 }
+
+.keyvault-line .control {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 100%;
+}
+
+.keyvault-names {
+  margin: 0;
+  padding-inline-start: var(--ds-space-card);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

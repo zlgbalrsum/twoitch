@@ -1215,8 +1215,10 @@ class WatcherEngine:
             self._status_text = "화면 안정 대기 중"
         else:
             self._status = "watching"
-            if not self._store.has_credentials(cfg.get("provider")):
-                self._status_text = vault_text.STATUS if self._store.key_stop(cfg.get("provider")) else "키가 없어 쉬는 중"
+            if self._store.key_stop(cfg.get("provider")):
+                self._status_text = vault_text.STATUS
+            elif not self._store.has_credentials(cfg.get("provider")):
+                self._status_text = "키가 없어 쉬는 중"
             else:
                 self._status_text = self._blank_text or "보는 중"
 
@@ -2250,7 +2252,7 @@ class WatcherEngine:
         return True
 
     def _no_key_words(self, cfg: dict[str, Any]) -> str:
-        """보낼 키가 없을 때 알릴 말. 콕 집어 고른 키를 못 쓰는 때면 무엇이 왜 없고 어디서 다시 고르는지예요."""
+        """보낼 키가 없을 때 알릴 말. 쓰던 키가 없어져 멈춘 때면 무엇이 왜 없고 어디서 다시 고르는지예요."""
         stop = self._store.key_stop(cfg["provider"])
         if stop:
             return f"{stop['text']} {vault_text.WHERE_CHAT}"
@@ -2794,7 +2796,7 @@ class WatcherEngine:
                 user_text = "Conversation turns to summarize:\n" + "\n".join(lines)
 
             provider = cfg["provider"]
-            self._store.wait_for_key(lambda: self._store.key_stop(provider, cfg))
+            self._store.wait_for_key(provider, cfg)
             api_key = self._store.get_api_key(provider)
             vertex_sa = self._store.get_vertex_sa() if provider == "vertex_sa" else None
             vertex_proxy_key = self._store.get_vertex_proxy_key() if provider == "vertex_sa" else ""
@@ -3624,7 +3626,7 @@ class WatcherEngine:
     def _call_llm(self, **kwargs: Any) -> str:
         """AI 를 부릅니다. 키 보관함에서 온 키가 거절되면 보관함의 다음 키로 이어 보내요(거절된 요청에는 값이 안 나가요).
 
-        콕 집어 고른 키가 없으면 보내지 않고 멈춰요. 기다리던 반값 요청을 다시 보낼 때도 여기를 지나요.
+        콕 집어 고른 키가 없거나, 쓰던 보관함 키가 다 없어지면 보내지 않고 멈춰요. 기다리던 반값 요청을 다시 보낼 때도 여기를 지나요.
         """
         provider = str(kwargs["cfg"].get("provider") or "")
         slot = {"gemini_native": "gemini", "vertex_sa": "vertex"}.get(provider, "openai")
@@ -5599,7 +5601,7 @@ class WatcherEngine:
             job_sid = job.get("session_id")
             job_session_epoch = job.get("session_epoch")
             job_cancel_epoch = job.get("cancel_epoch")
-            self._store.wait_for_key(self._store.key_stop)
+            self._store.wait_for_key()
             store_lock = getattr(self._store, "_lock", None)
             with (store_lock if store_lock is not None else contextlib.nullcontext()):
                 cfg = self._store.get_config()

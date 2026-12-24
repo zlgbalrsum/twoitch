@@ -803,7 +803,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         store = self.server.config_store
         reuse = body.get("reuse_key") if isinstance(body.get("reuse_key"), bool) else None
         if allow_saved and not self._resolve_tts_key(body, prov, allow_saved_key=False):
-            stopped = store.wait_for_key(lambda: store.tts_key_stop(prov, reuse=reuse, base_url=base_url))
+            stopped = store.wait_for_tts_key(prov, reuse=reuse, base_url=base_url)
             if stopped:
                 raise ValueError(f"{stopped} {vault_text.WHERE_VOICE}")
         raw_key = self._resolve_tts_key(body, prov, allow_saved_key=allow_saved, base_url=base_url)
@@ -1468,9 +1468,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             self.server.engine.broadcast_state()
 
     def _require_picked_key(self, provider: str, cfg: dict[str, Any]) -> None:
-        """콕 집어 고른 키를 못 쓰면 다른 키로 묻지 않고 여기서 멈춰요."""
+        """쓰던 키나 고른 키를 못 쓰면 다른 키로 묻지 않고 여기서 멈춰요."""
         store = self.server.config_store
-        stopped = store.wait_for_key(lambda: store.key_stop(provider, cfg))
+        stopped = store.wait_for_key(provider, cfg)
         if stopped:
             raise ValueError(f"{stopped} {vault_text.WHERE_CHAT}")
 

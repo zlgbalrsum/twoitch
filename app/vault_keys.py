@@ -64,6 +64,21 @@ def clean_picks(raw: Any, own: list[str]) -> dict[str, dict[str, str]]:
     return out
 
 
+def ask_of(slot: str, url: str, choice: str, pick: dict[str, str], own: str, used: dict[str, str], tried: list[str]) -> dict[str, Any]:
+    """이음 부품의 decide 에 넘길 것. used 는 이 칸이 이 PC 에서 마지막으로 쓴 보관함 키의 번호와 이름표예요."""
+    return {
+        "pick": f"vault:{pick['id']}" if choice == "vault" else choice,
+        "company": COMPANIES[slot],
+        "kind": "service-account" if slot == "vertex" else "key",
+        "url": url,
+        "fits": lambda key: bool(url and key.get("value")),  # 주소를 모르면 어디로도 안 보내요(이음 부품은 빈 주소를 「안 가림」으로 봐요).
+        "own": own or None,
+        "used": used.get("id", ""),
+        "label": (pick or used).get("label", ""),
+        "tried": tried,
+    }
+
+
 class VaultKeys:
     def __init__(self, vault: Any) -> None:
         self._vault = vault
@@ -75,45 +90,44 @@ class VaultKeys:
     def state(self) -> str:
         return str(self._vault.state)
 
-    def _of(self, slot: str) -> list[dict[str, Any]]:
-        kind = "service-account" if slot == "vertex" else "key"
-        return [key for company in COMPANIES[slot] for key in self._vault.keys(company) if key.get("kind") == kind and key.get("value")]
+    def decide(self, ask: dict[str, Any], waited: bool, paused: bool) -> dict[str, Any]:
+        """어느 키로 보낼지. 규칙은 이음 부품의 decide 한 곳에 있어요. 보관함 키면 전에 거절된 것인지(refused)도 적어 줘요."""
+        got = key_vault.decide(self._vault.view(paused), {**ask, "refused": self._is_refused}, waited)
+        if got.get("from") == "vault":
+            got["key"]["refused"] = self._is_refused(got["key"])
+            self._remember(got["key"]["value"])  # 내준 키는 보관함에서 바로 빠져도 가려야 해요.
+        return got
 
-    def pick(self, slot: str, url: str) -> dict[str, Any] | None:
-        """그 칸의 주소로 보내도 되는 첫 키. 거절된 키는 뒤로 가고, 다 거절됐으면 첫 키를 refused 표시와 함께 줘요."""
-        fits = [key for key in self._of(slot) if self._vault.allowed(key, url)]
+    def wait(self, ask: dict[str, Any], paused: bool) -> None:
+        """보관함이 잠깐 없는 것이면 올 때까지 기다려요. 얼마나 기다릴지는 이음 부품이 정해요. 잠금을 쥔 채 부르지 않아요."""
+        self._vault.choose(paused=paused, **ask)
+
+    def offers(self, ask: dict[str, Any]) -> list[dict[str, Any]]:
+        """화면에서 고를 수 있는 키의 번호와 이름표. 그 칸의 주소로 보내도 되는 것만이에요."""
+        names: dict[str, int] = {}
+        out = []
+        for key in self._vault.view()["keys"]:
+            if key_vault.decide({"state": "on", "keys": [key]}, {**ask, "pick": f"vault:{key['id']}", "tried": []}).get("key"):
+                name = label_of(key)
+                names[name] = names.get(name, 0) + 1
+                out.append({"id": key["id"], "label": name if names[name] == 1 else f"{name} ({names[name]})"})
+        return out
+
+    def holds(self, key_id: str) -> bool:
+        return any(key["id"] == key_id for key in self._vault.view()["keys"])
+
+    def stopping(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """이 PC 에서 받기를 끄면 멈출 연결. items 는 {name, ask} 목록이에요."""
+        return key_vault.stopping(self._vault.view(), items)
+
+    def _is_refused(self, key: dict[str, Any]) -> bool:
         with self._lock:
-            for key in fits:
-                key["refused"] = key["value"] in self._refused
-        best = next((key for key in fits if not key["refused"]), fits[0] if fits else None)
-        if best is not None:
-            self._remember(best["value"])  # 내준 키는 보관함에서 바로 빠져도 가려야 해요.
-        return best
+            return key["value"] in self._refused
 
-    @staticmethod
-    def _ask(slot: str, url: str, pick: dict[str, str]) -> dict[str, Any]:
-        kind = "service-account" if slot == "vertex" else "key"
-        # 주소를 모르면 어디로도 안 보내요(이음 부품은 빈 주소를 「안 가림」으로 봐요).
-        return {"pick": f"vault:{pick['id']}", "company": COMPANIES[slot], "kind": kind, "url": url, "fits": lambda key: bool(url and key["value"]), "label": pick["label"]}
-
-    def pinned(self, slot: str, url: str, pick: dict[str, str]) -> tuple[dict[str, Any] | None, str, bool]:
-        """콕 집은 키를 (키, 못 받는 까닭, 기다리면 올 수도 있나)로. 규칙은 이음 부품의 decide 한 곳에 있어요."""
-        view = {"state": self.state, "keys": [key for c in _ALL for key in self._vault.keys(c)], "removed": self._vault.removed()}
-        ask = self._ask(slot, url, pick)
-        got = key_vault.decide(view, ask)
-        waits = bool(got.get("wait"))
-        if waits:
-            got = key_vault.decide(view, ask, waited=True)
-        key = got["key"]
-        if key is not None:
-            with self._lock:
-                key["refused"] = key["value"] in self._refused
-            self._remember(key["value"])
-        return key, got.get("stop", ""), waits
-
-    def wait(self, slot: str, url: str, pick: dict[str, str]) -> None:
-        """그 키가 올 때까지, 길어도 key_vault.WAIT 만큼 기다려요."""
-        self._vault.choose(**self._ask(slot, url, pick))
+    def refused_ids(self, last: str = "") -> list[str]:
+        """거절로 적어 둔 키들의 번호. 방금 거절된 값(last)은 맨 뒤예요. 멈춘 글이 그 이름을 말해요."""
+        keys = [key for key in self._vault.view()["keys"] if self._is_refused(key)]
+        return [key["id"] for key in sorted(keys, key=lambda key: last in (key["value"], _private_key(key["value"])))]
 
     def refuse(self, secret: str) -> None:
         values = {key["value"] for key in self._matches(secret)}

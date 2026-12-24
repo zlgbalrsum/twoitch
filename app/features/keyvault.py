@@ -3,7 +3,8 @@
 고르는 규칙은 vault_keys.py, 칸마다의 순서는 config.py 의 ConfigStore 에 있어요. 고리 이름은 features/__init__.py 에 있어요.
 key_vault: 이 PC 에서 보관함 키를 받을지. 끄면 이 PC 만 안 받고, 칸마다 골라 둔 것과 보관함의 키는 그대로예요.
 key_vault_own: 이 앱에 직접 넣은 키만 쓰기로 고른 칸. key_vault_pick: 보관함의 그 키만 쓰기로 고른 칸(번호와 이름표).
-둘 다 아닌 칸은 자동이에요. 고른 키를 못 쓰면 다른 키로 안 넘어가고 멈춰요. 글은 vault_text.py 에 있어요.
+둘 다 아닌 칸은 자동이에요. 고른 키를 못 쓰면 다른 키로 안 넘어가고 멈춰요. 자동은 보관함의 다음 키까지만 이어 가요.
+key_vault_used: 칸마다 이 PC 에서 마지막으로 쓴 보관함 키(번호와 이름표). 이것이 있는 자동 칸은 말없이 직접 넣은 키로 넘어가지 않아요. 글은 vault_text.py 에 있어요.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from typing import Any
 
 from .. import vault_keys, vault_text
 
-DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": [], "key_vault_pick": {}}
+DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": [], "key_vault_pick": {}, "key_vault_used": {}}
 
 _lock = threading.Lock()
 _store: Any = None
@@ -27,6 +28,7 @@ def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
     own = raw.get("key_vault_own")
     cfg["key_vault_own"] = [slot for slot in vault_keys.SLOTS if slot in own] if isinstance(own, list) else []
     cfg["key_vault_pick"] = vault_keys.clean_picks(raw.get("key_vault_pick"), cfg["key_vault_own"])
+    cfg["key_vault_used"] = vault_keys.clean_picks(raw.get("key_vault_used"), [])
 
 
 def start(store: Any) -> None:
@@ -56,11 +58,9 @@ def on_config(cfg: dict[str, Any]) -> None:
             _vault = None
             return
         vault = _vault = key_vault.connect("twoitch")
+        _store.attach_vault(vault)  # 붙는 사이에 나가는 요청도 규칙대로 기다리게 먼저 이어요.
+        vault.on_change(_changed)
     vault.ready(key_vault.WAIT)  # 보관함이 없으면 바로 돌아와요.
-    with _lock:
-        if _vault is vault:
-            _store.attach_vault(vault)
-            vault.on_change(_changed)
 
 
 def _changed() -> None:

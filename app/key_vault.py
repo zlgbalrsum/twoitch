@@ -80,20 +80,44 @@ def _shapes(value):
     return {v for v in out if len(v) >= 8}
 
 
-# 키를 못 받았을 때 한 번 기다리는 시간(밀리초). 제품은 이 값을 따로 적지 않고 여기서 가져가요
-WAIT = 6000
-# 멈춘 까닭: gone 지웠거나 이 제품 몫에서 뺌 · paused 이 기기에서 받기를 끔 · none 이 기기에 보관함 없음 · off 문지기 꺼짐 · locked 잠김 · unfit 이 주소로는 못 보냄 · refused 회사가 거절
-STOPS = ("gone", "paused", "none", "off", "locked", "unfit", "refused")
+# <나눠 쓰는 값> 원본은 clients/shared.json 이에요. 거기를 고치고 node sync-clients.mjs 를 돌려요
+_SHARED = json.loads("{\"wait\":6000,\"rest\":30000,\"pinnedFallbackOnServerError\":false,\"stops\":[\"gone\",\"paused\",\"none\",\"off\",\"slow\",\"locked\",\"unfit\",\"refused\",\"server\",\"needs_own\"],\"say\":{\"vault\":\"보관함의 「{label}」 키\",\"vaultPlain\":\"보관함 키\",\"own\":\"직접 넣은 키\",\"stop\":\"{name}를 쓸 수 없어서 멈췄어요. {why} 다른 키로는 넘기지 않았어요.\",\"needsOwn\":\"쓰던 {name}를 쓸 수 없고, 이어서 쓸 보관함 키도 없어서 멈췄어요. {why} 직접 넣은 키로 계속하면 요금이 그 키의 계정에 붙어요.\",\"why\":{\"gone\":\"보관함에서 지웠거나 이 앱에 주지 않게 바꿨어요.\",\"paused\":\"이 기기에서 키 보관함 받기를 꺼 뒀어요.\",\"none\":\"이 기기에는 키 보관함이 없어요.\",\"off\":\"키 보관함이 꺼져 있어요.\",\"slow\":\"키 보관함이 켜져 있는데 답이 늦어요. 잠시 뒤에 다시 해 주세요.\",\"locked\":\"키 보관함이 잠겨 있어요.\",\"unfit\":\"지금 연결의 주소로는 이 키를 보낼 수 없어요.\",\"refused\":\"AI 회사가 이 키를 거절했어요.\",\"server\":\"AI 회사 서버에 문제가 있거나 한도가 찼어요.\",\"ownGone\":\"이 앱에 직접 넣은 키가 없어요.\"},\"keepOwn\":\"직접 넣은 키로 계속\",\"again\":\"키 다시 고르기\",\"turnOff\":\"받기를 끄면 멈출 연결 {n}개\",\"turnOffNone\":\"받기를 꺼도 멈출 연결은 없어요\"}}")
+# </나눠 쓰는 값>
+# WAIT 키를 못 받았을 때 한 번 기다리는 시간(밀리초) · REST 기다려도 못 받은 뒤 이만큼은 SHORT 만 기다려요. 제품은 이 값을 따로 적지 않고 여기서 가져가요
+# STOPS 멈춘 까닭: gone 지웠거나 이 제품 몫에서 뺌 · paused 이 기기에서 받기를 끔 · none 이 기기에 보관함 없음 · off 문지기 꺼짐 · slow 문지기는 켜졌는데 답이 늦음 · locked 잠김
+#   unfit 이 주소로는 못 보냄 · refused 회사가 거절 · server 회사 서버 장애나 한도 · needs_own 보관함 키가 다 떨어져 직접 넣은 키로 넘어가야 함(까닭은 why 에)
+WAIT, REST, STOPS, SAY, SHORT = _SHARED["wait"], _SHARED["rest"], tuple(_SHARED["stops"]), _SHARED["say"], 500
+_KEYLIKE = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:sk|xai|gsk|hf|nvapi|pst|r8)[-_][A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{10,}|AQ\.[A-Za-z0-9_-]{10,}"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{8,}(?::fx)?"
+    r"|(?=[A-Za-z0-9+/=_]*[0-9])(?=[A-Za-z0-9+/=_]*[A-Za-z])[A-Za-z0-9+/=_]{20,})"
+)
 
 
-def decide(view, ask, waited=False):
-    """어느 키로 보낼지 정해요(기다리지 않아요). 콕 집은 키를 못 받으면 다른 키로 넘어가지 않고 멈춰요 — 다른 계정에서 돈이 나가요.
+def clean_label(label, values=()):
+    """이름표에 섞인 키 값과 키처럼 생긴 글을 가려요."""
+    text = str(label or "")
+    if text:
+        for v in values:
+            if isinstance(v, str) and v:
+                for x in sorted(_shapes(v), key=len, reverse=True):
+                    text = text.replace(x, "[가림]")
+    return _KEYLIKE.sub("[가림]", text)
 
-    view = {state, keys, removed, paused}
+
+def decide(view, ask, waited=False, rules=None):
+    """어느 키로 보낼지 정해요(기다리지 않아요). 다른 계정에서 돈이 나가지 않게, 콕 집은 키를 못 받으면 멈추고 「자동」은 보관함의 다음 키까지만 가요.
+
+    view = {state, slow, keys, removed, paused} — vault.view(paused) 가 줘요
     ask = {pick: "auto" | "vault:<번호>" | "own" | "off"(보관함 안 씀), company(하나 또는 여럿), url, slot, kind, fits(키) 덧붙일 조건,
-           own 직접 넣은 키, label 고를 때 적어 둔 이름표, refused 전부터 거절 표시된 번호들(또는 함수) · 자동에서 뒤로만 가요,
-           tried 이번 요청에서 이미 거절된 번호들(직접 넣은 키는 "own")}
-    → {key, from: "vault" | "own"} · {key: None, from: ""} 쓸 키가 없음 · {key: None, from: "", stop, label} 멈춤 · {wait: True} 한 번 기다린 뒤 waited 로 다시 불러요
+           own 직접 넣은 키, label 적어 둔 이름표(콕 집은 키 또는 used 의 것),
+           used 이 연결이 이 기기에서 마지막으로 쓴 보관함 키 번호. from 이 "vault" 일 때마다 적고, 사람이 고름을 바꾸면 비워요. 다른 기기로 보내지 않아요 ·
+           비었으면 보관함을 쓴 적 없는 연결이라 직접 넣은 키를 그대로 써요,
+           refused 전부터 거절 표시된 번호들(또는 함수) · 자동에서 뒤로만 가요, tried 이번 요청에서 이미 거절된 번호들(직접 넣은 키는 "own"),
+           failed 거절 말고 다른 까닭으로 못 받은 답(500 · 429 같은 번호나 "network") · 대체 연결로 가도 되는지 물을 때만 줘요}
+    → {key, from: "vault" | "own"} · {key: None, from: ""} 쓸 키가 없음 · {key: None, from: "", stop, label} 멈춤(needs_own 이면 why 도)
+      · {wait: True} 한 번 기다린 뒤 waited 로 다시 불러요 · failed 를 줬으면 {next: True} 제품의 대체 연결 차례로 가도 됨
+    멈춤이면 대체 연결로도 안 가요. rules 는 시험에서만 바꿔 줘요
     """
     pick = ask.get("pick") or "auto"
     pin = pick[6:] if isinstance(pick, str) and pick.startswith("vault:") else ""
@@ -102,12 +126,15 @@ def decide(view, ask, waited=False):
     state, keys, removed, paused = view["state"], view.get("keys") or [], view.get("removed") or [], view.get("paused")
     tried, own, company = list(ask.get("tried") or []), ask.get("own"), ask.get("company") or ()
     companies = (company,) if isinstance(company, str) else company
+    used = (ask.get("used") or "") if pick == "auto" else ""
+    away = state if state in ("none", "locked") else "slow" if view.get("slow") or state == "starting" else "off"
 
     def at(key_id):
         return next((k for k in keys if k["id"] == key_id), None)
 
     def stop(why, key=None):
-        return {"key": None, "from": "", "stop": why, "label": (key and (key.get("label") or key.get("name"))) or ask.get("label") or ""}
+        label = (key and (key.get("label") or key.get("name"))) or ask.get("label")
+        return {"key": None, "from": "", "stop": why, "label": clean_label(label, [own, *(k.get("value") for k in keys)])}
 
     def fits(k):
         return (
@@ -117,6 +144,12 @@ def decide(view, ask, waited=False):
             and (not ask.get("fits") or bool(ask["fits"](k)))
         )
 
+    if ask.get("failed"):
+        if str(ask["failed"]) == "401":
+            raise ValueError("거절된 키는 tried 로 넘겨요")
+        if (pin or pick == "own") and not (_SHARED if rules is None else rules)["pinnedFallbackOnServerError"]:
+            return stop("server", at(pin))
+        return {"next": True}
     if pin:
         key = at(pin)
         if tried:
@@ -127,23 +160,58 @@ def decide(view, ask, waited=False):
             return {"key": dict(key), "from": "vault"} if fits(key) else stop("unfit", key)
         if state == "on" or pin in removed:
             return stop("gone")
-        if state == "none":
-            return stop("none")
-        return stop("locked" if state == "locked" else "off") if waited else {"wait": True}
-    if pick == "auto" and not paused:
+        return stop(away) if waited or state == "none" else {"wait": True}
+    if pick == "auto" and "own" not in tried:
         refused, slot = ask.get("refused") or (), ask.get("slot")
         bad = refused if callable(refused) else lambda k: k["id"] in refused
-        rest = [] if "own" in tried else [k for k in keys if k["id"] not in tried and (slot is None or str(k.get("slot")) == str(slot)) and fits(k)]
+        rest = [] if paused else [k for k in keys if k["id"] not in tried and (slot is None or str(k.get("slot")) == str(slot)) and fits(k)]
         key = next((k for k in rest if not bad(k)), rest[0] if rest else None)
         if key:
             return {"key": dict(key), "from": "vault"}
-        if not tried and state == "starting" and not waited:
+        if tried:
+            lost = "refused"
+        elif not used:
+            lost = ""
+        elif paused:
+            lost = "paused"
+        elif at(used):
+            lost = "unfit"
+        else:
+            lost = "gone" if state == "on" or used in removed else away
+        if not paused and not waited and (lost in ("off", "slow", "locked") if lost else state == "starting"):
             return {"wait": True}
+        if lost:  # 여기서 직접 넣은 키로 가면 다른 계정에서 돈이 나가요
+            got = stop(lost, (at(tried[-1]) if tried else None) or at(used))
+            return {**got, "stop": "needs_own", "why": lost} if own else got
     if tried:
-        return stop("refused", at(tried[-1]))  # 보관함 키가 다 거절돼도 직접 넣은 키로는 안 넘어가요
+        return stop("refused", at(tried[-1]))
     if pick == "own" and not own:
         return stop("gone")
     return {"key": own, "from": "own"} if own else {"key": None, "from": ""}
+
+
+def stop_say(got, where="", own=False):
+    """멈춤을 화면 글로 → {text, keep}. where 는 「어디서 다시 고르는지」 한 문장(제품이 줘요), own 은 직접 넣은 키를 콕 집은 연결인지.
+
+    keep 이 있으면 그 글로 단추 하나 — 누르면 고름이 own 이 돼요.
+    """
+    needs = got["stop"] == "needs_own"
+    why = got["why"] if needs else got["stop"]
+    name = SAY["own"] if own else SAY["vault"].replace("{label}", got["label"]) if got["label"] else SAY["vaultPlain"]
+    parts = {"name": name, "why": SAY["why"]["ownGone" if own and why == "gone" else why]}
+    text = re.sub(r"\{(\w+)\}", lambda m: parts[m[1]], SAY["needsOwn" if needs else "stop"])
+    return {"text": " ".join(x for x in (text, where) if x), "keep": SAY["keepOwn"] if needs else ""}
+
+
+def stopping(view, items):
+    """받기를 끄면 멈출 연결만 골라요(끄기 전에 창에 보여 줄 것). items = [{name, ask}] → {title, names, list: [{…그것, stop, why, label}]}"""
+    out = []
+    for x in items:
+        got = decide({**view, "paused": True}, {**x["ask"], "tried": [], "failed": None}, True)
+        if got.get("stop") and got["stop"] != "gone":
+            out.append({**x, **got})
+    title = SAY["turnOff"].replace("{n}", str(len(out))) if out else SAY["turnOffNone"]
+    return {"title": title, "names": [x["name"] for x in out], "list": out}
 
 
 class _Locked(OSError):
@@ -253,6 +321,7 @@ class Vault:
         self.state = "starting"
         self._keys, self._removed, self._known, self._subs = [], [], set(), []
         self._first, self._stop, self._lock = threading.Event(), threading.Event(), threading.Lock()
+        self._slow, self._missed, self._seen = False, None, ""
         self._kick = threading.Event()  # 키를 기다리는 요청이 있으면 다음 차례를 안 기다리고 붙어 봐요
         threading.Thread(target=self._run, name="key-vault", daemon=True).start()
 
@@ -263,16 +332,37 @@ class Vault:
             except Exception:  # 제품 쪽 잘못은 제품이 봐요
                 pass
 
+    def _mark(self):
+        """문지기가 켜질 때마다 새로 적는 파일의 표시."""
+        try:
+            s = os.stat(os.path.join(self.home, "link.json"))
+            return f"{s.st_mtime_ns}:{s.st_size}"
+        except OSError:
+            return ""
+
+    def _rest(self, seconds):
+        """다음 차례까지 쉬어요. 기다리는 요청이 있거나 문지기가 다시 켜지면 바로 True."""
+        until = time.monotonic() + seconds
+        while (left := until - time.monotonic()) > 0:
+            if self._kick.wait(min(1, left)):
+                self._kick.clear()
+                return True
+            now = self._mark()
+            if now and now != self._seen:
+                return True
+        return False
+
     def _pull(self, line):
         m = line.call({"op": "get"})
         if not m.get("ok"):
             raise (_Locked if m.get("error") == "locked" else OSError)(m.get("error"))
-        keys = [k for k in m.get("keys", []) if not self.companies or k["company"] in self.companies]
+        keys = [{**k, "label": clean_label(k.get("label"), [k["value"]])} for k in m.get("keys", []) if not self.companies or k["company"] in self.companies]
         with self._lock:
             if self._stop.is_set():
                 return
             fresh = self.state != "on" or keys != self._keys or m.get("removed", []) != self._removed
             self._keys, self._removed, self.state = keys, m.get("removed", []), "on"
+            self._slow, self._missed = False, None
             for k in keys:
                 self._known |= _shapes(k["value"])
         self._first.set()
@@ -282,9 +372,12 @@ class Vault:
     def _run(self):
         tries = 0
         while not self._stop.is_set():
-            line, locked = None, False
+            line, locked, late, now = None, False, False, self._mark()
+            if now != self._seen:
+                self._seen, self._missed = now, None
             try:
                 line = _Line(self.product, self.home, self._stop)
+                self._slow = True  # 붙었으니 꺼진 것은 아니에요. 키가 올 때까지는 느린 것이에요
                 line.call({"op": "watch"})  # 지켜보기를 먼저 걸어야 받는 순간에 바뀐 키도 안 놓쳐요
                 self._pull(line)
                 tries = 0
@@ -296,26 +389,36 @@ class Vault:
                         self._pull(line)
             except _Locked:
                 locked = True
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                pass
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                late = line is None and str(e) == "timeout"
             finally:
                 if line:
                     line.f.close()
             if self._stop.is_set():
                 return
+            self._slow = late
             was, self.state = self.state, "locked" if locked else "off" if os.path.isdir(self.home) else "none"
             self._first.set()
             if was != self.state:
                 self._tell()  # 받아 둔 키는 끌 때까지 메모리로 계속 써요
-            if self._kick.wait(30 if self.state == "none" else (2, 5, 30)[min(tries, 2)]):
-                self._kick.clear()
+            if self._rest(30 if self.state == "none" else (2, 5, 30)[min(tries, 2)]):
                 tries = -1
             tries += 1
 
     def ready(self, ms):
         self._first.wait(ms / 1000)
 
+    def view(self, paused=False):
+        """decide 에 그대로 넘길 보기. paused 는 이 기기에서 받기를 껐나(값 또는 함수)."""
+        off = self._stop.is_set() or bool(paused() if callable(paused) else paused)
+        with self._lock:
+            return {"state": self.state, "slow": self._slow, "keys": [dict(k) for k in self._keys], "removed": list(self._removed), "paused": off}
+
     def keys(self, company, slot=None):
+        """화면 목록과 가림에만 써요. 여기서 하나를 골라 보내지 않아요 — 콕 집은 고름도, 직접 넣은 키로 넘어가기 전에 멈추는 것도 안 먹어요.
+
+        보낼 키는 choose 가, 기다리지 않을 때는 decide(vault.view(…), …) 가 정해요.
+        """
         with self._lock:
             return [dict(k) for k in self._keys if k["company"] == company and (slot is None or str(k.get("slot")) == str(slot))]
 
@@ -326,23 +429,23 @@ class Vault:
     def choose(self, paused=False, **ask):
         """이 요청을 보낼 키. ask 는 decide 와 같고 paused 는 이 기기에서 받기를 껐나(값 또는 함수)예요.
 
-        요청이 나가기 전에만 불러요. 기다려야 하면 WAIT 만큼 한 번만 기다려요(부른 실이 멈춰요).
+        요청이 나가기 전에만 불러요. 기다려야 하면 WAIT 만큼 한 번만 기다리고(부른 실이 멈춰요), 못 받은 뒤 REST 동안은 SHORT 만 기다려요.
         """
 
         def look(waited=False):
-            off = self._stop.is_set() or bool(paused() if callable(paused) else paused)
-            with self._lock:
-                view = {"state": self.state, "keys": list(self._keys), "removed": list(self._removed), "paused": off}
-            return decide(view, ask, waited)
+            return decide(self.view(paused), ask, waited)
 
-        got, until, poke = look(), time.monotonic() + WAIT / 1000, 0
+        got, poke, now, missed = look(), 0, time.monotonic(), self._missed
         if got.get("wait"):
+            until = now + (SHORT if missed is not None and now - missed < REST / 1000 else WAIT) / 1000
             while time.monotonic() < until and look().get("wait"):
                 if time.monotonic() >= poke:
                     if self.state != "starting":
                         self._kick.set()
                     poke = time.monotonic() + 1
                 self._stop.wait(0.05)
+            if time.monotonic() >= until:
+                self._missed = time.monotonic()
             got = look(True)
         return {**got, "label": self.mask(got["label"])} if got.get("stop") else got
 
