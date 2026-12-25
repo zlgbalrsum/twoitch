@@ -157,13 +157,17 @@ def _close_release(ptr: int | None) -> None:
     if not ptr:
         return
     try:
-        closable = _query(ptr, _IID_CLOSABLE)
-        if closable:
-            _method(closable, 6)()
-            _release(closable)
-    except WgcError:
-        pass
-    _release(ptr)
+        try:
+            closable = _query(ptr, _IID_CLOSABLE)
+            if closable:
+                try:
+                    _method(closable, 6)()
+                finally:
+                    _release(closable)
+        except WgcError:
+            pass
+    finally:
+        _release(ptr)
 
 
 def _put_bool(ptr: int, iid: _GUID, value: bool) -> bool:
@@ -416,17 +420,25 @@ class _Device:
         try:
             guard = _query(self.context, _IID_MULTITHREAD)
             if guard:  # 윈도우도 이 장치로 그림을 옮깁니다.
-                _method(guard, 5, wintypes.BOOL, restype=wintypes.BOOL)(1)
-                _release(guard)
+                try:
+                    _method(guard, 5, wintypes.BOOL, restype=wintypes.BOOL)(1)
+                finally:
+                    _release(guard)
             dxgi = _query(self.device, _IID_DXGI_DEVICE)
+            if not dxgi:
+                raise WgcError("IDXGIDevice", _E_NOINTERFACE)
             out = ctypes.c_void_p()
             try:
                 hr = api.d3d11.CreateDirect3D11DeviceFromDXGIDevice(dxgi, ctypes.byref(out))
             finally:
                 _release(dxgi)
             _check("CreateDirect3D11DeviceFromDXGIDevice", hr)
-            self.winrt = _query(int(out.value or 0), _IID_D3D_DEVICE)
-            _release(out.value)
+            try:
+                self.winrt = _query(int(out.value or 0), _IID_D3D_DEVICE)
+            finally:
+                _release(out.value)
+            if not self.winrt:
+                raise WgcError("IDirect3DDevice", _E_NOINTERFACE)
         except Exception:
             self.close()
             raise
@@ -559,8 +571,10 @@ class _Session:
         self.border_off = _put_bool(self._session, _IID_SESSION3, False)
         pace = _query(self._session, _IID_SESSION5)
         if pace:
-            _method(pace, 7, ctypes.c_int64)(int(_TICK_SEC * 10_000_000))
-            _release(pace)
+            try:
+                _method(pace, 7, ctypes.c_int64)(int(_TICK_SEC * 10_000_000))
+            finally:
+                _release(pace)
         _check("StartCapture", _method(self._session, 6)())
 
     @property
@@ -600,9 +614,8 @@ class _Session:
         return fresh
 
     def drop_frame(self) -> None:
-        _close_release(self._frame)
-        self._frame = 0
-        self._cache = None
+        frame, self._frame, self._cache = self._frame, 0, None
+        _close_release(frame)
 
     def wait(self, seconds: float) -> bool:
         until = time.monotonic() + seconds
@@ -676,23 +689,28 @@ class _Session:
         창이 막 닫힌 순간에 닫으면 윈도우 안에서 영영 멈추는 일이 있습니다(2026-12-24 재현 · 부르는 차례와 무관).
         그래서 닫는 일은 따로 도는 스레드에 맡기고, 닫힌 창이면 윈도우가 뒷정리를 마칠 때까지 조금 기다렸다 닫습니다.
         """
-        self.drop_frame()
-        parts, self._session, self._pool, self._item = (self._pool, self._session, self._item), 0, 0, 0
-        if not any(parts):
-            return
-        gone = not self._api.user32.IsWindow(self.hwnd)
+        try:
+            self.drop_frame()
+        finally:
+            parts, self._session, self._pool, self._item = (self._pool, self._session, self._item), 0, 0, 0
+            if any(parts):
+                gone = not self._api.user32.IsWindow(self.hwnd)
 
-        def finish() -> None:
-            if gone:
-                time.sleep(DEAD_WINDOW_WAIT_SEC)
-            _close_release(parts[0])
-            _close_release(parts[1])
-            _release(parts[2])
+                def finish() -> None:
+                    if gone:
+                        time.sleep(DEAD_WINDOW_WAIT_SEC)
+                    try:
+                        _close_release(parts[0])
+                    finally:
+                        try:
+                            _close_release(parts[1])
+                        finally:
+                            _release(parts[2])
 
-        closer = threading.Thread(target=finish, name="wgc-close", daemon=True)
-        closer.start()
-        if not gone:
-            closer.join(CLOSE_WAIT_SEC)
+                closer = threading.Thread(target=finish, name="wgc-close", daemon=True)
+                closer.start()
+                if not gone:
+                    closer.join(CLOSE_WAIT_SEC)
 
 
 # ---- 일꾼 스레드 ----------------------------------------------------------------
@@ -700,31 +718,38 @@ class _Session:
 
 class _Worker:
     def __init__(self) -> None:
-        self._jobs: queue.Queue[tuple[Callable[[], Any], dict[str, Any], threading.Event]] = queue.Queue()
+        self._jobs: queue.Queue[tuple[Callable[[], Any] | None, dict[str, Any], threading.Event | None]] = queue.Queue()
+        self._lock = threading.Lock()
         self._api: _Api | None = None
         self._device: _Device | None = None
         self._sessions: dict[int, _Session] = {}
         self._failed: dict[int, float] = {}
         self._busy_since = 0.0
         self._retired = False
+        self._closed = False
         self.reason = ""
         self.last_error = ""
         self.thread = threading.Thread(target=self._loop, name="wgc-capture", daemon=True)
         self.thread.start()
 
-    def call(self, job: Callable[[], Any], timeout: float = CALL_TIMEOUT_SEC, must: bool = False) -> Any:
+    def call(self, job: Callable[[], Any], timeout: float | None = None, must: bool = False) -> Any:
         """일꾼에게 시키고 기다립니다. 제때 못 끝내면 None 이고, 일꾼이 풀릴 때까지 새 일을 쌓지 않습니다.
 
         must 인 일(닫기)은 기다리다 지쳐도 버리지 않고, 일꾼이 풀리면 꼭 합니다.
         """
-        if not must and (self.stuck() or self._jobs.qsize() >= _MAX_WAITING):
-            return None
+        wait = CALL_TIMEOUT_SEC if timeout is None else timeout
         box: dict[str, Any] = {}
         done = threading.Event()
-        self._jobs.put((job, box, done))
-        if not done.wait(timeout):
+        with self._lock:
+            if self._retired or self._closed:
+                return None
+            if not must and (self.stuck() or self._jobs.qsize() >= _MAX_WAITING):
+                return None
+            self._jobs.put((job, box, done))
+        if not done.wait(wait):
             box["skip"] = not must
-            self.last_error = "윈도우가 제때 대답하지 않았어요"
+            if wait > 0:
+                self.last_error = "윈도우가 제때 대답하지 않았어요"
             return None
         return box.get("result")
 
@@ -734,38 +759,61 @@ class _Worker:
 
     def retire(self) -> None:
         """멈춘 일꾼을 버립니다. 나중에라도 풀리면 쥔 것을 닫고 끝납니다."""
-        self._retired = True
-        self._jobs.put((lambda: None, {}, threading.Event()))
+        with self._lock:
+            if self._retired:
+                return
+            self._retired = True
+            self._wake_pending()
+            self._jobs.put((None, {}, None))
+
+    def _wake_pending(self) -> None:
+        while True:
+            try:
+                _job, _box, done = self._jobs.get_nowait()
+            except queue.Empty:
+                return
+            if done is not None:
+                done.set()
 
     def _loop(self) -> None:
-        self._busy_since = time.monotonic()
         try:
-            self._api = _Api()
-        except Exception as exc:
-            self.reason = str(exc)
-        self._busy_since = 0.0
-        ticked = time.monotonic()
-        while not self._retired:
-            try:
-                job, box, done = self._jobs.get(timeout=_TICK_SEC if self._sessions else None)
-            except queue.Empty:
-                job, box, done = None, {}, None
             self._busy_since = time.monotonic()
             try:
-                if job is not None and not box.get("skip"):
-                    box["result"] = job()
+                self._api = _Api()
             except Exception as exc:
-                self.last_error = str(exc)
-                self._try_drop_all()  # 그래픽 장치가 사라졌을 수도 있으니 통째로 새로 엽니다.
-            finally:
-                if done is not None:
-                    done.set()
-            # 부르는 쪽이 쉬지 않아도 밀린 장 비우기와 안 쓰는 세션 닫기는 제때 합니다.
-            if not self._retired and time.monotonic() - ticked >= _TICK_SEC:
-                self._tick()
-                ticked = time.monotonic()
+                self.reason = str(exc)
             self._busy_since = 0.0
-        self._try_drop_all()
+            ticked = time.monotonic()
+            while not self._retired:
+                try:
+                    job, box, done = self._jobs.get(timeout=_TICK_SEC if self._sessions else None)
+                except queue.Empty:
+                    job, box, done = None, {}, None
+                self._busy_since = time.monotonic()
+                try:
+                    if not self._retired and job is not None and not box.get("skip"):
+                        box["result"] = job()
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    self._try_drop_all()  # 그래픽 장치가 사라졌을 수도 있으니 통째로 새로 엽니다.
+                finally:
+                    if done is not None:
+                        done.set()
+                # 부르는 쪽이 쉬지 않아도 밀린 장 비우기와 안 쓰는 세션 닫기는 제때 합니다.
+                if not self._retired and time.monotonic() - ticked >= _TICK_SEC:
+                    try:
+                        self._tick()
+                    except Exception as exc:
+                        self.last_error = str(exc)
+                        self._try_drop_all()
+                    ticked = time.monotonic()
+                self._busy_since = 0.0
+        finally:
+            with self._lock:
+                self._closed = True
+                self._wake_pending()
+            self._try_drop_all()
+            self._busy_since = 0.0
 
     def _try_drop_all(self) -> None:
         try:
@@ -788,11 +836,15 @@ class _Worker:
 
     def drop(self, hwnd: int, reopen: bool = False) -> None:
         """세션을 닫습니다. 곧바로 다시 열 때는(reopen) 새로 만드는 데 오래 걸리는 그래픽 장치를 쥐고 있습니다."""
+        if threading.current_thread() is not self.thread:
+            raise RuntimeError("다른 일꾼 스레드에서 세션을 닫을 수 없어요")
         session = self._sessions.pop(hwnd, None)
-        if session is not None:
-            session.close()
-        if not reopen:
-            self._drop_idle_device()
+        try:
+            if session is not None:
+                session.close()
+        finally:
+            if not reopen:
+                self._drop_idle_device()
 
     def _drop_idle_device(self) -> None:
         if not self._sessions and self._device is not None:
@@ -800,9 +852,22 @@ class _Worker:
             device.close()
 
     def drop_all(self) -> None:
-        for hwnd in list(self._sessions):
-            self.drop(hwnd)
-        self._failed.clear()
+        if threading.current_thread() is not self.thread:
+            raise RuntimeError("다른 일꾼 스레드에서 세션을 닫을 수 없어요")
+        first_err: Exception | None = None
+        try:
+            for hwnd in list(self._sessions):
+                try:
+                    self.drop(hwnd, reopen=True)
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    if first_err is None:
+                        first_err = exc
+        finally:
+            self._failed.clear()
+            self._drop_idle_device()
+        if first_err is not None:
+            raise first_err
 
     def shoot(self, hwnd: int, limit: int) -> Any:
         api = self._api
@@ -884,12 +949,20 @@ def _get_worker() -> _Worker:
         if _worker is None:
             _worker = _Worker()
             atexit.register(close)
+        elif _worker._closed or _worker._retired or not _worker.thread.is_alive():
+            old = _worker
+            _worker = _Worker()
+            old.retire()
+            if old.thread.is_alive():
+                _stuck_workers[:] = [w for w in _stuck_workers if w.thread.is_alive()]
+                _stuck_workers.append(old)
         elif _worker.stuck(GIVE_UP_SEC):
             _stuck_workers[:] = [old for old in _stuck_workers if old.thread.is_alive()]
             if len(_stuck_workers) < MAX_STUCK_WORKERS:
-                _worker.retire()
-                _stuck_workers.append(_worker)
+                old = _worker
                 _worker = _Worker()
+                _stuck_workers.append(old)
+                old.retire()
         return _worker
 
 
@@ -923,7 +996,7 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
         h_int = int(hwnd)
         worker = _get_worker()
         limit = max(64, int(max_width or 1280))
-        shot = worker.call(lambda: worker.shoot(h_int, limit))
+        shot = worker.call(lambda w=worker, h=h_int, lim=limit: w.shoot(h, lim))
         if shot is None:
             return None
         img, rect, client = shot
@@ -957,9 +1030,19 @@ def capture_client_rgb(hwnd: int, max_width: int = 960) -> Image.Image | None:
 
 def close(hwnd: int | None = None) -> None:
     """찍기를 멈춥니다. 창 번호를 주면 그 창만, 안 주면 모두 닫습니다. 여러 번 불러도 됩니다."""
+    target = None if hwnd is None else int(hwnd)
+    deadline = time.monotonic() + CALL_TIMEOUT_SEC * 2
+    seen: list[_Worker] = []
     worker = _worker
-    while worker is not None:
-        worker.call(worker.drop_all if hwnd is None else lambda: worker.drop(int(hwnd)), must=True)
-        if worker is _worker:
+    while worker is not None and all(worker is not prev for prev in seen):
+        seen.append(worker)
+        remaining = deadline - time.monotonic()
+        job = worker.drop_all if target is None else (lambda w=worker, h=target: w.drop(h))
+        if remaining <= 0:
+            worker.call(job, timeout=0, must=True)
             return
-        worker = _worker  # 기다리는 사이에 일꾼이 바뀌었으면 새 일꾼의 것도 닫습니다.
+        worker.call(job, timeout=min(CALL_TIMEOUT_SEC, remaining), must=True)
+        latest = _worker
+        if worker is latest:
+            return
+        worker = latest  # 기다리는 사이에 일꾼이 바뀌었으면 새 일꾼의 것도 닫습니다.

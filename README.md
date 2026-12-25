@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.0-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.1-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
 <img src="https://img.shields.io/badge/Python-3.11%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.11+">
 </p>
@@ -383,6 +383,19 @@ AI 서비스에 이미 보낸 화면과 대화는 이 PC에서 지울 수 없습
 
 ## 04 바뀐 점
 
+### v3.9.1 변경 사항
+
+v3.9.0을 쓰시던 분은 패키지를 다시 설치하지 않고 바로 덮어쓰셔도 됩니다(v3.8.4 이하에서 올리실 때는 처음 한 번 `install-deps.bat`을 눌러 주세요). 설정 · 키 · 대화 · 스티커는 그대로 이어집니다.
+
+- **창만 찍기(WGC) 안정화**: 화면 찍기를 멈추거나 드라이버 지연으로 촬영 일꾼이 바뀔 때, 옛 일꾼이 새 일꾼의 그래픽 장치를 동시에 건드려 충돌할 수 있던 문제를 고쳤습니다.
+- **촬영 복구 및 지연 해소**: 촬영 일꾼이 은퇴하거나 예기치 않게 멈춘 뒤 3초씩 헛기다림하던 문제를 없애고, 다음 촬영 때 새 일꾼으로 바로 복구되도록 했습니다.
+- **그래픽 장치 정리 보강**: 창만 찍기 초기화나 세션 종료 중 오류가 나더라도 그래픽 장치 참조가 남지 않고 끝까지 정리되도록 보강했습니다.
+- **장문 캐시 비용 어림값**: 긴 대화 구간의 캐시 쓰기 단가가 따로 적힌 모델에서 어림 요금이 실제 단가에 맞게 계산되도록 바로잡았습니다.
+
+<details>
+<summary><b>이전 판 — v3.9.0부터 v3.1.2까지</b></summary>
+<br>
+
 ### v3.9.0 변경 사항
 
 **먼저 하실 일**: Python 3.11 이상이 필요하고 패키지 판이 올라갔습니다. 처음 한 번 `install-deps.bat`을 다시 눌러 주세요. 설정 · 키 · 대화 · 스티커는 그대로 이어집니다.
@@ -406,10 +419,6 @@ AI 서비스에 이미 보낸 화면과 대화는 이 PC에서 지울 수 없습
 - **문제 기록**: `문제-기록-만들기.bat`이 도움받을 때 보여 줄 파일을 만듭니다. 키와 대사는 넣지 않습니다.
 
 쓰는 방법은 위 [소개 · 기능](#01-소개--기능)의 `v3.9.0의 새 기능 열 가지`에 있습니다.
-
-<details>
-<summary><b>이전 판 — v3.8.4부터 v3.1.2까지</b></summary>
-<br>
 
 ### v3.8.4 변경 사항
 
