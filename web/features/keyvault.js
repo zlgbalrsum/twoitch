@@ -118,6 +118,7 @@
   }
 
   // 직접 넣은 키를 쓰던 칸에 보관함 키가 생기면 한 번 물어봐요. 답은 이 PC 의 설정에 남고, 답하기 전에는 직접 넣은 키 그대로예요.
+  // 그 키를 지우거나 주소를 바꿔 못 보내게 되면 멈춘 채 다시 물어봐요. 언제 물을지는 서버(ConfigStore)가 정해요.
   const moveWindow = question("keyVaultMove", () => answer("own", `${kind}_kept`), () => answer("auto", "ask_gone"));
   let kind = "ask"; // ask 는 직접 넣은 키를 쓰던 칸, need 는 지금 주소로 보낼 직접 넣은 키가 없는 칸이에요. 글이 달라서 따로 물어봐요.
   let asked = "";
@@ -128,7 +129,10 @@
     const wanted = info.ask.filter((row) => row.own === own);
     const rows = wanted.map((row) => say("ask_row", row.label).replace("{name}", () => row.name));
     const now = JSON.stringify(rows);
-    if (!rows.length) moveWindow.node.hidden = true; // 다른 창에서 이미 답했어요.
+    if (!rows.length) {
+      moveWindow.node.hidden = true; // 다른 창에서 이미 답했어요.
+      asked = ""; // 답한 다음 키가 또 없어지면 같은 글이라도 다시 물어봐요.
+    }
     if (!rows.length || answering || now === asked || document.querySelector(".modal-backdrop:not([hidden])")) return;
     asked = now;
     kind = own ? "ask" : "need";
@@ -143,6 +147,7 @@
     const wanted = Object.fromEntries(shown.map((slot) => [slot, way]));
     await TW.patchConfig({ key_vault_choose: wanted }, say(said)); // 저장하지 못하면 다음에 켤 때 다시 물어요.
     answering = false;
+    if (!info.ask.some((row) => shown.includes(row.slot))) askMove(); // 저장하는 사이에 물을 칸이 더 생겼으면 이어서 물어봐요.
   }
 
   function aboutText() {
@@ -224,17 +229,6 @@
     draw();
   }
 
-  // 직접 넣은 키를 지워서 자동으로 돌아간 때. 앞으로 어느 키로 나가는지 그 자리에서 알려요.
-  function tellBackToVault(was) {
-    if (!was) return;
-    for (const slot of SLOTS) {
-      const [old, now] = [was.slots[slot], info.slots[slot]];
-      if (old && now && old.pin === "own" && old.has_own && !now.has_own && !now.pin && now.used && now.via === slot) {
-        TW.toast(say("back_to_vault", now.label), "info");
-      }
-    }
-  }
-
   async function receive(on) {
     toggle.disabled = true;
     await TW.patchConfig({ key_vault: on }, say(on ? "toggled_on" : "toggled_off"));
@@ -250,10 +244,8 @@
   TW.onState((data) => {
     const next = data.features && data.features.keyvault;
     if (!next) return;
-    const was = info;
     info = next;
     draw();
     askMove();
-    tellBackToVault(was);
   });
 })();

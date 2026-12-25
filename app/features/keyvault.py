@@ -6,7 +6,8 @@ key_vault_own: 이 앱에 직접 넣은 키만 쓰기로 고른 칸. key_vault_p
 둘 다 아닌 칸은 자동이에요. 고른 키를 못 쓰면 다른 키로 안 넘어가고 멈춰요. 자동은 보관함의 다음 키까지만 이어 가요.
 key_vault_used: 칸마다 이 PC 에서 마지막으로 쓴 보관함 키(번호와 이름표). 아직 안 보냈어도 화면에 쓰는 키로 보이면 적어요. 이것이 있는 자동 칸은 말없이 직접 넣은 키로 넘어가지 않아요. 글은 vault_text.py 에 있어요.
 key_vault_ok: 직접 넣은 키가 있어도 보관함 키를 써도 된다고 답한 칸. 아직 답이 없는 칸은 직접 넣은 키를 그대로 쓰고, 보관함에 맞는 키가 생기면 화면이 한 번 물어봐요.
-key_vault_wait: 답하기 전에 직접 넣은 키를 지운 칸. 보관함 키가 있어도 말없이 쓰지 않고 물어봐요. 답하면 비워요.
+key_vault_wait: 답하기 전에 직접 넣은 키가 없어진 칸. 보관함 키가 있어도 말없이 쓰지 않고 물어봐요. 답하면 비워요.
+key_vault_no: 직접 넣은 키를 고른 칸 가운데, 보낼 키가 없을 때 물었더니 「쓰지 않기」라고 답한 칸. 키가 다시 생기면 비우고, 또 없어지면 다시 물어봐요.
 화면은 key_vault_choose({칸: "auto" | "own" | "vault:<번호>"})로 고른 칸만 보내요. 저장하는 칸이 아니라 부탁이에요.
 """
 
@@ -18,7 +19,7 @@ from typing import Any
 
 from .. import vault_keys, vault_text
 
-DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": [], "key_vault_pick": {}, "key_vault_used": {}, "key_vault_ok": [], "key_vault_wait": []}
+DEFAULTS: dict[str, Any] = {"key_vault": True, "key_vault_own": [], "key_vault_pick": {}, "key_vault_used": {}, "key_vault_ok": [], "key_vault_wait": [], "key_vault_no": []}
 
 _lock = threading.Lock()
 _store: Any = None
@@ -38,6 +39,8 @@ def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
     wait = raw.get("key_vault_wait")
     done = {*cfg["key_vault_ok"], *cfg["key_vault_own"], *cfg["key_vault_pick"]}
     cfg["key_vault_wait"] = [slot for slot in vault_keys.SLOTS if slot in wait and slot not in done] if isinstance(wait, list) else []
+    no = raw.get("key_vault_no")
+    cfg["key_vault_no"] = [slot for slot in cfg["key_vault_own"] if slot in no] if isinstance(no, list) else []
 
 
 def start(store: Any) -> None:

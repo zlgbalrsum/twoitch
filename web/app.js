@@ -2546,7 +2546,7 @@
       }
       clearPreviewImage(
         el.chkPreview.checked
-          ? "보기를 시작하면 화면 미리보기가 표시됩니다."
+          ? "보기를 시작하면 화면 미리보기가 보여요."
           : "미리보기 표시가 꺼져 있습니다."
       );
       return;

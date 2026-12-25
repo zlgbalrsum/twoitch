@@ -26,7 +26,7 @@
   const movingField = make("div", { class: "field", hidden: "" },
     make("label", { class: "field-label", for: "movingSec" }, "계속 움직이는 화면 (달리기 · 영상)"),
     moving,
-    make("p", { class: "hint", id: "movingHint" }, "멈추지 않는 화면을 얼마나 자주 저절로 AI 에 보낼지예요. 보낼 때마다 그림 한 장 값이 나가요. 그사이 말을 듣고 싶으면 「지금 보기」를 눌러 주세요."),
+    make("p", { class: "hint", id: "movingHint" }, "멈추지 않는 화면을 얼마나 자주 저절로 AI 에 보낼지예요. 보내게 고르면 장면이 바뀐 뒤의 반응도 빨라지고, 보내는 횟수와 요금이 늘어요. 저절로 보내지 않아도 「지금 보기」를 누르면 그때 봐요."),
   );
   slot.append(field, movingField);
 

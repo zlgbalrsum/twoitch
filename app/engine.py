@@ -5245,10 +5245,14 @@ class WatcherEngine:
                 self._emit_repeating_notice(f"보는 중 오류가 발생했어요: {exc}", "error")
 
     def _poll_wait(self, now: float) -> float:
-        """다음에 살필 때까지 기다릴 초. 새 장면이 멈추면 바로 보낼 수 있을 때만 잠깐 자주 살펴요."""
+        """다음에 살필 때까지 기다릴 초. 새 장면이 멈추면 바로 보낼 수 있을 때만 잠깐 자주 살펴요.
+
+        자주 살피면 짧게 멈춘 장면까지 보내서 요금이 늘어요. 그래서 움직이는 화면도 보내기로 고른 때(moving_sec)만이에요.
+        """
         with self._lock:
             waiting = (
                 self._running
+                and int(self._store.get_config()["moving_sec"]) > 0
                 and self._pending
                 and not self._paused
                 and not self._busy
