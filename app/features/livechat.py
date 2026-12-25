@@ -205,40 +205,58 @@ class _Live:
             if kept.get(slot, "") != old:
                 return
             self._keep_locked(kept | fresh)
-        with self._lock:
-            self._has[slot.replace("_refresh", "_login")] = bool(fresh[slot])
+            with self._lock:
+                self._has[slot.replace("_refresh", "_login")] = bool(fresh[slot])
 
     def change(self, platform: str, fresh: dict[str, str]) -> None:
         """사용자가 등록 값이나 로그인을 바꿨어요. 빈 값은 지워요. 하던 로그인은 그만둬요."""
-        with self._lock:
-            self._login_stop.set()
-            self._login = {}
         with self._save_lock:
+            with self._lock:
+                self._login_stop.set()
+                self._login = {}
             self._keep_locked(self.load() | {f"{platform}_{k}": v for k, v in fresh.items()})
-        with self._lock:
-            self._round += 1
+            with self._lock:
+                self._round += 1
         self.apply()
 
     def login(self, platform: str) -> dict[str, str]:
-        kept = self.load()
         stop = threading.Event()
-        with self._lock:
-            self._login_stop.set()
-            self._login_stop = stop
-            self._login = {}
+        with self._save_lock:
+            kept = self.load()
+            with self._lock:
+                self._login_stop.set()
+                self._login_stop = stop
+                self._login = {}
 
         def done(fresh: dict[str, str], why: str) -> None:
-            with self._lock:
-                if stop.is_set():
-                    return
-                self._login = {"error": why} if why else {}
+            saved = False
             if fresh:
-                try:
-                    self.change(platform, {k.removeprefix(f"{platform}_"): v for k, v in fresh.items()})
-                except OSError:
+                with self._save_lock:
                     with self._lock:
-                        self._login = {"error": "로그인을 저장하지 못했어요. 다시 눌러 주세요."}
-            self.push(force=True)
+                        if stop.is_set():
+                            return
+                        self._login = {"error": why} if why else {}
+                    try:
+                        self._keep_locked(self.load() | {f"{platform}_{k.removeprefix(f'{platform}_')}": v for k, v in fresh.items()})
+                    except OSError:
+                        with self._lock:
+                            if not stop.is_set():
+                                self._login = {"error": "로그인을 저장하지 못했어요. 다시 눌러 주세요."}
+                    else:
+                        with self._lock:
+                            stop.set()
+                            self._login = {}
+                            self._round += 1
+                        saved = True
+            else:
+                with self._lock:
+                    if stop.is_set():
+                        return
+                    self._login = {"error": why} if why else {}
+            if saved:
+                self.apply()
+            else:
+                self.push(force=True)
 
         if platform == "chzzk":
             if not (kept.get("chzzk_id") and kept.get("chzzk_secret")):

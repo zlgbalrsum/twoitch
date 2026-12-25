@@ -189,12 +189,13 @@ class VaultKeys:
 
 
 def _field(value: str, name: str) -> str:
-    if not value.startswith("{"):
+    text = value.strip().lstrip("\ufeff").strip() if isinstance(value, str) else ""
+    if not text.startswith("{"):
         return ""
     from .config import parse_vertex_sa_json  # config 가 이 파일을 먼저 읽어요.
 
     try:
-        return parse_vertex_sa_json(value)[name]
+        return parse_vertex_sa_json(text)[name]
     except (ValueError, KeyError):
         return ""
 

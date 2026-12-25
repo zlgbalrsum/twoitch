@@ -14,7 +14,7 @@ import urllib.request
 from . import __version__, deps, speed
 from .config import DEFAULT_CONFIG
 from .instance import key_cookie, read_running
-from .llm_client import redact
+from .llm_client import _PEM_RE, redact
 from .storage import atomic_write_text
 
 OUT_DIR = Path(__file__).resolve().parent.parent
@@ -35,9 +35,17 @@ _USER_PATH_RE = re.compile(
 )
 # 저장한 키가 아니어도 키 · 토큰 꼴이면 가려요(중계 서버가 오류 글에 제 키를 적어 보내기도 해요).
 # 한 글자씩 대괄호로 싼 것은 배포 묶음 검사가 이 줄을 진짜 키로 보지 않게 하려는 거예요.
+# END 줄이 잘린 PEM 비밀키 본문까지 가려요(배포 묶음 검사가 이 줄을 진짜 키로 보지 않게 앞머리를 나눠요).
+_PEM_OPEN_RE = re.compile(
+    "-----" + "BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----(?:(?:(?:(?:\\r)?\\n|\r?\n)[ \t]*|[ \t]+)[A-Za-z0-9+/=]{8,})*",
+    re.IGNORECASE,
+)
 _KEY_SHAPE_RE = re.compile(r"\b(?:[s]k[-_]|[A]Iza|[y]a29\.|[e]yJ|[g]h[pousr]_|[g]ithub_pat_|[x]ai-(?!grok)|[h]f_|[A]KIA|[g]s[k]_)[\w.-]{8,}")
 _KEY_NAMED_RE = re.compile(
-    r"((?:api[ _-]?key|access[_-]?token|private_key(?:_id)?|secret|password|token)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,)]{6,}|(\bBasic\s+)[\w+/=]{6,}", re.IGNORECASE
+    r"((?:api[ _-]?key|access[_-]?token|private_key(?:_id)?|secret|password|token)[\"']?\s*[:=]\s*)"
+    r"(?:\"[^\"\r\n]{6,}\"?|'[^'\r\n]{6,}'?|[^\s\"'&,)]{6,})"
+    r"|(\bBasic\s+)[\w+/=]{6,}",
+    re.IGNORECASE,
 )
 _MAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # 주소는 널리 쓰는 AI 회사 것만 남겨요. 중계 서버 이름과 길은 그 사람만의 주소예요.
@@ -66,9 +74,13 @@ def _hide_host(m: re.Match[str]) -> str:
     return m[0] if _known(host) else f"{m[1]}(주소)"
 
 
+def _mask_pem(text: str) -> str:
+    return _PEM_OPEN_RE.sub("[REDACTED_PRIVATE_KEY]", _PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text))
+
+
 def scrub(text: str) -> str:
     """기록에 남길 글에서 키 모양 · 주소 · 메일 · 사용자 폴더 이름 · AI 가 한 말을 뺍니다."""
-    out = _SAID_RE.sub(r"\1", redact(text))
+    out = _SAID_RE.sub(r"\1", redact(_mask_pem(text)))
     out = _URL_TAIL_RE.sub(r"\1(주소)", _HOST_RE.sub(_hide_host, _URL_RE.sub(_hide_url, out)))
     out = _KEY_NAMED_RE.sub(lambda m: f"{m[1] or m[2]}[REDACTED]", _KEY_SHAPE_RE.sub("[REDACTED]", out))
     out = _MAIL_RE.sub("(메일 주소)", out)
@@ -157,7 +169,7 @@ def build(data_dir: Path, port: int) -> str:
     }
     head = f"투위치 문제 기록 · {datetime.now().isoformat(sep=' ', timespec='seconds')}\n키 · 대사 · 화면은 들어 있지 않아요."
     text = "\n\n".join([head, *(f"== {name} ==\n" + "\n".join(lines) for name, lines in parts.items())]) + "\n"
-    return "\n".join(scrub(line) for line in text.split("\n"))
+    return "\n".join(scrub(line) for line in _mask_pem(text).split("\n"))
 
 
 def write(data_dir: Path, port: int) -> Path:

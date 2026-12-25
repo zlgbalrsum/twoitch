@@ -5761,20 +5761,26 @@
   // <audio> 에 주소만 주면 엣지가 MP3 를 끝까지 받은 뒤에야 틀어서, 받는 조각을 직접 넣어 줘요.
   function feedAudio(audio, url) {
     const media = new MediaSource();
-    const feed = { controller: new AbortController(), url: URL.createObjectURL(media), cut: false };
+    const feed = { controller: new AbortController(), url: URL.createObjectURL(media), cut: false, status: 0, error: "", fed: false };
     audio._feed = feed;
     media.addEventListener("sourceopen", async () => {
       let fed = false;
       try {
         const buffer = media.addSourceBuffer("audio/mpeg");
         const res = await fetch(url, { signal: feed.controller.signal });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        feed.status = Number(res.status) || 0;
+        if (!res.ok) {
+          const errObj = await res.json().catch(() => null);
+          feed.error = (errObj && errObj.error) || `HTTP ${res.status}`;
+          throw new Error(feed.error);
+        }
         const reader = res.body.getReader();
         for (let part = await reader.read(); !part.done; part = await reader.read()) {
           const added = new Promise((resolve) => buffer.addEventListener("updateend", resolve, { once: true }));
           buffer.appendBuffer(part.value);
           await added;
           fed = true;
+          feed.fed = true;
         }
       } catch {
         feed.cut = true; // 받은 데까지는 들려주고 끝내요.
@@ -5833,6 +5839,9 @@
   }
 
   async function openTtsAudio(item, controller) {
+    if (item._prefetchError && TTS_NO_RETRY_STATUS.has(item._prefetchError.status)) {
+      throw item._prefetchError;
+    }
     if (canStreamTts(item.provider || state.ttsProvider) && !item._prefetchFailed) {
       try {
         const source = await openTtsStream(item, controller);
@@ -5867,16 +5876,17 @@
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const entry = { key: nextKey, controller, source: null, aborted: false, promise: null };
     state.ttsPrefetch = entry;
-    // 미리 받기가 실패하면 그 대사 차례에 옛 길로 한 번만 더 해요.
+    // 미리 받기가 실패하면 그 대사 차례에 옛 길로 한 번만 더 해요(키 · 잔액 · 한도 · 시간 초과는 빼요).
     entry.promise = (canStreamTts(provider) ? openTtsStream(next, controller) : Promise.resolve(null))
       .then((source) => source || openTtsWhole(next, controller))
       .then((source) => {
         if (!entry.aborted && runId === state.ttsRunId && (state.ttsPrefetch === entry || entry.claimed)) entry.source = source;
         else dropTtsSource(source);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!entry.aborted && runId === state.ttsRunId) {
           next._prefetchFailed = true;
+          if (err && TTS_NO_RETRY_STATUS.has(err.status)) next._prefetchError = err;
         }
         if (state.ttsPrefetch === entry) state.ttsPrefetch = null;
       });
@@ -6051,10 +6061,25 @@
         if (state.ttsWaitResolve === done) state.ttsWaitResolve = null;
         resolve(result);
       };
-      const broken = () => done(audio.currentTime > 0 ? "cut" : "failed");
+      const broken = (timedOut = false) => {
+        const feed = audio._feed;
+        if (audio.currentTime > 0 || (feed && (feed.fed || (feed.status === 200 && feed.cut)))) {
+          done({ kind: "cut" });
+          return;
+        }
+        if (timedOut) {
+          done({ kind: "no_retry", status: 504, error: "음성 재생 시간이 초과됐어요." });
+          return;
+        }
+        if (feed && TTS_NO_RETRY_STATUS.has(feed.status)) {
+          done({ kind: "no_retry", status: feed.status, error: feed.error || `HTTP ${feed.status}` });
+          return;
+        }
+        done({ kind: "failed", status: (feed && feed.status) || 0, error: (feed && feed.error) || "" });
+      };
       const armTimeout = (ms) => {
         if (timer) window.clearTimeout(timer);
-        timer = window.setTimeout(broken, ms);
+        timer = window.setTimeout(() => broken(true), ms);
       };
       armTimeout(stream ? TTS_STREAM_STALL_MS : 45000);
       // 흘려 받는 동안은 길이를 몰라요. 소리가 나아가고 있으면 계속 기다려요.
@@ -6066,8 +6091,8 @@
         }
       };
       state.ttsWaitResolve = done;
-      audio.onended = () => (audio._feed && audio._feed.cut ? broken() : done());
-      audio.onerror = broken;
+      audio.onended = () => (audio._feed && audio._feed.cut ? broken(false) : done());
+      audio.onerror = () => broken(false);
       audio.onabort = () => done();
       try {
         const p = audio.play();
@@ -6076,7 +6101,7 @@
             if (settled) return; // 그 사이 건너뛰었으면 다음 대사를 멈추지 않아요.
             const isNotAllowed = Boolean(err && (err.name === "NotAllowedError" || /notallowed/i.test(String(err.message || ""))));
             if (isNotAllowed) done();
-            else broken();
+            else broken(false);
             if (isNotAllowed && runId === state.ttsRunId) {
               if (!state.ttsAutoplayWarned) {
                 state.ttsAutoplayWarned = true;
@@ -6248,9 +6273,13 @@
     if (!source || stopped()) return;
     const result = await play(source);
     if (!source.stream || !result || stopped()) return;
-    if (result === "cut") {
+    if (result.kind === "cut") {
       // 듣던 대사를 처음부터 다시 틀면 같은 말이 겹치고 값도 또 나가요.
       showToast("음성이 중간에 끊겼어요.", "warn");
+      return;
+    }
+    if (result.kind === "no_retry") {
+      showToast(`음성 재생 실패: ${result.error || `HTTP ${result.status}`}`, "err");
       return;
     }
     source = await open(openTtsWhole);

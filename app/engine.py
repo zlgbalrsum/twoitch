@@ -1003,6 +1003,11 @@ class WatcherEngine:
         try:
             self._save_active_session_locked(**kwargs)
         except Exception as exc:
+            if not self._unsaved:
+                self._unsaved = text
+            if not self._shutdown_event.is_set() and self._save_due is None:
+                self._save_due = time.monotonic() + _SAVE_RETRY_SEC
+                self._save_wake.set()
             self._emit_repeating_notice(f"{text} 화면에는 그대로 있고, 다음에 저장할 때 같이 적어요. ({_why_not_saved(exc)})", "error")
 
     def _save_or_undo_locked(self, undo: Callable[[], None], what: str) -> None:
@@ -2184,7 +2189,8 @@ class WatcherEngine:
             deleting_active = norm == self._active_session_id
             if deleting_active:
                 self._ensure_not_busy_locked()
-                self._write_unsaved_locked()  # 휴지 폴더로 가는 사본에도 마지막 답까지 담겨요.
+                if self._unsaved:
+                    self._save_active_session_locked()  # 휴지 폴더로 가는 사본에도 마지막 답까지 담겨요. 못 쓰면 지우지 않아요.
             deleted = self._sessions.delete_session(norm)
             self._sessions_cache = None
             if deleting_active:
@@ -3640,10 +3646,15 @@ class WatcherEngine:
         while True:
             sa = kwargs.get("vertex_sa") or {}
             secret = str(sa.get("private_key") or "") if slot == "vertex" else str(kwargs.get("api_key") or "")
-            stop = self._store.key_stop(provider, kwargs["cfg"])
-            if stop:
+            stop_msg = self._store.verify_call_credentials(
+                kwargs["cfg"],
+                api_key=str(kwargs.get("api_key") or ""),
+                vertex_sa=kwargs.get("vertex_sa"),
+                vertex_proxy_key=str(kwargs.get("vertex_proxy_key") or ""),
+            )
+            if stop_msg:
                 self.broadcast_state()
-                raise default_llm.LLMError(f"{stop['text']} {vault_text.WHERE_CHAT}", code=vault_text.STOP_CODE)
+                raise default_llm.LLMError(stop_msg, code=vault_text.STOP_CODE)
             try:
                 reply = self._llm.call_llm(**kwargs)
                 if self._store.vault_accepted(secret):

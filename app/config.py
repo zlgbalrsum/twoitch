@@ -557,7 +557,7 @@ def mask_email_hint(email: str) -> str:
 def parse_vertex_sa_json(raw: Any) -> dict[str, str]:
     """Vertex AI 서비스 계정 JSON을 검증하고 필수 필드만 추출합니다."""
     if isinstance(raw, str):
-        text = raw.strip()
+        text = raw.strip().lstrip("\ufeff").strip()
         if not text:
             raise ValueError("서비스 계정 JSON이 비어 있습니다.")
         try:
@@ -1595,9 +1595,9 @@ class ConfigStore:
     def _usable_key_locked(self, field: str) -> str:
         return self._unprotect_cached_locked(self._secrets_enc[field]) if self._key_usable_locked(field) else ""
 
-    def _tts_reuse_ok_locked(self) -> bool:
+    def _tts_reuse_ok_locked(self, cfg: dict[str, Any] | None = None) -> bool:
         """본 연결 키를 음성 주소로 보내도 되는지. 같은 서버이거나 예전부터 그렇게 쓰던 서버만 됩니다."""
-        dest = key_origin(self._config, "openai_tts")
+        dest = key_origin(self._config if cfg is None else cfg, "openai_tts")
         return bool(dest) and dest in (self._key_origins.get("openai"), self._key_origins.get("tts_reuse"))
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -1654,7 +1654,7 @@ class ConfigStore:
             return "vault", slot, pick
         if slot in (cfg.get("key_vault_own") or []) and (self._own_key_locked(slot, cfg) or self._secrets_enc[_OWN_FIELDS[slot]] or slot in (cfg.get("key_vault_no") or [])):
             return "own", slot, {}  # 직접 넣은 키를 고른 다음 그 키를 지운 칸은 아래에서 다시 물어봐요.
-        if slot == "openai_tts" and cfg.get("openai_tts_reuse_key", True):
+        if self._shares_chat_key_locked(slot, cfg):
             # 채팅 키를 음성에도 같이 쓰는 때는 채팅에서 고른 것을 따라요. 음성이 그 키를 못 보내는 서버면 그 키의 자리가 아니라서 자동이에요.
             chat = self._choice_locked("openai", cfg)
             dest = key_origin(cfg, "openai_tts")
@@ -1754,7 +1754,7 @@ class ConfigStore:
         """이 칸에서 지금 주소로 보낼 수 있는, 이 앱에 든 키. 음성은 따로 넣은 키가 없으면 같이 쓰기로 한 채팅 키예요."""
         if not self._own_ready_locked(slot, cfg):
             return self._unprotect_cached_locked(self._secrets_enc[_OWN_FIELDS[slot]])
-        return self.get_tts_reuse_key() if slot == "openai_tts" and cfg.get("openai_tts_reuse_key", True) else ""
+        return self.get_tts_reuse_key(cfg) if slot == "openai_tts" and cfg.get("openai_tts_reuse_key", True) else ""
 
     def _shares_chat_key_locked(self, slot: str, cfg: dict[str, Any]) -> bool:
         """따로 넣은 키 없이 채팅 키를 같이 쓰는 음성인지."""
@@ -2051,6 +2051,39 @@ class ConfigStore:
             vertex = cfg["provider"] == "vertex_sa"
             return cfg, self.get_api_key(), self.get_vertex_sa() if vertex else None, self.get_vertex_proxy_key() if vertex else ""
 
+    def verify_call_credentials(
+        self,
+        cfg: dict[str, Any],
+        *,
+        api_key: str = "",
+        vertex_sa: dict[str, str] | None = None,
+        vertex_proxy_key: str = "",
+    ) -> str:
+        """현재 설정과 보관함에서 이 호출의 키가 여전히 유효하고 그대로인지 확인합니다. 못 보내면 멈춤 안내를 돌려줘요."""
+        with self._lock:
+            provider = str(cfg.get("provider") or "")
+            slot = _PROVIDER_SLOTS.get(provider, "openai")
+            if self._config.get("provider") != provider or key_origin(self._config, slot) != key_origin(cfg, slot):
+                return f"연결 설정이 바뀌어 요청을 멈췄어요. {vault_text.WHERE_CHAT}"
+            stop = self._stop_locked(slot)
+            if stop:
+                return f"{stop['text']} {vault_text.WHERE_CHAT}"
+            if slot == "vertex":
+                cur_sa = self.get_vertex_sa() or {}
+                want_sa = vertex_sa or {}
+                cur_proxy = self.get_vertex_proxy_key()
+                if (
+                    str(cur_sa.get("private_key") or "") != str(want_sa.get("private_key") or "")
+                    or str(cur_sa.get("client_email") or "") != str(want_sa.get("client_email") or "")
+                    or cur_proxy != str(vertex_proxy_key or "")
+                ):
+                    return f"사용 중인 Vertex 계정이나 키가 바뀌어 요청을 멈췄어요. {vault_text.WHERE_CHAT}"
+            else:
+                cur_key = self.get_api_key(provider)
+                if cur_key != str(api_key or ""):
+                    return f"사용 중인 API 키나 보관함 설정이 바뀌어 요청을 멈췄어요. {vault_text.WHERE_CHAT}"
+            return ""
+
     def get_vertex_sa(self, cfg: dict[str, Any] | None = None) -> dict[str, str] | None:
         """복호화된 Vertex AI 서비스 계정 객체를 메모리로만 반환합니다. cfg 는 get_api_key 와 같아요."""
         with self._lock:
@@ -2084,11 +2117,11 @@ class ConfigStore:
                 return ""
             return self._value_of(self._decide_locked(prov, self._tts_cfg_locked(reuse, base_url)))
 
-    def get_tts_reuse_key(self) -> str:
+    def get_tts_reuse_key(self, cfg: dict[str, Any] | None = None) -> str:
         """음성에 같이 쓸 본 연결 키. 음성 주소가 그 키의 서버가 아니면 빈 글입니다."""
         with self._lock:
             enc = self._secrets_enc.get("openai_api_key_enc", "")
-            return self._unprotect_cached_locked(enc) if enc and self._tts_reuse_ok_locked() else ""
+            return self._unprotect_cached_locked(enc) if enc and self._tts_reuse_ok_locked(cfg) else ""
 
     def has_credentials(self, provider: str | None = None) -> bool:
         """해당 공급자를 호출할 수 있는 자격 증명이 저장되어 있는지 확인합니다."""
@@ -2270,12 +2303,13 @@ class ConfigStore:
             for slot, field in _OWN_FIELDS.items():
                 if new_enc.get(field) and new_enc[field] != self._secrets_enc.get(field):
                     self._choose_own_locked(new_cfg, slot)
+            declined = {s for s in vault_keys.SLOTS if chosen is not None and chosen.get(s) == "own"} | (set(new_cfg["key_vault_own"]) - set(self._config["key_vault_own"]))
             if self._secrets_enc["openai_tts_api_key_enc"] and not new_enc["openai_tts_api_key_enc"] and new_cfg["openai_tts_reuse_key"]:
                 # 따로 넣은 음성 키를 지우면 같이 쓰기로 한 채팅을 따라요. 채팅과 갈라지면 그때 물어봐요.
-                if "openai_tts" in new_cfg["key_vault_own"]:
+                if "openai_tts" in new_cfg["key_vault_own"] and "openai_tts" not in declined:
                     new_cfg["key_vault_own"] = [s for s in new_cfg["key_vault_own"] if s != "openai_tts"]
+                if "openai_tts" not in new_cfg["key_vault_ok"] and "openai_tts" not in new_cfg["key_vault_pick"] and "openai_tts" not in new_cfg["key_vault_own"]:
                     new_cfg["key_vault_wait"] = [*new_cfg["key_vault_wait"], "openai_tts"]
-            declined = {s for s in vault_keys.SLOTS if chosen is not None and chosen.get(s) == "own"} | (set(new_cfg["key_vault_own"]) - set(self._config["key_vault_own"]))
             before = self._config, self._secrets_enc, self._key_origins, self._profiles
             was_own = self._own_side_locked()
             chose = chosen is not None or "key_vault_pick" in patch or "key_vault_own" in patch
@@ -2511,16 +2545,26 @@ class ConfigStore:
                 sa_enc = ""
 
             new_key = bool(raw_api) or has_new_sa
+            activate = _to_bool(data.get("activate"), True)
             was_active = self._config.get("active_profile_id", "")
-            # 어느 키로 쓰던 프로필인지. 지금 쓰는 프로필은 지금 고른 쪽을 따라요.
-            from_vault = existing is not None and existing["from_vault"]
-            pick = dict(existing.get("vault_pick") or {}) if existing is not None else {}
-            used = dict(existing.get("vault_used") or {}) if existing is not None else {}
+            same_existing = existing is not None and prov_raw == existing["provider"] and dest == _dest(existing["base_url"], existing["region"])
+            same_active = dest == key_origin(self._config, slot)
+            # 어느 키로 쓰던 프로필인지. 같은 서버의 새 프로필이나 지금 쓰는 프로필은 지금 고른 쪽을 따라요.
+            from_vault = same_existing and existing["from_vault"]
+            pick = dict(existing.get("vault_pick") or {}) if same_existing else {}
+            used = dict(existing.get("vault_used") or {}) if same_existing else {}
             if existing is None or was_active == pid:
-                at = {**self._config, url_field: base_url or DEFAULT_CONFIG[url_field]}
-                kind, _, pick = self._choice_locked(slot, at)
-                used = self._used_of(self._decide_locked(slot, at)) or self._config["key_vault_used"].get(slot) or {} if kind == "auto" else {}
-                from_vault = kind == "vault" or (kind == "auto" and (from_vault or bool(used) or slot in self._config["key_vault_ok"]))
+                at = {**self._config, url_field: base_url or DEFAULT_CONFIG[url_field], **({"vertex_region": region} if prov_raw == "vertex_sa" else {})}
+                if same_active:
+                    kind, _, pick = self._choice_locked(slot, at)
+                    used = self._used_of(self._decide_locked(slot, at)) or self._config["key_vault_used"].get(slot) or {} if kind == "auto" else {}
+                    from_vault = kind == "vault" or (kind == "auto" and (from_vault or bool(used) or slot in self._config["key_vault_ok"]))
+                elif activate:
+                    got = self._decide_locked(slot, at)
+                    if got["from"] == "vault":
+                        pick = dict(self._choice_locked(slot, at)[2]) if got["kind"] == "vault" else {}
+                        used = self._used_of(got) if got["kind"] == "auto" else {}
+                        from_vault = True
             prof = {
                 "id": pid,
                 "name": name,
@@ -2543,7 +2587,7 @@ class ConfigStore:
                 self._profiles.append(prof)
             self._profile_hints[pid] = api_hint
 
-            if _to_bool(data.get("activate"), True):
+            if activate:
                 self._apply_profile_to_active_locked(prof, choose_key=new_key or (existing is not None and was_active != pid))
                 self._note_shown_locked()
 
