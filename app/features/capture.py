@@ -46,12 +46,19 @@ def _watching(engine: Any) -> bool:
     return bool((engine._running and not engine._paused) or engine._pilot_active_locked())
 
 
+_was_watching = False
+
+
 def state_extra() -> dict[str, Any] | None:
     """「창만」일 때만 상태를 줘요. 멈추면 엔진이 상태를 꼭 다시 보내니, 그때 찍기 세션도 닫아요."""
+    global _was_watching
+    active = _engine is not None and _watching(_engine)
+    ended = _was_watching and not active
+    _was_watching = active
+    if _engine is not None and ended:
+        capture.close_window_shots()
     if capture.get_method() != "window":
         return None
-    if _engine is not None and not _watching(_engine):
-        capture.close_window_shots()  # 열린 것이 없으면 거의 공짜예요. 막 찍기 시작한 것도 이걸로 알아채요.
     info = capture.window_info()
     return {"failed": info["failed"], "border": info["border"], "hdr": info["hdr"]}
 

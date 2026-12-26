@@ -68,4 +68,6 @@ def state_extra() -> dict[str, Any] | None:
     extra: dict[str, Any] = {} if part == [0, 0, 1, 1] else {"part": part}
     if _regions:
         extra["regions"] = _regions
+        if small := capture.small_regions():
+            extra["small"] = list(small)
     return extra or None

@@ -37,8 +37,8 @@
   }
 
   // 못 쓰는 PC 면 까닭과 할 일을 알리고 false 를 돌려줘요.
-  async function usable() {
-    const got = await TW.apiFetch("/api/capture/support");
+  async function usable(signal) {
+    const got = await TW.apiFetch("/api/capture/support", { signal });
     if (got.available) return true;
     TW.toast(
       `이 PC에서는 「창만」을 못 써요. ${got.reason}. 따로 깔 것은 없고, 윈도우 업데이트를 하거나 투위치를 새로 받은 뒤 다시 골라 주세요.`,
@@ -50,18 +50,24 @@
   let picking = false;
 
   async function pick(method) {
+    if (picking) return;
     picking = true; // 저장하는 동안 다른 설정이 바뀌어도 고른 것이 도로 넘어가지 않게 해요.
     show(method);
     for (const radio of radios) radio.disabled = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12000);
     try {
-      if (method !== "window" || (await usable())) {
-        await TW.patchConfig({ capture_method: method }, method === "window" ? "이제 그 창만 찍어요" : "이제 화면 자리를 찍어요");
+      if (method !== "window" || (await usable(controller.signal))) {
+        await TW.patchConfig({ capture_method: method }, method === "window" ? "이제 그 창만 찍어요" : "이제 화면 자리를 찍어요", controller.signal);
+        if (controller.signal.aborted) TW.toast("찍는 방식 저장이 늦어지고 있어요. 설정을 다시 확인해 주세요.", "warn");
       }
     } catch (err) {
-      TW.toast(`찍는 방식을 바꾸지 못했어요: ${err.message}`, "err");
+      TW.toast(controller.signal.aborted ? "창만 찍기 확인이 늦어져 멈췄어요. 다시 시도해 주세요." : `찍는 방식을 바꾸지 못했어요: ${err.message}`, "err");
+    } finally {
+      window.clearTimeout(timer);
+      for (const radio of radios) radio.disabled = false;
+      picking = false;
     }
-    for (const radio of radios) radio.disabled = false;
-    picking = false;
     show(TW.getConfig().capture_method); // 저장이 됐든 안 됐든 서버에 적힌 값이에요.
     if (document.activeElement === document.body) radios.find((radio) => radio.checked).focus({ preventScroll: true });
   }

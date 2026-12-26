@@ -16,6 +16,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from . import brand
+
 
 class PilotError(RuntimeError):
     """대리 플레이 창 검증 또는 입력 실행 오류."""
@@ -26,7 +28,7 @@ ALLOWED_ACTION_TYPES = set(PILOT_ACTION_TYPES)
 ALLOWED_SCROLL_DIRECTIONS = {"up", "down"}
 ALLOWED_KEYS = {"space", "enter", "escape", "up", "down", "left", "right"}
 BLOCKED_PROCESS_NAMES = {
-    "투위치.exe",  # 파이썬을 품은 묶음판의 검은 창
+    f"{brand.SHORT}.exe".lower(),  # 파이썬을 품은 묶음판의 검은 창
     "msedge.exe",
     "msedgewebview2.exe",
     "chrome.exe",
@@ -719,12 +721,15 @@ class _Win32PilotApi:
         u.GetWindowTextW(int(hwnd), buf, ln + 1)
         return buf.value.strip()
 
-    def get_window_pid(self, hwnd: int) -> int:
-        if not hwnd:
-            return 0
+    def get_window_owner(self, hwnd: int) -> tuple[int, int]:
+        if hwnd <= 0 or hwnd.bit_length() > ctypes.sizeof(ctypes.c_void_p) * 8:
+            return 0, 0
         pid = wintypes.DWORD(0)
-        self._u().GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
-        return int(pid.value)
+        tid = self._u().GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(tid), int(pid.value)
+
+    def get_window_pid(self, hwnd: int) -> int:
+        return self.get_window_owner(hwnd)[1]
 
     def get_process_name(self, hwnd: int) -> str:
         """대상 창의 실행 파일 이름만 소문자로 반환합니다 (전체 경로 비노출)."""
@@ -964,7 +969,7 @@ class GamePilot:
         if proc in BLOCKED_PROCESS_NAMES:
             return True, f"안전을 위해 차단된 프로그램입니다 ({proc})."
         title = str(self._api.get_window_title(h) or "").strip()
-        if "투위치" in title:
+        if brand.SHORT.casefold() in title.casefold():
             return True, "투위치 자체 창에는 입력을 보낼 수 없습니다."
         elev_fn = getattr(self._api, "is_target_elevated_over_current", None)
         if callable(elev_fn):
@@ -1012,7 +1017,9 @@ class GamePilot:
             )
         return left, top, right, bottom
 
-    def execute_action(self, hwnd: int, action: dict[str, Any]) -> dict[str, Any]:
+    def execute_action(
+        self, hwnd: int, action: dict[str, Any], *, expected_owner: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
         """검증된 단일 입력 동작을 대상 게임 창에 실행합니다."""
         clean = validate_action(action)
         if clean is None:
@@ -1023,7 +1030,30 @@ class GamePilot:
 
         api = self._require_api()
         h = int(hwnd or 0)
+        if h <= 0 or h.bit_length() > ctypes.sizeof(ctypes.c_void_p) * 8:
+            raise PilotError("대상 창 번호를 확인하지 못했어요.")
         with self._lock:
+            get_owner = getattr(api, "get_window_owner", None)
+
+            def owner() -> tuple[int, int]:
+                if not callable(get_owner):
+                    return 0, _safe_window_pid(api, h)
+                try:
+                    tid, pid = get_owner(h)
+                except (OSError, RuntimeError, TypeError, ValueError, OverflowError, ctypes.ArgumentError) as exc:
+                    raise PilotError("대상 창을 확인하지 못해 입력을 멈췄어요.") from exc
+                if not tid or not pid:
+                    raise PilotError("대상 창을 확인하지 못해 입력을 멈췄어요.")
+                return tid, pid
+
+            selected = owner()
+            if expected_owner is not None and selected != expected_owner:
+                raise PilotError("창을 고른 뒤 대상이 바뀌어 입력을 멈췄어요.")
+
+            def check_owner() -> None:
+                if owner() != selected:
+                    raise PilotError("대상 창이 바뀌어서 입력을 멈췄어요. 창을 다시 골라 주세요.")
+
             left, top, right, bottom = self.validate_target_window(h)
             target_root = int(api.get_root_window(h) or h)
             is_pointer = atype in ("click", "double_click", "right_click", "scroll")
@@ -1061,6 +1091,7 @@ class GamePilot:
                         idle_sec = None
                     if idle_sec is not None and float(idle_sec) < _RECENT_INPUT_DEFER_SEC:
                         raise PilotError("다른 창에서 방금 입력 중이라 잠시 대기했어요.")
+                check_owner()
                 try:
                     api.set_foreground_window(h)
                 except Exception:
@@ -1097,6 +1128,7 @@ class GamePilot:
                             raise PilotError(
                                 "게임 창이 다른 창에 가려져 있어 클릭할 수 없어요. 게임 창을 앞으로 가져온 뒤 다시 시도해 주세요."
                             )
+                        check_owner()
                         if not api.set_cursor_pos(px, py):
                             raise PilotError("마우스 커서를 이동하지 못했습니다.")
                         moved = True
@@ -1119,6 +1151,7 @@ class GamePilot:
                             for s_idx in range(amt):
                                 if s_idx > 0:
                                     self._sleep(0.01)
+                                check_owner()
                                 sent_input = True
                                 sent = int(api.send_mouse(MOUSEEVENTF_WHEEL, mouse_data))
                                 if sent <= 0:
@@ -1140,6 +1173,7 @@ class GamePilot:
                             for c_idx in range(clicks):
                                 if c_idx > 0:
                                     self._sleep(0.06)
+                                check_owner()
                                 sent_input = True
                                 sent_down = int(api.send_mouse(down_flag))
                                 if sent_down <= 0:
@@ -1186,6 +1220,7 @@ class GamePilot:
             if callable(mod_fn) and bool(mod_fn()):
                 raise PilotError("보조키(Ctrl/Alt/Shift/Win)가 눌려 있어 키 입력을 건너뛰었어요.")
             vk = _VK_MAP[clean["key"]]
+            check_owner()
             sent_down = int(api.send_key(vk, key_up=False))
             if sent_down <= 0:
                 raise PilotError("키보드 입력 전송에 실패했습니다.")
@@ -1202,7 +1237,9 @@ class GamePilot:
             self._last_exec_ts = float(self._monotonic())
             return {"executed": True, "action": clean}
 
-    def advance_dialogue(self, hwnd: int, method: str = "click") -> dict[str, Any]:
+    def advance_dialogue(
+        self, hwnd: int, method: str = "click", *, expected_owner: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
         """API 호출 없이 대사 넘기기 입력을 1회 실행합니다."""
         mode = str(method or "").strip().lower()
         if mode not in ("click", "key"):
@@ -1211,7 +1248,9 @@ class GamePilot:
             act = {"type": "key", "key": "space", "reason": "대사 넘기기 (Space)", "needs_confirm": False}
         else:
             act = {"type": "click", "x": 0.5, "y": 0.78, "reason": "대사 넘기기 (클릭)", "needs_confirm": False}
-        return self.execute_action(hwnd, act)
+        if expected_owner is None:
+            return self.execute_action(hwnd, act)
+        return self.execute_action(hwnd, act, expected_owner=expected_owner)
 
     def reset_mouse_anchor(self) -> None:
         """현재 마우스 커서 위치를 인터럽트 감지 기준점으로 저장합니다."""

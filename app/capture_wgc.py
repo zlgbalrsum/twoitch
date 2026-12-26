@@ -339,9 +339,10 @@ class _Api:
         rect, origin, frame = wintypes.RECT(), wintypes.POINT(0, 0), wintypes.RECT()
         if not self.user32.GetClientRect(hwnd, ctypes.byref(rect)):
             return None
-        if not self.user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        origin, corner = wintypes.POINT(rect.left, rect.top), wintypes.POINT(rect.right, rect.bottom)
+        if not self.user32.ClientToScreen(hwnd, ctypes.byref(origin)) or not self.user32.ClientToScreen(hwnd, ctypes.byref(corner)):
             return None
-        client = (origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom)
+        client = (origin.x, origin.y, corner.x, corner.y)
         if self.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(frame), ctypes.sizeof(frame)) != 0:
             if not self.user32.GetWindowRect(hwnd, ctypes.byref(frame)):
                 return None
@@ -502,7 +503,11 @@ class _Device:
             self._half = self._make_texture(_TexDesc(width, height, level + 1, 1, form, 1, 0, 0, 0x28, 0, 1))
             out = ctypes.c_void_p()
             view = _method(self.device, 7, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-            _check("CreateShaderResourceView", view(self._half, None, ctypes.byref(out)))
+            try:
+                _check("CreateShaderResourceView", view(self._half, None, ctypes.byref(out)))
+            except Exception:
+                self._drop_half()
+                raise
             self._half_view, self._half_key = int(out.value or 0), key
         self._copy(self._half, texture, 0, part)
         _method(self.context, 54, ctypes.c_void_p, restype=None)(self._half_view)
@@ -695,6 +700,8 @@ class _Session:
             parts, self._session, self._pool, self._item = (self._pool, self._session, self._item), 0, 0, 0
             if any(parts):
                 gone = not self._api.user32.IsWindow(self.hwnd)
+                if not gone and hasattr(self, "owner"):
+                    gone = self._api.owner(self.hwnd) != self.owner
 
                 def finish() -> None:
                     if gone:
@@ -825,7 +832,7 @@ class _Worker:
         now = time.monotonic()
         for hwnd, session in list(self._sessions.items()):
             try:
-                if now - session.used > IDLE_CLOSE_SEC or not self._api.user32.IsWindow(hwnd):
+                if now - session.used > IDLE_CLOSE_SEC or not self._api.user32.IsWindow(hwnd) or self._api.owner(hwnd) != session.owner:
                     self.drop(hwnd)
                 else:
                     session.drain()
@@ -903,13 +910,16 @@ class _Worker:
             except _NoFrame:
                 # 움직임이 없는 창은 연 직후나 크기가 바뀐 뒤에 장이 끝내 안 오는 때가 드물게 있습니다. 새로 열면 옵니다.
                 again = again and api.shootable(hwnd)
-                self.drop(hwnd, reopen=again)
+                if self._device is not None and not self._device.alive():
+                    self.drop_all()
+                else:
+                    self.drop(hwnd, reopen=again)
                 session = None
                 if not again:
                     return None
         return None
 
-    def _open(self, hwnd: int) -> _Session | None:
+    def _open(self, hwnd: int, *, retry_device: bool = True) -> _Session | None:
         now = time.monotonic()
         if now - self._failed.get(hwnd, -_RETRY_SEC) < _RETRY_SEC:
             self._drop_idle_device()
@@ -921,6 +931,10 @@ class _Worker:
                 self._device = _Device(self._api)
             session = _Session(self._api, self._device, hwnd)
         except Exception as exc:
+            if self._device is not None and not self._device.alive():
+                self.drop_all()
+                if retry_device:
+                    return self._open(hwnd, retry_device=False)
             self._failed = {h: at for h, at in self._failed.items() if now - at < _RETRY_SEC}
             self._failed[hwnd] = now
             self.last_error = str(exc)
@@ -1026,6 +1040,14 @@ def capture_client_rgb(hwnd: int, max_width: int = 960) -> Image.Image | None:
     """창의 안쪽만 찍어 비율을 지킨 RGB 그림으로 돌려줍니다."""
     shot = capture_window_pil(hwnd, max(64, int(max_width or 960)))
     return shot[0] if shot is not None else None
+
+
+def queue_close() -> None:
+    """닫기 요청을 지금 쓰는 일꾼에게만 바로 맡겨요."""
+    with _worker_lock:
+        worker = _worker
+        if worker is not None:
+            worker.call(worker.drop_all, timeout=0, must=True)
 
 
 def close(hwnd: int | None = None) -> None:

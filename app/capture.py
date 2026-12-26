@@ -226,6 +226,15 @@ def is_window_valid(hwnd: int) -> bool:
     return bool(u.IsWindow(int(hwnd)))
 
 
+def get_window_owner(hwnd: int) -> tuple[int, int]:
+    """창 번호가 재사용됐는지 확인할 스레드와 프로세스 번호를 읽어요."""
+    if not hwnd or os.name != "nt":
+        return 0, 0
+    pid = wintypes.DWORD(0)
+    tid = _get_user32().GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+    return int(tid), int(pid.value)
+
+
 def is_window_minimized(hwnd: int) -> bool:
     if os.name != "nt" or not hwnd:
         return False
@@ -358,9 +367,8 @@ def set_method(name: str) -> None:
         _method = name
         _window_told = 0
         _window_missed = False
-        was_open = _reset_window_locked()
-    if was_open:
-        _close_soon()
+        if _reset_window_locked():
+            _close_soon()
 
 
 def window_info() -> dict[str, Any]:
@@ -371,23 +379,26 @@ def window_info() -> dict[str, Any]:
 def close_window_shots() -> None:
     """찍기 세션을 닫습니다. 윈도우를 기다릴 수 있어 따로 도는 스레드에 맡기고 바로 돌아옵니다."""
     with _window_lock:
-        was_open = _reset_window_locked()
-    if was_open:
-        _close_soon()
+        if _reset_window_locked():
+            _close_soon()
 
 
 def _reset_window_locked() -> bool:
-    global _window_info, _window_seen, _window_round
+    global _window_info, _window_seen, _window_round, _window_told
+    global _watched, _shown_part, _small_regions
     was_open = bool(_window_info["open"])
     _window_info = dict(_CLOSED)
     _window_seen = (0, 0.0)
     _window_round += 1
+    _window_told = 0
+    _watched, _shown_part, _small_regions = (_watched[0], {}), _FULL, ()
     return was_open
 
 
 def _close_soon() -> None:
     if _window_mod is not None:
-        threading.Thread(target=_window_mod.close, name="window-shots-close", daemon=True).start()
+        # 새 촬영보다 먼저 같은 대기열에 닫기를 넣고, 장치 응답은 기다리지 않아요.
+        getattr(_window_mod, "queue_close", _window_mod.close)()
 
 
 def blank_tip() -> str:
@@ -427,12 +438,16 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
     if method != "window":
         shot = _capture_screen_pil(hwnd, max_width)
         # 찍는 사이에 「창만」으로 바꿨으면 겹친 창이 든 이 한 장도 버립니다.
-        return _note_part(shot) if _method != "window" else None
+        with _window_lock:
+            return _note_part(shot) if started == _window_round and _method == method else None
     mod = _load_window_mod()
     shot, tried = None, mod is None
     if mod is not None and _set_window_info(started, open=True):  # 그림이 안 나와도 세션은 열렸을 수 있습니다.
         shot, tried = mod.capture_window_pil(hwnd, max_width), True
-    _window_missed = failed = shot is None and tried and _is_window_showing(hwnd)  # 멈춤과 겹쳐 안 찍은 것은 실패가 아닙니다.
+    failed = shot is None and tried and _is_window_showing(hwnd)
+    with _window_lock:
+        if started == _window_round:
+            _window_missed = failed
     if shot is not None:
         now = time.monotonic()
         if _window_info["failed"] or _window_seen[0] != hwnd or now - _window_seen[1] >= _INFO_SEC:
@@ -446,11 +461,15 @@ def capture_window_pil(hwnd: int, max_width: int = 1280) -> tuple[Image.Image, d
         first = _set_window_info(started, (0, 0.0), int(hwnd) if tell else 0, failed=failed, border=False, hdr=False)
         if tell and first and on_window_failed is not None:
             on_window_failed()
-    if mod is not None and started != _window_round:
-        _close_soon()  # 찍는 사이에 멈추거나 방식을 바꿨습니다. 그 뒤에 열렸을 세션을 마저 닫습니다.
-    elif not keep_open():
-        close_window_shots()  # 이미 멈춘 뒤에 찍었습니다. 멈춤 뒤처리는 지나갔으니 여기서 닫습니다.
-    return _note_part(shot)
+    keep = keep_open()
+    with _window_lock:
+        if started != _window_round:
+            if tried and mod is not None and not _window_info["open"]:
+                _close_soon()
+            return None
+        if not keep and _reset_window_locked():
+            _close_soon()
+        return _note_part(shot)
 
 
 def _is_window_showing(hwnd: int) -> bool:
@@ -558,6 +577,7 @@ _SPOT_SKIP = 0.03  # 가장 많이 바뀐 이만큼의 점은 빼서, 대사 칸
 # 볼 네모들과, 네모마다 처음 찍힌 모습. 함께 바뀌어야 해서 한 번에 갈아 끼웁니다.
 _watched: tuple[tuple[Region, ...], dict[Region, bytes]] = ((), {})
 _shown_part: Region = _FULL  # 마지막으로 찍은 그림이 창 안쪽의 어디인가. 창이 화면 밖으로 나가면 줄어듭니다.
+_small_regions: tuple[int, ...] = ()
 
 
 class _RegionSignature(tuple):
@@ -567,15 +587,22 @@ class _RegionSignature(tuple):
 
 
 def set_regions(regions: Any) -> None:
-    global _watched
+    global _watched, _small_regions
     rects = tuple(dict.fromkeys(tuple(float(v) for v in rect) for rect in regions))
-    kept, first = _watched
-    if rects != kept:
-        _watched = rects, {rect: first[rect] for rect in rects if rect in first}
+    with _window_lock:
+        kept, first = _watched
+        if rects != kept:
+            _watched = rects, {rect: first[rect] for rect in rects if rect in first}
+            _small_regions = ()
 
 
 def shown_part() -> Region:
     return _shown_part
+
+
+def small_regions() -> tuple[int, ...]:
+    """화면을 줄여 찍은 뒤에도 따로 견주기에 너무 작은 네모 번호예요."""
+    return _small_regions
 
 
 def _note_part(shot: tuple[Image.Image, dict[str, Any]] | None) -> tuple[Image.Image, dict[str, Any]] | None:
@@ -662,6 +689,11 @@ def frame_signature(img: Image.Image) -> Any:
         return whole
     sig = _RegionSignature(whole)
     sig.spots = {rect: _spot(img, rect) for rect in rects}
+    global _small_regions
+    _, _, pw, ph = img.info.get("part") or _FULL
+    if first is _watched[1] and pw > 0 and ph > 0:
+        _small_regions = tuple(i for i, r in enumerate(rects, 1) if
+                               min(r[2] * img.width / pw, r[3] * img.height / ph) < _SPOT_MIN_PX)
     for rect, spot in sig.spots.items():
         if spot is not None:
             first.setdefault(rect, spot)
