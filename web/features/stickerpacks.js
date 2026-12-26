@@ -47,6 +47,7 @@
   let lastSig = "";
   let packOf = new Map(); // 스티커 id → 묶음 id
   let busy = false;
+  let importMax = 0;
   let unsaved = 0;
 
   /* ---------- 끈 묶음의 스티커를 흐리게 ---------- */
@@ -96,11 +97,22 @@
     memo.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && !ev.isComposing) memo.blur();
     });
-    exportBtn.addEventListener("click", () => {
-      const link = document.createElement("a");
-      link.href = `/api/stickerpacks/export?id=${encodeURIComponent(id)}`;
-      link.download = "";
-      link.click();
+    exportBtn.addEventListener("click", async () => {
+      await saving;
+      const pack = packs.find(p => p.id === id);
+      if (!pack || busy) return;
+      try {
+        const response = await fetch(`/api/stickerpacks/export?id=${encodeURIComponent(id)}`);
+        if (!response.ok) throw new Error((await response.json()).error || "묶음을 내보내지 못했어요.");
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(await response.blob());
+        link.download = `${pack.name}.zip`;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        if (importMax && pack.count > importMax) TW.toast(`다시 넣을 때는 그림을 ${importMax}개씩 나눠 주세요.`, "info");
+      } catch (err) {
+        TW.toast(`내보내지 못했어요. ${errorText(err)}`, "err");
+      }
     });
     removeBtn.addEventListener("click", () => remove(id));
     return { row, toggle, name, count, memo, exportBtn, removeBtn };
@@ -126,6 +138,7 @@
       item.name.title = pack.name;
       item.count.textContent = `${pack.count}개`;
       item.memo.setAttribute("aria-label", `${pack.name} 말투 메모`);
+      item.memo.disabled = busy;
       if (!unsaved && document.activeElement !== item.memo) item.memo.value = pack.memo;
       item.exportBtn.setAttribute("aria-label", `${pack.name} 내보내기`);
       item.exportBtn.disabled = busy || pack.count === 0;
@@ -140,10 +153,11 @@
     const mine = data && data.features && data.features.stickerpacks;
     if (data) noteStickers(data.stickers);
     if (!mine || !Array.isArray(mine.packs)) return;
+    importMax = mine.import_max || 0;
     const sig = JSON.stringify(mine);
     if (sig === lastSig) return;
     lastSig = sig;
-    packs = mine.packs;
+    packs = mine.packs.map((pack) => ({ ...pack })); // 다른 화면도 읽는 상태 원본은 바꾸지 않아요.
     const on = packs.reduce((sum, p) => sum + (p.on ? p.count : 0), 0);
     note.hidden = on <= mine.prompt_max;
     note.textContent = `켜진 스티커가 ${on}개예요. AI 에게는 묶음마다 고르게 ${mine.prompt_max}개까지만 알려 줘요.`;
@@ -166,9 +180,12 @@
 
   async function sendPatch(patch, okMsg) {
     try {
-      await TW.apiFetch("/api/stickerpacks/update", { method: "POST", body: patch });
+      const reply = await TW.apiFetch("/api/stickerpacks/update", { method: "POST", body: patch });
       const pack = packs.find((p) => p.id === patch.id);
-      if (pack) Object.assign(pack, patch);
+      if (pack) {
+        Object.assign(pack, reply?.pack || patch);
+        lastSig = ""; // 직전 상태와 같은 새 소식도 다시 받아요.
+      }
       if (okMsg) TW.toast(okMsg, "ok");
     } catch (err) {
       TW.toast(`묶음을 바꾸지 못했어요: ${errorText(err)}`, "err");
@@ -181,6 +198,7 @@
     const ask = `「${pack.name}」 묶음과 스티커 ${pack.count}개를 뺄까요?\n옛 대화에 나온 이 스티커도 안 보이게 돼요. 다시 쓸 거면 끄기만 하거나 먼저 내보내 두세요.`;
     if (!window.confirm(ask)) return;
     await work("빼는 중...", async () => {
+      await saving;
       await TW.apiFetch("/api/stickerpacks/delete", { method: "POST", body: { id } });
       TW.toast(`「${pack.name}」 묶음을 뺐어요.`, "ok");
     });

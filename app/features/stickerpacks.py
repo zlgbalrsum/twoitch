@@ -43,7 +43,7 @@ def bind(engine: Any, store: Any, hotkeys: Any) -> None:
 
 
 def state_extra() -> dict[str, Any] | None:
-    return {"packs": _store.sticker_pack_counts(), "prompt_max": PROMPT_STICKERS} if _store is not None else None
+    return {"packs": _store.sticker_pack_counts(), "prompt_max": PROMPT_STICKERS, "import_max": MAX_PACK_PICTURES} if _store is not None else None
 
 
 def active_stickers(cfg: dict[str, Any], stickers: Any) -> Any:
@@ -52,12 +52,12 @@ def active_stickers(cfg: dict[str, Any], stickers: Any) -> Any:
         return stickers
     off = {p["id"] for p in cfg.get("sticker_packs") or [] if not p["on"]}
     if off:
-        stickers = [s for s in stickers if s.get("pack") not in off]
+        stickers = [s for s in stickers if (s.get("pack") or "base") not in off]
     if len(stickers) <= PROMPT_STICKERS:
         return stickers
     groups: dict[str, list[Any]] = {}
     for st in stickers:
-        groups.setdefault(st.get("pack") or "", []).append(st)
+        groups.setdefault(st.get("pack") or "base", []).append(st)
     front: list[Any] = []
     back: list[Any] = []
     room = PROMPT_STICKERS
@@ -183,17 +183,31 @@ def _check_count(paths: Any) -> None:
         raise ValueError(f"한 묶음에는 그림을 {MAX_PACK_PICTURES}개까지 넣을 수 있어요. 이 묶음에는 {n}개가 있어요.")
 
 
-def _labels(files: list[tuple[PurePosixPath, bytes]]) -> tuple[str, dict[str, dict[str, Any]]]:
-    """내보낸 묶음의 이름표. 없거나 깨졌으면 파일 이름을 써요."""
-    raw = next((data for path, data in files if path.name.lower() == LIST_NAME), b"")
-    if not raw or len(raw) > MAX_LIST_BYTES:
-        return "", {}
-    try:
-        obj = json.loads(raw.decode("utf-8-sig"))
-        rows = {str(row["file"]): row for row in obj["stickers"] if isinstance(row, dict)}
-        return str(obj.get("name") or "").strip(), rows
-    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        return "", {}
+def _labels(files: list[tuple[PurePosixPath, bytes]]) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    """파일마다 같은 폴더의 이름표를 먼저 써요. 한 줄이 잘못돼도 나머지는 살려요."""
+    rows: dict[str, dict[str, Any]] = {}
+    name = memo = ""
+    for path, raw in sorted(files, key=lambda pair: len(pair[0].parts)):
+        if path.name.lower() != LIST_NAME or not raw or len(raw) > MAX_LIST_BYTES:
+            continue
+        try:
+            obj = json.loads(raw.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("stickers"), list):
+            continue
+        if not name:
+            name = str(obj.get("name") or "").strip()
+        if not memo:
+            memo = obj.get("memo") if isinstance(obj.get("memo"), str) else ""
+        for row in obj["stickers"]:
+            if isinstance(row, dict) and isinstance(row.get("file"), str):
+                try:
+                    child = _safe_path(row["file"])
+                except ValueError:
+                    continue
+                rows[unicodedata.normalize("NFC", (path.parent / child).as_posix())] = row
+    return name, memo, rows
 
 
 def _natural(path: PurePosixPath) -> list[Any]:
@@ -204,7 +218,7 @@ def _natural(path: PurePosixPath) -> list[Any]:
 def add_pack(store: Any, name: str, files: list[tuple[PurePosixPath, bytes]], skipped: list[str]) -> dict[str, Any]:
     from ..server import _PICTURE_LOCK, _remove_unused_picture, _store_by_hash
 
-    label, rows = _labels(files)
+    label, memo, rows = _labels(files)
     pictures: list[tuple[PurePosixPath, bytes]] = []
     pixels = same = 0
     for path, data in sorted((f for f in files if f[0].name.lower() != LIST_NAME), key=lambda f: _natural(f[0])):
@@ -224,8 +238,8 @@ def add_pack(store: Any, name: str, files: list[tuple[PurePosixPath, bytes]], sk
         except Exception:
             skipped.append(path.name)
             continue
-        row = rows.get(path.name, {})
-        key = (out, str(row.get("id") or ""))  # 이름표에 따로 적힌 스티커는 그림이 같아도 다른 스티커예요
+        row = rows.get(unicodedata.normalize("NFC",path.as_posix()), {})
+        key = (out, str(row.get("id") or "").strip().lower())  # 이름표에 따로 적힌 스티커는 그림이 같아도 다른 스티커예요
         if key in seen:
             same += 1
             continue
@@ -239,11 +253,12 @@ def add_pack(store: Any, name: str, files: list[tuple[PurePosixPath, bytes]], sk
         try:
             for item, out, ext in ready:
                 item["filename"] = _store_by_hash(folder, out, ext)
-            pack = store.add_sticker_pack(label or name, [item for item, _, _ in ready])
+            pack = store.add_sticker_pack(label or name, [item for item, _, _ in ready], memo=memo)
         except Exception:
             used = [s["filename"] for s in store.get_config().get("stickers") or []]
             for item, _, _ in ready:
-                _remove_unused_picture(folder, item.get("filename", ""), used)
+                if item.get("filename"):
+                    _remove_unused_picture(folder, item["filename"], used)
             raise
     return {"pack": pack, "count": len(ready), "same": same, "skipped": skipped}
 
@@ -300,12 +315,12 @@ def _post_add(handler: Any) -> None:
 def _post_update(handler: Any) -> None:
     body = handler._read_json()
     on, memo = body.get("on"), body.get("memo")
-    handler.server.config_store.update_sticker_pack(
+    changed = handler.server.config_store.update_sticker_pack(
         str(body.get("id") or ""),
         on=on if isinstance(on, bool) else None,
         memo=memo if isinstance(memo, str) else None,
     )
-    _tell(handler)
+    _tell(handler, pack=changed)
 
 
 def _post_delete(handler: Any) -> None:
@@ -330,7 +345,7 @@ def export_zip(store: Any, pack_id: str) -> tuple[str, bytes]:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
         for st in cfg["stickers"]:
-            if st["pack"] != pack_id:
+            if (st.get("pack") or "base") != pack_id:
                 continue
             try:
                 data = (store.path.parent / "stickers" / st["filename"]).read_bytes()
@@ -340,10 +355,10 @@ def export_zip(store: Any, pack_id: str) -> tuple[str, bytes]:
             # 번호를 앞에 붙여, 다시 넣어도 차례가 그대로이고 이름이 겹치지 않아요.
             fname = f"{len(rows) + 1:03d} {safe}.{st['filename'].rpartition('.')[2]}"
             zf.writestr(fname, data)
-            rows.append({"file": fname, **{k: st[k] for k in ("id", "name", "speaker", "hint")}})
+            rows.append({"file": fname, **{k: st.get(k, "") for k in ("id", "name", "speaker", "hint")}})
         if not rows:
             raise ValueError("이 묶음에는 내보낼 스티커가 없어요.")
-        zf.writestr(LIST_NAME, json.dumps({"name": pack["name"], "stickers": rows}, ensure_ascii=False, indent=1))
+        zf.writestr(LIST_NAME, json.dumps({"name": pack["name"], "memo": pack.get("memo", ""), "stickers": rows}, ensure_ascii=False, indent=1))
     return pack["name"], buf.getvalue()
 
 

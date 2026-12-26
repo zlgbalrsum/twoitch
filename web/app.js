@@ -2,6 +2,7 @@
   "use strict";
 
   // 모델 이름은 shared-info.js(생성 파일) 한 곳에서만 와요.
+  const BRAND = globalThis.BRAND; // 제품 이름은 brand.js(생성 파일) 한 곳에서만 와요.
   const CHAT = globalThis.SHARED_INFO.defaults.chat;
   const DEFAULT_ELEVEN_MODEL = globalThis.SHARED_INFO.defaults.voice.elevenlabs;
   const OPENAI_PRESETS = {
@@ -856,6 +857,7 @@
       method: options.method || "GET",
       headers: {},
     };
+    if (options.signal) opts.signal = options.signal;
     if (options.body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
@@ -876,6 +878,7 @@
       err.status = res.status;
       throw err;
     }
+    if (opts.signal?.aborted) throw new DOMException("취소된 요청이에요.", "AbortError");
     if (url === "/api/config") noteConfig(payload);
     return payload;
   }
@@ -940,7 +943,7 @@
     if (state.lastWindowThemeSent !== t) {
       state.lastWindowThemeSent = t;
       const seq = (state.windowThemeSeq += 1);
-      const appTitle = (document.title || "투위치").trim() || "투위치";
+      const appTitle = (document.title || BRAND.short).trim() || BRAND.short;
       apiFetch("/api/window/theme", {
         method: "POST",
         body: { theme: t, app_title: appTitle },
@@ -1851,7 +1854,7 @@
           dpr: getCurrentDpr(),
           aspect: state.dockAspect || "native",
           maximize_app: opts.maximizeApp !== false,
-          app_title: (document.title || "투위치").trim() || "투위치",
+          app_title: (document.title || BRAND.short).trim() || BRAND.short,
           client_id: PAGE_CLIENT_ID,
         },
       });
@@ -3260,6 +3263,15 @@
     return item.label;
   }
 
+  // 화면에서는 긴 이름만 줄여요. 고른 값과 읽기 도구에 전달하는 글은 온전히 남겨요.
+  function setChoiceName(button, name) {
+    const text = document.createElement("span");
+    text.className = "choice-name";
+    text.textContent = name;
+    button.appendChild(text);
+    button.title = text.textContent;
+  }
+
   function fillModelChips(provider, ids, notes, onPick) {
     const row = document.querySelector(`[data-model-chips="${provider}"]`);
     if (!row) return;
@@ -3269,7 +3281,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "pill-btn model-chip";
-      btn.textContent = notes[id] ? `${id} (${notes[id]})` : id;
+      setChoiceName(btn, notes[id] ? `${id} (${notes[id]})` : id);
       btn.dataset.modelProvider = provider;
       btn.dataset.modelId = id;
       btn.addEventListener("click", () => onPick(id));
@@ -5738,6 +5750,12 @@
   function dropTtsSource(source) {
     if (source && !source.stream) {
       try { URL.revokeObjectURL(source.url); } catch {}
+    } else if (source?.stream && source.url.startsWith("/api/tts/stream?ticket=")) {
+      const ticket = source.url.split("ticket=")[1];
+      fetch("/api/tts/stream/discard", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticket }),
+      }).catch(() => {}); // 창이 이미 닫혀도 표는 자동 만료돼요.
     }
   }
 
@@ -5801,6 +5819,7 @@
     const provider = item.provider || state.ttsProvider;
     const speakBody = {
       text: item.text,
+      ...(item.cacheOnly ? { cache_only: true } : {}),
       speaker: item.speaker || "",
       voice_id: item.voiceId || "",
       lang: item.lang || "",
@@ -5821,14 +5840,49 @@
       err.status = res.status;
       throw err;
     }
+    if (res.headers?.get?.("X-TTS-Cut") === "1") noteShortVoice(item);
     return res;
   }
 
+  function noteShortVoice(item) {
+    if (item.cutNotice) return;
+    item.cutNotice = true;
+    showToast("대사가 길어 앞부분만 읽어요. 전체 내용은 대화창에 남아 있어요.", "info");
+  }
+
   // 틀 수 있는 주소를 돌려줘요. stream 이면 한 번만 틀 수 있는 표이고, 아니면 다 받은 음성이에요.
-  // MP3 가 아니라 이어 틀 수 없으면 null 이에요. 옛 길로 받으면 이미 받고 있는 음성에 이어져 값이 또 나가지 않아요.
+  // 이어 틀 수 없는 형식도 같은 합성 건에서 끝까지 받아요.
   async function openTtsStream(item, controller) {
-    const got = await (await requestTts("/api/tts/stream", item, controller)).json();
-    if (!got.url) return null;
+    let got;
+    try {
+      got = await (await requestTts("/api/tts/stream", item, controller)).json();
+    } catch (err) {
+      if (controller?.signal.aborted) throw err;
+      if (![404, 405].includes(err.status)) err.synthesized = true;
+      throw err;
+    }
+    if (got?.cut) noteShortVoice(item);
+    if (got?.whole_url) {
+      try {
+        if (!String(got.whole_url).startsWith("/api/tts/stream?ticket=")) throw new Error();
+        const res = await fetch(got.whole_url, { signal: controller ? controller.signal : undefined });
+        if (!res.ok) throw new Error();
+        const blob = await res.blob();
+        if (!blob.size) throw new Error();
+        return { url: URL.createObjectURL(blob), effectiveSpeed: Number(got.speed) || 0, stream: false };
+      } catch (errRead) {
+        if (controller?.signal.aborted) throw errRead;
+        // 이미 합성한 건이라, 표가 만료됐거나 다 받지 못해도 추가 비용이 드는 요청을 하지 않아요.
+        const err = new Error("이미 만든 음성을 읽지 못했어요. 한 번 더 재생하면 요금이 들 수 있어요.");
+        err.synthesized = true;
+        throw err;
+      }
+    }
+    if (!got?.url) {
+      const err = new Error("음성 재생 주소를 받지 못했어요. 자동으로 다시 요청하지 않았어요.");
+      err.synthesized = true;
+      throw err;
+    }
     return { url: String(got.url), effectiveSpeed: Number(got.speed) || 0, stream: true };
   }
 
@@ -5839,7 +5893,12 @@
   }
 
   async function openTtsAudio(item, controller) {
-    if (item._prefetchError && TTS_NO_RETRY_STATUS.has(item._prefetchError.status)) {
+    if (item._prefetchKey && item._prefetchKey !== buildTtsCacheKey(item.provider || state.ttsProvider, item.text, item.voiceId || "", item.lang || "", item.speaker)) {
+      item._prefetchFailed = false;
+      item._prefetchError = null;
+      item._prefetchKey = "";
+    }
+    if (item._prefetchError) {
       throw item._prefetchError;
     }
     if (canStreamTts(item.provider || state.ttsProvider) && !item._prefetchFailed) {
@@ -5847,7 +5906,7 @@
         const source = await openTtsStream(item, controller);
         if (source) return source;
       } catch (err) {
-        if ((controller && controller.signal.aborted) || TTS_NO_RETRY_STATUS.has(err.status)) throw err;
+        if ((controller && controller.signal.aborted) || err.synthesized || TTS_NO_RETRY_STATUS.has(err.status)) throw err;
       }
     }
     return openTtsWhole(item, controller);
@@ -5857,7 +5916,7 @@
     clearTtsPrefetchTimer();
     if (runId !== state.ttsRunId) return;
     const next = state.ttsQueue[0];
-    if (!next || next.previewUrl || next._prefetchFailed) {
+    if (!next || next.previewUrl) {
       cancelTtsPrefetch();
       return;
     }
@@ -5866,7 +5925,11 @@
       cancelTtsPrefetch();
       return;
     }
-    const nextKey = buildTtsCacheKey(provider, next.text, next.voiceId || "", next.lang || "");
+    const nextKey = buildTtsCacheKey(provider, next.text, next.voiceId || "", next.lang || "", next.speaker);
+    if (next._prefetchFailed && next._prefetchKey === nextKey) return;
+    next._prefetchFailed = false;
+    next._prefetchError = null;
+    next._prefetchKey = nextKey;
     if (state.ttsBlobCache.has(nextKey)) {
       if (state.ttsPrefetch && state.ttsPrefetch.key !== nextKey) cancelTtsPrefetch();
       return;
@@ -5884,9 +5947,9 @@
         else dropTtsSource(source);
       })
       .catch((err) => {
-        if (!entry.aborted && runId === state.ttsRunId) {
+        if (!entry.aborted && !controller?.signal.aborted && runId === state.ttsRunId && next._prefetchKey === nextKey) {
           next._prefetchFailed = true;
-          if (err && TTS_NO_RETRY_STATUS.has(err.status)) next._prefetchError = err;
+          next._prefetchError = err || new Error("미리 받은 음성을 읽지 못했어요.");
         }
         if (state.ttsPrefetch === entry) state.ttsPrefetch = null;
       });
@@ -5910,7 +5973,7 @@
     if (!dropped.previewUrl) {
       const p = dropped.provider || state.ttsProvider;
       if (p !== "browser") {
-        const k = buildTtsCacheKey(p, dropped.text, dropped.voiceId || "", dropped.lang || "");
+        const k = buildTtsCacheKey(p, dropped.text, dropped.voiceId || "", dropped.lang || "", dropped.speaker);
         cancelTtsPrefetch(k);
       }
     }
@@ -6176,10 +6239,10 @@
     });
   }
 
-  function buildTtsCacheKey(provider, text, voiceId, lang) {
+  function buildTtsCacheKey(provider, text, voiceId, lang, speaker = "") {
     const speed = clampTtsSpeed(state.ttsSpeed);
     const normLang = lang === "same" || !VALID_TTS_SPEAKER_LANGS.has(lang) ? "" : lang;
-    const spec = { provider, text, speed, lang: normLang };
+    const spec = { provider, text, speed, lang: normLang, speaker };
     if (provider === "elevenlabs") {
       const normVal = el.elevenTextNorm ? String(el.elevenTextNorm.value || "auto").trim().toLowerCase() : "auto";
       spec.voice = voiceId;
@@ -6221,7 +6284,7 @@
       return;
     }
 
-    const cacheKey = buildTtsCacheKey(provider, text, voiceId, lang);
+    const cacheKey = buildTtsCacheKey(provider, text, voiceId, lang, item.speaker);
     const stopped = () => runId !== state.ttsRunId || state.ttsSkipRequested;
     let source = null;
     const cachedUrl = getTtsBlobCache(cacheKey);
@@ -6242,7 +6305,7 @@
     } else if (state.ttsPrefetch) {
       const next = state.ttsQueue[0];
       const nextKey = next && !next.previewUrl && (next.provider || state.ttsProvider) !== "browser"
-        ? buildTtsCacheKey(next.provider || state.ttsProvider, next.text, next.voiceId || "", next.lang || "")
+        ? buildTtsCacheKey(next.provider || state.ttsProvider, next.text, next.voiceId || "", next.lang || "", next.speaker)
         : "";
       if (!nextKey || state.ttsPrefetch.key !== nextKey) cancelTtsPrefetch();
     }
@@ -6282,7 +6345,8 @@
       showToast(`음성 재생 실패: ${result.error || `HTTP ${result.status}`}`, "err");
       return;
     }
-    source = await open(openTtsWhole);
+    // 표를 받은 뒤의 실패는 이미 값이 나간 건일 수 있어요. 저장해 둔 소리만 찾아요.
+    source = await open((line, control) => openTtsWhole({ ...line, cacheOnly: true }, control));
     if (source && !stopped()) await play(source);
   }
 
@@ -6739,7 +6803,7 @@
       btn.dataset.cohost = sp;
       btn.disabled = isSolo;
       btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-      btn.textContent = sp;
+      setChoiceName(btn, sp);
       btn.addEventListener("click", () => {
         if (state.pilotCohostMode === "solo") return;
         const cur = new Set(state.pilotCohosts);
@@ -7312,6 +7376,10 @@
     return document.querySelector(".modal-backdrop:not([hidden])");
   }
 
+  function canCaptureKey(ev) {
+    return !ev.isComposing && !isEditableTarget(ev.target) && !getOpenModal();
+  }
+
   function trapModalTab(ev) {
     const modal = getOpenModal();
     if (!modal || ev.key !== "Tab") return false;
@@ -7867,7 +7935,7 @@
       resetSessionDeleteConfirm();
       closeSessionRename();
       state.sessionDeleteConfirmId = id;
-      el.btnSessionDelete.textContent = "삭제 확인";
+      el.btnSessionDelete.textContent = el.btnSessionDelete.parentElement.dataset.confirm;
       el.btnSessionDelete.classList.add("is-confirming");
       showToast("삭제하려면 2초 안에 한 번 더 누르세요.", "warn");
       state.sessionDeleteConfirmTimer = window.setTimeout(resetSessionDeleteConfirm, SESSION_DELETE_CONFIRM_MS);
@@ -7966,7 +8034,7 @@
     const fmt = rawFmt === "txt" || rawFmt === "json" ? rawFmt : "md";
     triggerFileDownload(
       `/api/sessions/export?id=${encodeURIComponent(String(sid))}&format=${encodeURIComponent(fmt)}`,
-      `twoitch-chat.${fmt}`
+      `${BRAND.slug}-chat.${fmt}`
     );
   }
 
@@ -8071,17 +8139,19 @@
     saveMemory("");
   }
 
-  async function savePartialConfig(patch, okMsg) {
+  async function savePartialConfig(patch, okMsg, signal) {
     try {
-      const updated = await apiFetch("/api/config", { method: "POST", body: patch });
+      const updated = await apiFetch("/api/config", { method: "POST", body: patch, signal });
+      if (signal?.aborted) return false;
       if (okMsg) showToast(okMsg, "ok");
       showAdjusted(updated);
       noteHeldKeys(updated && updated.held_keys);
       return true;
     } catch (err) {
+      if (signal?.aborted) return false;
       showToast(`설정 저장 실패: ${formatError(err)}`, "err");
       try {
-        const cfg = await apiFetch("/api/config");
+        const cfg = await apiFetch("/api/config", { signal });
         if (cfg && typeof cfg === "object" && patch && typeof patch === "object") {
           const rollback = {};
           for (const k of Object.keys(patch)) {
@@ -8839,7 +8909,7 @@
       btn.type = "button";
       btn.className = "speaker-chip";
       btn.dataset.speakerVal = value;
-      btn.textContent = label;
+      setChoiceName(btn, label);
       btn.setAttribute("aria-pressed", state.activeSpeaker === value ? "true" : "false");
       btn.addEventListener("click", () => {
         state.activeSpeaker = state.activeSpeaker === value ? "" : value;
@@ -8978,12 +9048,15 @@
         if (item && String(item.key || "") === id) {
           const prov = item.provider || state.ttsProvider;
           if (!item.previewUrl && prov !== "browser") {
-            const oldKey = buildTtsCacheKey(prov, item.text, item.voiceId || "", item.lang || "");
+            const oldKey = buildTtsCacheKey(prov, item.text, item.voiceId || "", item.lang || "", item.speaker);
             cancelTtsPrefetch(oldKey);
           }
           if (clean) {
             item.text = clean;
             item._prefetchFailed = false;
+            item._prefetchError = null;
+            item._prefetchKey = "";
+            item.cutNotice = false;
             kept.push(item);
           } else {
             cleanupDroppedTtsItem(item);
@@ -9216,6 +9289,8 @@
     saveBtn.addEventListener("click", save);
     cancelBtn.addEventListener("click", () => cancelInlineMessageEdit(row));
     ta.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
+      if (ev.key === "Escape" && el.stickerPopover && !el.stickerPopover.hidden) return;
       if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
         save();
@@ -9453,7 +9528,7 @@
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "pill-btn";
-          btn.textContent = phrase;
+          setChoiceName(btn, phrase);
           btn.addEventListener("click", () => dispatchChatText(phrase, phrase));
           frag.appendChild(btn);
         }
@@ -10087,7 +10162,7 @@
       const res = await apiFetch(`/api/config/import${withAddresses ? "?addresses=1" : ""}`, { method: "POST", body: parsed });
       await loadConfig({ forceControls: true });
       await syncState();
-      showToast(`설정 ${res.applied_keys.length}개를 불러왔어요. 전 설정은 %LOCALAPPDATA%\\game-buddy 폴더의 ${res.backup} 에 있어요. 되돌리려면 그 파일을 「설정 불러오기」 하세요.`, "ok");
+      showToast(`설정 ${res.applied_keys.length}개를 불러왔어요. 전 설정은 자료 폴더의 ${res.backup} 에 있어요. 되돌리려면 그 파일을 「설정 불러오기」 하세요.`, "ok");
       showAdjusted(res);
     } catch (err) {
       showToast(`설정 불러오기 실패: ${formatError(err)}`, "err");
@@ -10339,6 +10414,8 @@
         applySpeakerFilter();
       });
       el.chatSearchInput.addEventListener("keydown", (ev) => {
+        if (ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
+        if (ev.key === "Escape" && el.stickerPopover && !el.stickerPopover.hidden) return;
         if (ev.key === "Enter" && !ev.isComposing) {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           stepChatSearchMatch(ev.shiftKey ? -1 : 1);
@@ -10525,6 +10602,7 @@
     if (el.btnSessionRenameCancel) el.btnSessionRenameCancel.addEventListener("click", closeSessionRename);
     if (el.sessionRenameInput) {
       el.sessionRenameInput.addEventListener("keydown", (ev) => {
+        if (ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
         if (ev.key === "Enter" && !ev.isComposing) {
           ev.preventDefault();
           saveSessionRename();
@@ -10535,6 +10613,14 @@
       });
     }
     if (el.btnSessionDelete) el.btnSessionDelete.addEventListener("click", deleteSession);
+    el.speakerChips?.addEventListener("wheel", (event) => {
+      if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return;
+      const row = event.currentTarget;
+      if (row.scrollWidth <= row.clientWidth) return;
+      const start = row.scrollLeft;
+      row.scrollLeft += event.deltaY * (event.deltaMode === 2 ? row.clientWidth : event.deltaMode === 1 ? row.clientHeight : 1);
+      if (row.scrollLeft !== start) event.preventDefault();
+    }, { passive: false });
     if (el.btnDupSession) el.btnDupSession.addEventListener("click", duplicateSession);
     if (el.btnExportSession) el.btnExportSession.addEventListener("click", exportSession);
 
@@ -11122,7 +11208,7 @@
     el.btnSaveLog.addEventListener("click", saveChatLog);
     if (el.btnExportConfig) {
       el.btnExportConfig.addEventListener("click", () => {
-        triggerFileDownload("/api/config/export", "twoitch-config.json");
+        triggerFileDownload("/api/config/export", `${BRAND.slug}-config.json`);
       });
     }
     if (el.btnImportConfig) {
@@ -11195,12 +11281,18 @@
 
     document.addEventListener("keydown", (ev) => {
       if (trapModalTab(ev)) return;
+      if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Escape" && el.shortcutsModal && !el.shortcutsModal.hidden) {
         closeShortcutsModal();
         return;
       }
       if (ev.key === "Escape" && el.pilotLogModal && !el.pilotLogModal.hidden) {
         closePilotLogModal();
+        return;
+      }
+      if (ev.key === "Escape" && getOpenModal()) return;
+      if (ev.key === "Escape" && el.stickerPopover && !el.stickerPopover.hidden) {
+        closeStickerPopover();
         return;
       }
       if (ev.key === "Escape" && state.activeEditRow) {
@@ -11213,10 +11305,6 @@
         if (el.chatSearchInput) el.chatSearchInput.value = "";
         applySpeakerFilter();
         renderSpeakerBar();
-        return;
-      }
-      if (ev.key === "Escape" && el.stickerPopover && !el.stickerPopover.hidden) {
-        closeStickerPopover();
         return;
       }
       if (ev.key === "Escape" && !isDesktop() && el.app.dataset.sidebar === "open") {
@@ -11234,16 +11322,14 @@
         return;
       }
       if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.isComposing && !isEditableTarget(ev.target)) {
+        if (getOpenModal() && (!el.shortcutsModal || el.shortcutsModal.hidden)) return;
         if (typeof ev.preventDefault === "function") ev.preventDefault();
         if (el.shortcutsModal && !el.shortcutsModal.hidden) closeShortcutsModal();
         else openShortcutsModal();
         return;
       }
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && String(ev.key || "").toLowerCase() === "f") {
-        const modalOpen = Boolean(
-          (el.shortcutsModal && !el.shortcutsModal.hidden) ||
-          (el.pilotLogModal && !el.pilotLogModal.hidden)
-        );
+        const modalOpen = Boolean(getOpenModal());
         const hasChat = Boolean(el.chatList && el.chatList.children.length > 0);
         if (!modalOpen && (hasChat || state.chatSearchOpen || state.chatSearchQuery)) {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
@@ -11256,7 +11342,9 @@
           return;
         }
       }
-      if (ev.key === hotkeyName("capture") && !state.hotkeys.f8) {
+      // 조합키는 기능 쪽에서 한 번만 받아요. 멈추는 키는 글을 쓰는 중에도 쓸 수 있어요.
+      if (!ev.key || ev.defaultPrevented || ev.repeat || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (ev.key === hotkeyName("capture") && !state.hotkeys.f8 && canCaptureKey(ev)) {
         ev.preventDefault();
         captureNow();
       } else if (ev.key === hotkeyName("pause") && !state.hotkeys.f9) {
@@ -11326,6 +11414,7 @@
 
   window.TW = Object.freeze({
     apiFetch,
+    canCaptureKey,
     getConfig: () => featureHooks.config.last || {}, // 마지막으로 받은 설정(고쳐 쓰지 않아요)
     patchConfig: savePartialConfig, // (바꿀 값, 다 됐을 때 알릴 말) → 저장됐는지. 실패하면 스스로 알려요
     onConfig: (fn) => hookFeature(featureHooks.config, fn),
