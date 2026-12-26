@@ -420,11 +420,13 @@ _EXCLUDED_FALLBACK_SPEAKERS = frozenset(
 class LLMError(RuntimeError):
     """마스킹된 LLM 호출 오류."""
 
-    def __init__(self, message: str, status_code: int | None = None, code: str = "", retry_after: float | None = None) -> None:
+    def __init__(self, message: str, status_code: int | None = None, code: str = "", retry_after: float | None = None,
+                 *, response_accepted: bool = False) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code  # 서버가 준 오류 이름 (예: flex_unavailable)
         self.retry_after = retry_after
+        self.response_accepted = response_accepted
 
 
 def clear_token_cache() -> None:
@@ -617,7 +619,7 @@ def _loads(raw: str) -> Any:
 
 
 _JSON_STR = r'"(?:[^"\\]|\\.)*"'
-_MISSING_TEXT_KEY_RE = re.compile(rf'(\{{\s*(?:"(?:speaker|tts)"\s*:\s*{_JSON_STR}\s*,\s*)+)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
+_MISSING_TEXT_KEY_RE = re.compile(rf'(\{{\s*(?:"(?:speaker|tts)"\s*:\s*(?:{_JSON_STR}|null)\s*,\s*)+)(?={_JSON_STR}\s*[,}}])', re.DOTALL)
 
 
 def _is_unfinished_json(raw: str) -> bool:
@@ -650,7 +652,7 @@ def strip_think_block(text: str) -> str:
         return raw[closes[0].end() :] if closes else ""
     # 여는 태그를 빼고 닫는 태그만 보내는 서버도 있습니다. 생각 글에 JSON 초안이 섞여 있으면
     # 태그 바로 뒤에서 진짜 답이 시작할 때만 뗍니다(답 글 속에 적힌 태그 글자는 건드리지 않아요).
-    if closes and '"messages"' not in raw[: closes[0].start()]:
+    if closes and '"messages"' not in raw[: closes[0].start()] and not raw.lstrip().startswith(("{", "[", chr(96))):
         return raw[closes[0].end() :]
     for close in reversed(closes):
         if _ANSWER_START_RE.match(raw, close.end()):
@@ -712,8 +714,7 @@ def _to_gemini_stream_url(url: str) -> str:
     return out
 
 
-_NOT_KEY_RE = re.compile(r"[^\w-]")
-_MAX_KEY_LEN = 16
+_NOT_KEY_RE = re.compile(r"[^\w.-]")
 
 
 class IncrementalMessageExtractor:
@@ -776,7 +777,7 @@ class IncrementalMessageExtractor:
         self._obj_text_dirty = False
         cur_text = "".join(self._obj_text_decoded)
         cur_speaker = self._obj_speaker_so_far
-        if not cur_text or (cur_text == self._obj_last_emitted_text and cur_speaker == self._obj_last_emitted_speaker):
+        if not cur_text.strip() or (cur_text == self._obj_last_emitted_text and cur_speaker == self._obj_last_emitted_speaker):
             return
         self._obj_last_emitted_text = cur_text
         self._obj_last_emitted_speaker = cur_speaker
@@ -799,7 +800,7 @@ class IncrementalMessageExtractor:
             decoded = json.loads(f'"{"".join(self._obj_key_buf)}"', strict=False)
         except ValueError:
             return  # \uXXXX 가 아직 덜 왔어요
-        if "\ud800" <= decoded[-1:] <= "\udbff" or not (len(decoded) > _MAX_KEY_LEN or _NOT_KEY_RE.search(decoded)):
+        if "\ud800" <= decoded[-1:] <= "\udbff" or not (_NOT_KEY_RE.search(decoded) or re.search(r"[가-힣ぁ-ヿ一-龥]{5}", decoded)):
             return
         self._obj_key_buf.clear()
         self._obj_capturing_key = False
@@ -900,7 +901,7 @@ class IncrementalMessageExtractor:
                                 self._obj_key_buf.clear()
                                 self._obj_capturing_key = False
                                 try:
-                                    dec_ok = json.loads(f'"{raw_ok}"')
+                                    dec_ok = json.loads(f'"{raw_ok}"', strict=False)
                                 except Exception:
                                     dec_ok = raw_ok
                                 self._obj_last_key = dec_ok if isinstance(dec_ok, str) else ""
@@ -909,7 +910,7 @@ class IncrementalMessageExtractor:
                                 self._obj_speaker_raw.clear()
                                 self._obj_capturing_field = ""
                                 try:
-                                    dec_sp = json.loads(f'"{raw_sp}"')
+                                    dec_sp = json.loads(f'"{raw_sp}"', strict=False)
                                 except Exception:
                                     dec_sp = raw_sp
                                 if isinstance(dec_sp, str):
@@ -944,7 +945,7 @@ class IncrementalMessageExtractor:
                                 if self._obj_last_key == "speaker":
                                     self._obj_capturing_field = "speaker"
                                     self._obj_speaker_raw.clear()
-                                elif self._obj_last_key == "text":
+                                elif self._obj_last_key in ("text", "content", "message"):
                                     self._obj_capturing_field = "text"
                                     self._obj_text_decoded.clear()
                                     self._obj_u_buf = None
@@ -970,7 +971,7 @@ class IncrementalMessageExtractor:
                                 parsed = _loads(raw_obj)
                             except Exception:
                                 parsed = None
-                            if isinstance(parsed, dict):
+                            if isinstance(parsed, dict) and _coerce_message_list(parsed, ""):
                                 self.count += 1
                                 emitted.append(parsed)
                                 if self._on_message is not None:
@@ -1012,7 +1013,7 @@ class IncrementalMessageExtractor:
                         self._key_buf.clear()
                         self._capturing_key = False
                         try:
-                            dec_k = json.loads(f'"{raw_k}"')
+                            dec_k = json.loads(f'"{raw_k}"', strict=False)
                         except Exception:
                             dec_k = raw_k
                         self._last_key = dec_k if isinstance(dec_k, str) else ""
@@ -1065,6 +1066,11 @@ class IncrementalMessageExtractor:
                     self._after_root_colon = False
                 elif ch == "}":
                     self._depth = 0
+                    if not self.count:
+                        self._root_seen = False
+                        self._expect_root_key = self._after_root_colon = False
+                        self._last_key = ""
+                        continue
                     self._done = True
                     break
             else:
@@ -1153,7 +1159,7 @@ def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]
     if isinstance(obj, dict):
         if isinstance(obj.get("messages"), list):
             items = obj["messages"]
-        elif isinstance(obj.get("text"), str):
+        elif any(isinstance(obj.get(k), str) for k in ("text", "content", "message")):
             items = [obj]
     elif isinstance(obj, list):
         items = obj
@@ -1174,6 +1180,44 @@ def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]
         elif isinstance(item, str) and item.strip():
             result.append({"speaker": default_speaker, "text": item.strip()})
     return result
+
+
+def _recover_incomplete_lines(body: str, default_speaker: str) -> list[dict[str, str]]:
+    """끊긴 응답에서 대사만 읽어요. 조작 명령을 고쳐 만들지 않아요."""
+    if not body.startswith(("{", "[")):
+        return []
+    closing: list[str] = []
+    quoted = escape = False
+    for char in body:
+        if quoted:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "{[":
+            closing.append("}" if char == "{" else "]")
+            if len(closing) > 64:
+                return []
+        elif char in "}]":
+            if not closing or closing.pop() != char:
+                return []
+    if not closing:
+        return []
+    if quoted:
+        body = body[:-1] if escape else re.sub(r"(?<!\\)\\u[0-9a-fA-F]{0,3}$", "", body)
+        body += '"'
+    try:
+        obj = _loads(body.rstrip().removesuffix(",") + "".join(reversed(closing)))
+    except ValueError:
+        return []
+    if isinstance(obj, dict) and "messages" not in obj and "action" in obj:
+        return []
+    result = _coerce_message_list(obj, default_speaker)
+    return [{k: v.encode("utf8", "ignore").decode("utf8") for k, v in item.items()} for item in result]
 
 
 def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[dict[str, str]]:
@@ -1197,6 +1241,8 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
         except Exception:
             pass
         # 앞뒤 잡설이 붙은 경우 첫 { ~ 마지막 } 시도
+        if recovered := _recover_incomplete_lines(cand, default_speaker):
+            return recovered
         lb = cand.find("{")
         rb = cand.rfind("}")
         if lb != -1 and rb > lb:
@@ -1213,10 +1259,12 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
     if not plain:
         return []
 
-    looks_like_json = plain.startswith(("{", "[{", '["')) or bool(
+    looks_like_json = plain.startswith("{") or bool(re.match(r'^\[\s*[\{"]', plain)) or bool(
         re.search(r'"(?:messages|action)"\s*:', plain)
     )
     if looks_like_json:
+        if recovered := _recover_incomplete_lines(plain, default_speaker):
+            return recovered
         decoder = json.JSONDecoder(strict=False)
         salvaged: list[dict[str, str]] = []
         pos = 0
@@ -1231,7 +1279,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
                 continue
             if isinstance(obj, dict) and isinstance(obj.get("messages"), list):
                 salvaged.extend(_coerce_message_list(obj, default_speaker))
-            elif isinstance(obj, dict) and isinstance(obj.get("text"), str) and obj.get("text", "").strip():
+            elif isinstance(obj, dict) and any(isinstance(obj.get(k), str) for k in ("text", "content", "message")):
                 if not any(k in obj for k in ("direction", "amount", "needs_confirm")):
                     salvaged.extend(_coerce_message_list(obj, default_speaker))
             pos = max(brace + 1, end)
@@ -1239,7 +1287,7 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
             return salvaged
 
     line_msgs: list[dict[str, str]] = []
-    for raw_line in plain.splitlines():
+    for raw_line in re.split(r"\r\n|\r|\n", plain):
         line = raw_line.strip().lstrip("-*•").strip()
         if not line or _JSON_PUNCT_ONLY_RE.match(line):
             continue
@@ -1341,7 +1389,10 @@ def _refusal_info(resp: requests.Response) -> dict[str, Any]:
     """거절 답에서 오류 이름과, 서버가 쉬라고 한 초를 그대로 읽습니다."""
     out: dict[str, Any] = {}
     try:
-        err = (response_json(resp) or {}).get("error")
+        payload = response_json(resp) or {}
+        if isinstance(payload, list):
+            payload = payload[0] if payload else {}
+        err = payload.get("error")
         out["code"] = str(err.get("code") or "") if isinstance(err, dict) else ""
     except Exception:
         pass
@@ -1425,13 +1476,22 @@ def read_usage(data: Any) -> dict[str, int] | None:
     return None
 
 
+def _refusal_text(msg: dict[str, Any]) -> str:
+    found = msg.get("refusal")
+    if isinstance(found, str) and found:
+        return found
+    parts = msg.get("content")
+    return "".join(str(p.get("refusal") or p.get("text") or "") for p in parts
+                   if isinstance(p, dict) and p.get("type") == "refusal") if isinstance(parts, list) else ""
+
+
 def _raise_empty_openai(finish_reason: Any, has_reasoning: bool, refusal: str = "") -> None:
     if refusal.strip():
         # 답 틀을 함께 보내면 거절하는 말이 본문이 아니라 refusal 칸으로 와요.
         raise LLMError(f"AI가 이 요청에는 답하지 않겠다고 했어요: {refusal.strip()[:300]}")
     fr = str(finish_reason or "").strip()
-    if fr == "content_filter":
-        raise LLMError("안전 필터로 응답이 차단되었습니다 (content_filter).")
+    if fr == "content_filter" or fr in _GEMINI_SAFETY_REASONS:
+        raise LLMError(f"안전 필터로 응답이 차단되었습니다 ({fr}).")
     if has_reasoning or fr in ("length", "max_tokens", "MAX_TOKENS"):
         raise LLMError(_THINKING_LIMIT_MSG)
     raise LLMError(f"AI 응답 본문이 비어 있습니다 (finish_reason={fr or 'unknown'}).")
@@ -1455,8 +1515,8 @@ def _extract_openai_text(data: dict[str, Any]) -> str:
         raise LLMError("응답 메시지 형식이 올바르지 않습니다.")
     text, has_list_reasoning = _extract_openai_parts(msg.get("content"))
     has_reasoning = has_list_reasoning or bool(msg.get("reasoning_content") or msg.get("reasoning"))
-    if not text.strip():
-        _raise_empty_openai(finish_reason, has_reasoning, str(msg.get("refusal") or ""))
+    if not strip_think_block(text).strip():
+        _raise_empty_openai(finish_reason, has_reasoning or bool(text.strip()), _refusal_text(msg))
     return text
 
 
@@ -1482,16 +1542,16 @@ def _extract_gemini_text(data: dict[str, Any]) -> str:
             if isinstance(p.get("text"), str):
                 texts.append(p["text"])
     joined = "".join(texts)
-    if not joined.strip():
+    if not strip_think_block(joined).strip():
         if finish in _GEMINI_SAFETY_REASONS:
             raise LLMError(f"안전 필터로 응답이 차단되었습니다 ({finish}).")
-        if has_thought or finish == "MAX_TOKENS":
+        if has_thought or joined.strip() or finish == "MAX_TOKENS":
             raise LLMError(_THINKING_LIMIT_MSG)
         raise LLMError(f"AI 응답 본문이 비어 있습니다 ({finish or 'unknown'}).")
     return joined
 
 
-def _parse_sse_openai_text(raw_text: str) -> str | None:
+def _parse_sse_openai_text(raw_text: str, warn: Any = None) -> str | None:
     """SSE(text/event-stream) 응답에서 choices[0].delta.content를 복원합니다."""
     if not raw_text:
         return None
@@ -1500,6 +1560,7 @@ def _parse_sse_openai_text(raw_text: str) -> str | None:
     finish_reason: Any = None
     has_reasoning = False
     refusal = ""
+    block = error = ""
     for raw_line in re.split(r"\r\n|\r|\n", raw_text):  # splitlines 는 답 속의 U+2028 에서도 줄을 끊어요.
         line = raw_line.strip()
         if not line.startswith("data:"):
@@ -1517,16 +1578,21 @@ def _parse_sse_openai_text(raw_text: str) -> str | None:
         if not isinstance(obj, dict):
             continue
         parsed_any = True
+        if obj.get("error"):
+            error = _extract_error_from_dict(obj) or "서버가 응답을 중단했어요."
+        feedback = obj.get("promptFeedback")
+        if isinstance(feedback, dict):
+            block = str(feedback.get("blockReason") or block)
         choices = obj.get("choices")
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             c0 = choices[0]
-            if c0.get("finish_reason") is not None:
+            if c0.get("finish_reason"):
                 finish_reason = c0.get("finish_reason")
             delta = c0.get("delta")
             if isinstance(delta, dict):
                 if delta.get("reasoning_content") or delta.get("reasoning"):
                     has_reasoning = True
-                refusal += str(delta.get("refusal") or "")
+                refusal += _refusal_text(delta)
                 part_txt, list_rsn = _extract_openai_parts(delta.get("content"))
                 if list_rsn:
                     has_reasoning = True
@@ -1547,8 +1613,17 @@ def _parse_sse_openai_text(raw_text: str) -> str | None:
     if not parsed_any:
         return None
     joined = "".join(chunks)
-    if not joined.strip():
-        _raise_empty_openai(finish_reason, has_reasoning, refusal)
+    if not strip_think_block(joined).strip():
+        if error:
+            raise LLMError(f"API 스트리밍 오류: {error}")
+        if block:
+            raise LLMError(f"안전 필터로 응답이 차단되었습니다 ({block}).")
+        _raise_empty_openai(finish_reason, has_reasoning or bool(joined.strip()), refusal)
+    if callable(warn):
+        if error or block or refusal or finish_reason == "content_filter" or finish_reason in _GEMINI_SAFETY_REASONS:
+            warn("서버가 응답을 멈춰 받은 대사까지만 보여 드려요.")
+        elif str(finish_reason or "").lower() in ("length", "max_tokens"):
+            warn(_TRUNCATED_MSG)
     return joined
 
 
@@ -1926,7 +2001,7 @@ def call_llm(
         if not key:
             raise LLMError("API 키가 설정되어 있지 않습니다.")
         base = str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
-        model = str(cfg.get("gemini_model") or models_table.GEMINI_CHAT).strip()
+        model = speed.model_of(cfg)
         mod_q = urllib.parse.quote(model, safe="")
         url = base.replace("{model}", mod_q)
         if not url.endswith(":generateContent"):
@@ -1941,7 +2016,7 @@ def call_llm(
         if not key and not is_local_url(base):
             raise LLMError("API 키가 설정되어 있지 않습니다.")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-        model = str(cfg.get("openai_model") or models_table.OPENAI_CHAT).strip()
+        model = speed.model_of(cfg)
         detail = str(cfg.get("openai_detail") or "auto").strip()
         if detail not in ("auto", "low", "high"):
             detail = "auto"
@@ -2001,7 +2076,7 @@ def call_llm(
         way_body, way_headers = speed.request_extras(cfg, way)
         payload.update(way_body)
         headers.update(way_headers)
-        if way_headers:
+        if way != "standard" and way_headers:
             # Vertex 는 정한 시간에 서버가 스스로 거절하게 하고(글이 나오기 전 거절은 값이 안 나가요) 우리는 1분 더 기다려요.
             headers["X-Server-Timeout"] = str(int(timeout))
     # 반값 길은 첫 글자까지 몇 분이 걸려요. 연결 자체가 안 되는 것은 빨리 알아차립니다.
@@ -2012,7 +2087,7 @@ def call_llm(
     think_cache_key: tuple[str, str, str] | None = None
     media_cache_key: tuple[str, str, str] | None = None
     if provider in ("gemini_native", "vertex_sa"):
-        g_model = str(cfg.get("vertex_model" if provider == "vertex_sa" else "gemini_model") or models_table.GEMINI_CHAT).strip()
+        g_model = speed.model_of(cfg)
         g_base = _schema_cache_base(
             str(cfg.get("vertex_base_url") or url) if provider == "vertex_sa" else str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com/v1beta")
         )
@@ -2121,6 +2196,13 @@ def call_llm(
     cancel_fn = should_cancel if callable(should_cancel) else None
     token_refreshed = False
     tried_param_fixes: set[str] = set()
+
+    announced = False
+    def _opened() -> None:
+        nonlocal announced
+        if not announced and callable(on_open):
+            announced = True
+            on_open()
 
     def _finish(raw_text: str) -> str:
         body = strip_think_block(raw_text)
@@ -2309,8 +2391,8 @@ def call_llm(
                 use_stream = False
                 media_doubt = False  # 바뀐 것이 두 가지라 크기 칸 탓인지 몰라요. 다음 요청에서 가려요.
                 continue
-            if resp.status_code < 400 and callable(on_open):
-                on_open()
+            if not use_stream and resp.status_code < 400:
+                _opened()
             if use_stream and resp.status_code < 400:
                 def _try_extract_nonstream_json(r_obj: Any, collected_lines: list[str] | None = None) -> str | None:
                     cands_obj: list[Any] = []
@@ -2369,6 +2451,7 @@ def call_llm(
                     finally:
                         _close_resp(resp)
                     if parsed_direct is not None:
+                        _opened()
                         _record_schema_mode()
                         return _finish(parsed_direct)
                     if way != "standard":
@@ -2423,7 +2506,7 @@ def call_llm(
                                 if not parsed_any and raw_non_sse_chars < 2_000_000:
                                     raw_non_sse_lines.append(line)
                                     raw_non_sse_chars += len(line) + 1
-                                elif parsed_any and len(tail_lines) < 50 and (tail_lines or line.startswith("{")):
+                                elif parsed_any and len(tail_lines) < 50 and (tail_lines or line.startswith(("{", "["))):
                                     tail_lines.append(line)
                                 continue
                             data_str = line[5:].strip()
@@ -2440,6 +2523,8 @@ def call_llm(
                             if not isinstance(ev_obj, dict):
                                 continue
                             parsed_any = True
+                            if ev_obj.get("choices") or ev_obj.get("candidates") or ev_obj.get("error"):
+                                _opened()
                             served_way = speed.read_served(way_conn, ev_obj) or served_way
                             if read_usage(ev_obj) is not None:
                                 usage_event = ev_obj  # 조각마다 누계를 보내는 서버가 있어 마지막 것만 써요.
@@ -2475,13 +2560,13 @@ def call_llm(
                                 choices = ev_obj.get("choices")
                                 if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                                     c0 = choices[0]
-                                    if c0.get("finish_reason") is not None:
+                                    if c0.get("finish_reason"):
                                         finish_reason = c0.get("finish_reason")
                                     delta = c0.get("delta")
                                     if isinstance(delta, dict):
                                         if delta.get("reasoning_content") or delta.get("reasoning"):
                                             has_reasoning = True
-                                        refusal_text += str(delta.get("refusal") or "")
+                                        refusal_text += _refusal_text(delta)
                                         ptxt, list_rsn = _extract_openai_parts(delta.get("content"))
                                         if list_rsn:
                                             has_reasoning = True
@@ -2499,8 +2584,11 @@ def call_llm(
                     if tail_lines and not stream_error_msg:
                         # 답을 쓰다가 서버 제한 시간이 넘으면 오류가 data: 없이 맨 끝에 붙어 와요.
                         try:
-                            tail_err = json.loads("\n".join(tail_lines)).get("error")
-                            stream_error_msg = str(tail_err.get("message") or tail_err.get("status") or tail_err)[:400]
+                            tail = json.loads("\n".join(tail_lines))
+                            if isinstance(tail, list):
+                                tail = next((v for v in tail if isinstance(v, dict) and v.get("error")), {})
+                            if isinstance(tail, dict) and tail.get("error"):
+                                stream_error_msg = _extract_error_from_dict(tail)
                         except (ValueError, AttributeError):
                             pass
                     if not cancelled and not parsed_any and not chunks and (iter_not_iterable or not is_sse_ctype):
@@ -2509,12 +2597,14 @@ def call_llm(
                     cancelled = True
                     handed_off = True
                 except Exception as exc:
-                    if isinstance(exc, requests.Timeout) or "timed out" in str(exc).lower():
-                        if not chunks:
-                            raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets)) from exc
+                    if isinstance(exc, (requests.Timeout, TimeoutError)) or "timed out" in str(exc).lower():
+                        if not strip_think_block("".join(chunks)).strip():
+                            # 이미 성공 응답을 받았어요. 첫 글자가 안 왔어도 요청이 처리 중일 수 있어요.
+                            raise LLMError(redact(f"API 응답 시간이 초과되었습니다 ({timeout}초).", secrets),
+                                           response_accepted=True) from exc
                         interrupted = "답변이 오다가 멈춰서 받은 데까지만 보여 드려요."
                     elif isinstance(exc, requests.RequestException):
-                        if not chunks:
+                        if not strip_think_block("".join(chunks)).strip():
                             raise LLMError(redact(_network_error_message("API 네트워크 오류", exc), secrets)) from exc
                         interrupted = "답변 도중 연결이 끊겨 받은 데까지만 보여 드려요."
                     else:
@@ -2522,18 +2612,21 @@ def call_llm(
                 finally:
                     if not handed_off:
                         _close_resp(resp)
-                _note_usage(usage_event)
+                    _note_usage(usage_event)
                 if cancelled:
                     return "".join(chunks)
                 if fallback_direct is not None:
+                    _opened()
                     _mark_stream_unsupported()
                     _record_schema_mode()
                     return _finish(fallback_direct)
                 joined = "".join(chunks)
-                if joined.strip():
+                if strip_think_block(joined).strip():
                     if stream_error_msg:
                         interrupted = redact(f"답변 도중 서버 오류가 나서 받은 데까지만 보여 드려요: {stream_error_msg}", secrets)[:300]
-                    elif str(finish_reason or "") in ("length", "MAX_TOKENS"):
+                    elif refusal_text or block_reason or finish_reason == "content_filter" or finish_reason in _GEMINI_SAFETY_REASONS:
+                        interrupted = "서버가 응답을 멈춰 받은 대사까지만 보여 드려요."
+                    elif str(finish_reason or "").lower() in ("length", "max_tokens"):
                         interrupted = _TRUNCATED_MSG
                     elif not interrupted and not finish_reason and not saw_done and _is_unfinished_json(joined):
                         # 오류 없이 조용히 끝나는 끊김이에요(중계 서버가 자주 그래요).
@@ -2542,6 +2635,7 @@ def call_llm(
                         _warn(interrupted)
                     stream_result_text = joined
                     break
+                has_reasoning = has_reasoning or bool(joined.strip())
                 if iter_not_iterable or not parsed_any:
                     if way != "standard":
                         raise LLMError("AI 답이 비어 왔어요. 값이 나갔을 수 있어 자동으로 다시 보내지 않았어요.")
@@ -2598,7 +2692,7 @@ def call_llm(
         raw_body = response_text(resp)
         if "text/event-stream" in ctype.lower() or raw_body.lstrip().startswith("data:"):
             try:
-                sse_text = _parse_sse_openai_text(raw_body)
+                sse_text = _parse_sse_openai_text(raw_body, _warn)
             except LLMError as sse_exc:
                 raise LLMError(redact(str(sse_exc), secrets), status_code=resp.status_code) from sse_exc
             if sse_text is not None:
@@ -2621,8 +2715,12 @@ def call_llm(
     try:
         text = _finish(_extract_gemini_text(data) if provider in ("gemini_native", "vertex_sa") else _extract_openai_text(data))
         first = next(iter(data.get("choices") or data.get("candidates") or []), None)
-        if isinstance(first, dict) and str(first.get("finish_reason") or first.get("finishReason") or "") in ("length", "MAX_TOKENS"):
-            _warn(_TRUNCATED_MSG)
+        if isinstance(first, dict):
+            reason = str(first.get("finish_reason") or first.get("finishReason") or "")
+            if reason.lower() in ("length", "max_tokens"):
+                _warn(_TRUNCATED_MSG)
+            elif reason == "content_filter" or reason in _GEMINI_SAFETY_REASONS:
+                _warn("서버가 응답을 멈춰 받은 대사까지만 보여 드려요.")
         return text
     except LLMError as exc:
         raise LLMError(redact(str(exc), secrets), status_code=resp.status_code) from exc

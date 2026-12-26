@@ -47,12 +47,18 @@ def connection(cfg: dict[str, Any]) -> str:
     if provider == "gemini_native":
         host = urllib.parse.urlsplit(str(cfg.get("gemini_base_url") or f"https://{_GEMINI_HOST}")).hostname
         return "gemini" if host == _GEMINI_HOST else ""
+    if provider != "vertex_sa":
+        return ""
     base = str(cfg.get("vertex_base_url") or "").strip()
     return "vertex" if not base or urllib.parse.urlsplit(base).hostname == _VERTEX_HOST else ""
 
 
 def model_of(cfg: dict[str, Any]) -> str:
-    return str(cfg.get(_MODEL_FIELDS.get(str(cfg.get("provider") or ""), "openai_model")) or "")
+    from . import models
+
+    field = _MODEL_FIELDS.get(str(cfg.get("provider") or ""), "openai_model")
+    model = str(cfg.get(field) or "").strip()
+    return model or (models.OPENAI_CHAT if field == "openai_model" else models.GEMINI_CHAT)
 
 
 def why_not(cfg: dict[str, Any], way: str) -> str:
@@ -97,16 +103,18 @@ def request_extras(cfg: dict[str, Any], way: str) -> tuple[dict[str, Any], dict[
 def read_served(conn: str, data: Any) -> str:
     """답에 적힌, 실제로 처리된 길. 적혀 있지 않으면 빈 글자예요."""
     table = SHARED["ways"]["table"].get(conn) or {}
+    fallback = ""
     for way in WAYS:
         proof = (table.get(way) or {}).get("proof") or {}
         val: Any = data
         for part in str(proof.get("path") or "-").split("."):
             val = val.get(part) if isinstance(val, dict) else None
         if not isinstance(val, str) or not val:
-            return ""
+            continue
         if val.lower() in [str(x).lower() for x in proof.get("is") or []]:
             return way
-    return val.lower()[:40]
+        fallback = fallback or val.lower()[:40]
+    return fallback
 
 
 def _refused_free(conn: str, exc: BaseException) -> bool:
@@ -196,7 +204,7 @@ class Waiting:
         if self.conn == "vertex":
             return min(_VERTEX_MAX_SEC, max(60, left)) if self.over == "standard" else _VERTEX_MAX_SEC
         if self.conn == "openai":  # 중간에 끊지 못하니 고른 시간만큼은 붙들어요.
-            return max(one, left if self.over != "keep" else max(WAIT_CHOICES) * 60)
+            return max(one, left, max(WAIT_CHOICES) * 60)
         return one
 
     def _begin(self) -> bool:
@@ -281,12 +289,16 @@ class Waiting:
                 if self.opened:
                     raise
                 cause, status = exc.__cause__, getattr(exc, "status_code", None)
-                timed_out = isinstance(cause, requests.Timeout)
+                if getattr(exc, "response_accepted", False):
+                    raise type(exc)(f"{exc} {_UNSURE}", status, response_accepted=True) from exc
+                timed_out = isinstance(cause, (requests.Timeout, TimeoutError))
                 if not (_refused_free(self.conn, exc) or isinstance(cause, requests.ConnectTimeout) or (timed_out and self.can_cut)):
-                    lost = isinstance(cause, requests.RequestException) and not _NEVER_SENT_RE.search(str(cause))
+                    lost = isinstance(cause, (requests.RequestException, TimeoutError)) and not _NEVER_SENT_RE.search(str(cause))
                     if lost or status == 408 or (status or 0) >= 500:
                         raise type(exc)(f"{exc} {_UNSURE}", status) from exc
                     raise
+                if status == 429 and callable(kwargs.get("_on_refused")):
+                    kwargs["_on_refused"]()
                 self.sent = False
                 self._changed()
                 self._rest(exc, cancelled)

@@ -34,11 +34,34 @@ def usd(conn: str, model: str, usage: dict[str, Any], day: str | None = None) ->
     is_long = bool(extra) and extra.get("above") is not None and total > int(extra["above"])
     served = str(usage.get("served") or "standard")
     listed = (row.get("tierRows") or {}).get(served)
-    if listed:
-        p_in, p_read, p_write, p_out = (
-            listed[4:8] if is_long and len(listed) >= 8 and listed[4] is not None else listed[:4]
-        )
-        p_write_long = None
+    if isinstance(listed, (tuple, list)) and len(listed) >= 4 and listed[0] is not None and listed[3] is not None:
+        p_in, p_read, p_write, p_out = listed[:4]
+        ratio = p_in / row["input"] if row["input"] else 1.0
+        def scaled(key: str) -> float | None:
+            price = row.get(key)
+            return price * ratio if price is not None else None
+
+        p_read = p_read if p_read is not None else scaled("cacheRead")
+        p_write = p_write if p_write is not None else scaled("cacheWrite")
+        p_write_long = scaled("cacheWriteLong")
+        if is_long:
+            def factor(key: str) -> float:
+                if extra.get(key+"X") is not None:
+                    return float(extra[key+"X"])
+                return float(extra[key]) / row[key] if row[key] and extra.get(key) is not None else 1.0
+
+            def long_value(index: int, key: str, base: float | None) -> float | None:
+                if index >= 0 and len(listed) > index and listed[index] is not None:
+                    return listed[index]
+                if extra.get(key) is not None and row.get(key):
+                    return base * extra[key] / row[key] if base is not None else extra[key] * ratio
+                return base * factor("output" if key == "output" else "input") if base is not None else None
+
+            p_in = long_value(4, "input", p_in)
+            p_read = long_value(5, "cacheRead", p_read)
+            p_write = long_value(6, "cacheWrite", p_write)
+            p_out = long_value(7, "output", p_out)
+            p_write_long = long_value(-1, "cacheWriteLong", p_write_long)
         times = 1.0
     else:
         p_in, p_read, p_write, p_write_long, p_out = (

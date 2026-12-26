@@ -58,10 +58,15 @@
     picking = true; // 저장하는 동안 다른 설정이 바뀌어도 고른 것이 도로 넘어가지 않게 해요.
     show(cost);
     for (const radio of radios) radio.disabled = true;
-    await TW.patchConfig({ vision_cost: cost }, cost === "saver" ? "이제 아껴서 보내요" : "이제 그대로 보내요");
-    for (const radio of radios) radio.disabled = false;
-    picking = false;
-    show(saved); // 저장이 됐든 안 됐든 서버에 적힌 값이에요.
+    try {
+      await TW.patchConfig({ vision_cost: cost }, cost === "saver" ? "이제 아껴서 보내요" : "이제 그대로 보내요");
+    } catch {
+      TW.toast("설정을 저장하지 못했어요. 다시 선택해 주세요.", "err");
+    } finally {
+      for (const radio of radios) radio.disabled = false;
+      picking = false;
+      show(saved);
+    }
     if (document.activeElement === document.body) radios.find((radio) => radio.checked).focus({ preventScroll: true });
   }
 
