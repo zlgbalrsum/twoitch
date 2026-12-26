@@ -97,6 +97,7 @@
   const CHAT_INPUT_PLACEHOLDER_PENDING = "위에서 고르거나 대답해 주세요";
   const SSE_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000];
   const MSG_DELETE_CONFIRM_MS = 3000;
+  const DELETE_CONFIRM_GAP_MS = 400;
   const SERVER_GONE_MS = 6000;
   const SERVER_GONE_TEXT = "투위치가 꺼졌어요. run.bat 을 다시 실행해 주세요.";
   const MSG_EDIT_MAX = 12000;
@@ -7718,6 +7719,27 @@
     playNotifySound(state.notifySound, state.notifyVolume, { fromUserGesture: false });
   }
 
+  // 누르고 있는 키나 한 번의 더블클릭으로 두 번째 확인까지 넘어가지 않게 해요.
+  function guardDeleteButton(btn, reset) {
+    let confirmAfter = 0;
+    btn.addEventListener("keydown", (ev) => {
+      if (ev.repeat && (ev.key === "Enter" || ev.key === " ")) ev.preventDefault();
+      if (ev.key !== "Escape" || ev.isComposing || !btn.classList.contains("is-confirming")) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      reset();
+    });
+    btn.addEventListener("blur", reset);
+    btn.addEventListener("click", (ev) => {
+      if (!btn.classList.contains("is-confirming")) {
+        confirmAfter = performance.now() + DELETE_CONFIRM_GAP_MS;
+      } else if (ev.detail > 1 || performance.now() < confirmAfter) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    }, true);
+  }
+
   function resetSessionDeleteConfirm() {
     if (state.sessionDeleteConfirmTimer) {
       window.clearTimeout(state.sessionDeleteConfirmTimer);
@@ -9476,6 +9498,7 @@
       btn.textContent = "삭제";
       btn.classList.remove("is-confirming");
     };
+    guardDeleteButton(btn, reset);
     btn.addEventListener("click", async () => {
       if (deleting) return;
       if (!confirming) {
@@ -10612,7 +10635,10 @@
         }
       });
     }
-    if (el.btnSessionDelete) el.btnSessionDelete.addEventListener("click", deleteSession);
+    if (el.btnSessionDelete) {
+      guardDeleteButton(el.btnSessionDelete, resetSessionDeleteConfirm);
+      el.btnSessionDelete.addEventListener("click", deleteSession);
+    }
     el.speakerChips?.addEventListener("wheel", (event) => {
       if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return;
       const row = event.currentTarget;

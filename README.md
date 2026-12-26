@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.2-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.3-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
 <img src="https://img.shields.io/badge/Python-3.11%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.11+">
 </p>
@@ -91,7 +91,7 @@
 - **자간 · 이모티콘/카오모지 · 프로필 사진**: 자간(`tight` · `normal` · `wide`)과 이모티콘/카오모지 사용 강도(`off` · `auto` · `on`)를 조절할 수 있으며, 캐릭터별·내 프로필 사진(`256x256` PNG)은 `%LOCALAPPDATA%\game-buddy\avatars\`에만 로컬 저장되어 공유 폴더에 포함되지 않습니다.
 - **화자별 이름표 색상**: 화자마다 고유 이름표 색상(최대 120명)을 지정할 수 있으며, 다크·라이트 테마 배경에 맞춰 가독성이 자동으로 보정됩니다.
 - **안심 미리보기(`preview_shield`)**: **게임 창 & 미리보기** 및 **대리 플레이 (실험)** 패널에서 화면 미리보기 썸네일을 `없음`(`none`), `어둡게`(`dim`), `흐리게`(`blur`), `숨김`(`hide`) 중에서 선택할 수 있습니다.
-- **커스텀 스티커(콘)**: 직접 올린 정지 이미지(PNG·JPG·WebP, 비율 유지 최대 `256x256`)와 움직이는 GIF·WebP를 최대 120개까지 등록하고 이름·화자·상황 태그를 붙일 수 있습니다. AI와 사용자 양쪽 모두 대화 중 스티커를 보낼 수 있으며, 파일은 `%LOCALAPPDATA%\game-buddy\stickers\`에만 로컬 저장되어 공유 폴더에 포함되지 않습니다.
+- **커스텀 스티커(콘)**: 직접 올린 정지 이미지(PNG·JPG·WebP, 비율 유지 최대 `256x256`)와 움직이는 GIF·WebP를 모두 합쳐 600개까지 등록하고 이름·화자·상황 태그를 붙일 수 있어요. AI와 사용자 양쪽 모두 대화 중 스티커를 보낼 수 있어요. 파일은 `%LOCALAPPDATA%\game-buddy\stickers\`에만 저장해요. 공유 폴더에는 넣지 않아요.
 - **커스텀 CSS 적용 방법**
   - `themes/custom.example.css`를 참고해 아래 두 경로 중 하나에 저장한 뒤 브라우저를 새로고침합니다.
     1. `%LOCALAPPDATA%\game-buddy\custom-theme.css` (우선 적용 — 프로그램 폴더를 업데이트해도 유지됩니다)
@@ -383,6 +383,18 @@ AI 서비스에 이미 보낸 화면과 대화는 이 PC에서 지울 수 없습
 
 ## 04 바뀐 점
 
+### v3.9.3 변경 사항
+
+v3.9.0~v3.9.2를 쓰던 분은 투위치를 종료하고 새 ZIP을 풀어 기존 프로그램 폴더에 덮어쓰면 돼요. v3.8.4 이하에서 올린다면 `install-deps.bat`을 한 번 더 실행해 주세요.
+
+- **대화방과 메시지 삭제**를 확인할 때 Enter를 길게 누르거나 빠르게 두 번 눌러도 바로 삭제하지 않아요. 지우려면 잠깐 기다렸다가 확인 단추를 한 번 더 눌러 주세요.
+- **삭제를 취소**하려면 Esc를 누르거나 다른 곳으로 초점을 옮겨 주세요.
+- **스티커 안내**를 실제 한도에 맞췄어요. 한 묶음에 최대 100개, 전체 600개까지 저장하고 AI에는 켜 둔 스티커 중 최대 60개를 알려 줘요. 기존 한도는 그대로예요.
+
+<details>
+<summary><b>이전 판 — v3.9.2부터 v3.1.2까지</b></summary>
+<br>
+
 ### v3.9.2 변경 사항
 
 v3.9.0과 v3.9.1을 쓰던 분은 프로그램을 먼저 종료한 뒤 새 파일을 덮어쓰면 돼요. v3.8.4 이하에서 올릴 때는 `install-deps.bat`을 한 번 더 실행해 주세요.
@@ -401,10 +413,6 @@ v3.9.0과 v3.9.1을 쓰던 분은 프로그램을 먼저 종료한 뒤 새 파�
 - **화면 일부 감지**에서 작게 줄인 화면 때문에 달라진 점을 판별할 수 없는 네모는 번호를 알려 드려요.
 - **좁은 화면**에서도 설정 탭을 누르기 쉽도록 줄을 나눴어요. 긴 이름이 옆 단추를 가리거나 화면 보기와 일시정지가 겹쳐 눌리는 문제를 고쳤어요.
 - **시작 오류**가 나면 자료 폴더 문제와 연결 포트 문제를 구분해 알려 줘요.
-
-<details>
-<summary><b>이전 판 — v3.9.1부터 v3.1.2까지</b></summary>
-<br>
 
 ### v3.9.1 변경 사항
 
