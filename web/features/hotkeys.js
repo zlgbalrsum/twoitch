@@ -92,8 +92,12 @@
 
   async function save(action, key) {
     delete problems[action];
-    const saved = await TW.patchConfig({ [`hotkey_${action}`]: key }, key ? `${ACTIONS[action]} 키를 ${key} 로 바꿨어요.` : `${ACTIONS[action]} 단축키를 껐어요.`);
-    if (saved) useConfig(TW.getConfig()); // 상태가 오기 전에 먼저 보여요.
+    try {
+      const saved = await TW.patchConfig({ [`hotkey_${action}`]: key }, key ? `${ACTIONS[action]} 키를 ${key} 로 바꿨어요.` : `${ACTIONS[action]} 단축키를 껐어요.`);
+      if (saved) useKeys({ ...keys, [action]: TW.getConfig()[`hotkey_${action}`] }); // 다른 창에서 고른 나머지 키는 그대로 둬요.
+    } catch {
+      problems[action] = "단축키를 저장하지 못했어요. 다시 골라 주세요.";
+    }
     show();
   }
 
@@ -104,6 +108,7 @@
       const other = Object.keys(ACTIONS).find((one) => one !== action && keyOf(one) === key);
       const mine = key === keyOf(action);
       if (other) problems[action] = `${key} 키는 「${ACTIONS[other]}」에서 쓰고 있어요.`;
+      else if (key === (state.features?.ptt?.ptt_key ?? TW.getConfig()?.ptt_key)) problems[action] = `${key} 키는 「누르고 말하기」에서 쓰고 있어요.`;
       else if (!free && !(mine && state.hotkeys && state.hotkeys[action])) problems[action] = `${key} 키를 못 잡았어요. 다른 프로그램이 쓰고 있어요. 다른 키를 골라 주세요.`;
       else if (!mine) return await save(action, key);
       else if (isLost(action)) problems[action] = `${key} 키가 이제 비었어요. 보기를 멈췄다가 다시 시작하면 잡아요.`;
@@ -153,6 +158,7 @@
     const typed = pressed(ev);
     const action = Object.keys(ACTIONS).find((one) => typed.includes("+") && keyOf(one) === typed);
     if (!action || (state.hotkeys && state.hotkeys[action])) return;
+    if (action === "capture" && !TW.canCaptureKey(ev)) return;
     const buttons = action === "capture" ? ["btnCaptureNow"] : ["btnPause", "btnPilotStop"];
     const button = buttons.map((id) => document.getElementById(id)).find((one) => one && !one.disabled);
     if (!button) return;
@@ -162,7 +168,7 @@
 
   function useKeys(next) {
     keys = next;
-    const now = JSON.stringify([keys.capture, keys.pause, state.hotkeys, state.hotkeys_wanted]);
+    const now = JSON.stringify([keys.capture, keys.pause, state.hotkeys, state.hotkeys_wanted, state.features?.ptt?.ptt_key]);
     if (now !== seen) {
       seen = now;
       problems = {};

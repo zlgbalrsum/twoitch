@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import importlib.util
 import io
 from pathlib import Path
@@ -108,24 +109,27 @@ def _post(url: str, headers: dict[str, str], secrets: list[str], **body: Any) ->
         raise SttError("받아쓰기 서버의 답을 읽지 못했어요.") from exc
 
 
-def by_api(cfg: dict[str, Any], keys: Keys, pcm: bytes) -> Heard:
+def by_api(cfg: dict[str, Any], keys: Keys, pcm: bytes, before_send: Callable[[], bool] | None = None) -> Heard | None:
     """지금 고른 연결로 한 번 부릅니다. 값이 드는 일이라 스스로 다시 보내지 않아요."""
     model = _api_model(cfg)
     if cfg["provider"] == "openai_compat":
-        return _by_openai(cfg, keys, pcm, model)
-    return _by_gemini(cfg, keys, pcm, model)
+        return _by_openai(cfg, keys, pcm, model, before_send)
+    return _by_gemini(cfg, keys, pcm, model, before_send)
 
 
-def _by_openai(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str) -> Heard:
+def _by_openai(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str, before_send: Callable[[], bool] | None) -> Heard | None:
     base = str(cfg["openai_base_url"]).strip().rstrip("/").removesuffix("/chat/completions")
     if not keys.api_key and not is_local_url(base):
         raise SttError("AI 열쇠가 없어요. 「연결」 탭에서 먼저 저장해 주세요.")
+    wave_bytes = _wav(pcm)
+    if before_send is not None and not before_send():
+        return None
     data = _post(
         f"{base}/audio/transcriptions",
         {"Authorization": f"Bearer {keys.api_key}"} if keys.api_key else {},
         [keys.api_key],
         data={"model": model, "languages[]": LANG},
-        files={"file": ("speech.wav", _wav(pcm), "audio/wav")},
+        files={"file": ("speech.wav", wave_bytes, "audio/wav")},
     )
     text = data.get("text") if isinstance(data, dict) else None
     if not isinstance(text, str):
@@ -134,7 +138,7 @@ def _by_openai(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str) -> Heard
     return Heard(text.strip(), model, usd, {})
 
 
-def _by_gemini(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str) -> Heard:
+def _by_gemini(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str, before_send: Callable[[], bool] | None) -> Heard | None:
     conn = speed.connection(cfg)
     secrets = [keys.api_key, keys.vertex_proxy_key]
     try:
@@ -142,6 +146,7 @@ def _by_gemini(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str) -> Heard
             sa = keys.vertex_sa or {}
             if not sa:
                 raise SttError("Vertex 서비스 계정이 없어요. 「연결」 탭에서 먼저 저장해 주세요.")
+            secrets.append(str(sa.get("private_key") or ""))
             url = llm_client.build_vertex_url({**cfg, "vertex_model": model}, llm_client.vertex_project(cfg, sa))
             token = llm_client.get_vertex_access_token(sa)
             secrets.append(token)
@@ -159,6 +164,9 @@ def _by_gemini(cfg: dict[str, Any], keys: Keys, pcm: bytes, model: str) -> Heard
         payload["contents"][-1]["parts"].append({"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(_wav(pcm)).decode("ascii")}})
         if conn:
             payload["generationConfig"]["thinkingConfig"] = models.gemini_thinking_config(model, "minimal", llm_client._GEMINI_THINKING_BUDGETS)
+        # 계정 인증을 기다리는 동안 설정이나 방이 바뀌면 음성을 보내지 않아요.
+        if before_send is not None and not before_send():
+            return None
         data = _post(url, headers, secrets, json=payload)
         text = llm_client._extract_gemini_text(data).strip()
     except llm_client.LLMError as exc:
@@ -174,6 +182,8 @@ class LocalModel:
         self._folder = folder
         self._done = folder / "ready"  # 다 받은 뒤에만 생겨요. 받다 끊긴 모델을 쓰지 않게 해요.
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._turn = 0
         self._model: Any = None
 
     def why_not(self) -> str:
@@ -193,21 +203,38 @@ class LocalModel:
         except Exception as exc:  # 부품이 내는 오류 갈래가 판마다 달라요.
             raise SttError("받아쓰기 모델을 받지 못했어요. 인터넷과 디스크 빈자리를 보고 다시 눌러 주세요. 받은 데부터 이어 받아요.") from exc
 
-    def hear(self, pcm: bytes) -> str:
-        import numpy
+    def turn(self) -> int:
+        with self._cache_lock:
+            return self._turn
 
+    def hear(self, pcm: bytes, turn: int | None = None) -> str:
+        if turn is None:
+            turn = self.turn()
         with self._lock:
             try:
-                model = self._model
+                import numpy
+
+                with self._cache_lock:
+                    if turn != self._turn:
+                        return ""
+                    model = self._model
                 if model is None:
                     from faster_whisper import WhisperModel
 
-                    model = self._model = WhisperModel(str(self._folder), device="cpu", compute_type="int8")
+                    model = WhisperModel(str(self._folder), device="cpu", compute_type="int8")
+                    with self._cache_lock:
+                        if turn != self._turn:
+                            return ""
+                        self._model = model
                 sound = numpy.frombuffer(pcm, numpy.int16).astype(numpy.float32) / 32768
                 parts, _info = model.transcribe(sound, language=LANG, vad_filter=True)
-                return " ".join(part.text.strip() for part in parts).strip()
+                result = " ".join(part.text.strip() for part in parts).strip()
+                with self._cache_lock:
+                    return result if turn == self._turn else ""
             except Exception as exc:
                 raise SttError(f"PC 안에서 받아쓰지 못했어요. 메모리가 모자라거나 모델 파일이 깨졌을 수 있어요. ({type(exc).__name__})") from exc
 
     def unload(self) -> None:
-        self._model = None  # 받아쓰는 중이면 그 일이 끝난 뒤에 비워져요.
+        with self._cache_lock:  # 올리는 중에 꺼도 다시 붙잡지 않아요.
+            self._turn += 1
+            self._model = None

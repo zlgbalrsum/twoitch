@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Iterable
 import contextlib
+import errno
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import hashlib
@@ -29,6 +30,7 @@ import urllib.parse
 
 from PIL import Image, ImageOps
 
+from . import brand
 from . import capture as capture_mod
 from . import card_loader
 from . import config as config_mod
@@ -112,6 +114,7 @@ _STATIC_FILES = {
     "/parts.css": ("parts.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/shared-info.js": ("shared-info.js", "application/javascript; charset=utf-8"),
+    "/brand.js": ("brand.js", "application/javascript; charset=utf-8"),
     "/icons.js": ("icons.js", "application/javascript; charset=utf-8"),
     "/icon-motion.js": ("icon-motion.js", "application/javascript; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
@@ -809,7 +812,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         cfg, prov, allow_saved = look()
         reuse = body.get("reuse_key") if isinstance(body.get("reuse_key"), bool) else None
         if allow_saved and not self._resolve_tts_key(body, prov, allow_saved_key=False):
-            stopped = store.wait_for_tts_key(prov, reuse=reuse, base_url=base_url)
+            # 아직 설정에 저장하지 않은 연결을 확인해도 마지막으로 쓴 계정은 바꾸지 않아요.
+            stopped = store.wait_for_tts_key(prov, reuse=reuse, base_url=base_url,
+                                             remember=not base_url and prov == cfg.get("tts_provider"))
             if stopped:
                 raise ValueError(f"{stopped} {vault_text.WHERE_VOICE}")
         with store._lock:  # 기다리는 사이에 음성 연결을 바꿨을 수 있어, 주소와 그 주소의 키를 한 짝으로 다시 읽어요.
@@ -977,7 +982,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             status=HTTPStatus.OK,
             cache_control="no-store",
             extra_headers={
-                "Content-Disposition": 'attachment; filename="twoitch-config.json"; filename*=UTF-8\'\'twoitch-config.json'
+                "Content-Disposition": f'attachment; filename="{brand.SLUG}-config.json"; filename*=UTF-8\'\'{brand.SLUG}-config.json'
             },
         )
 
@@ -1009,7 +1014,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             return
         fname, payload, ctype = exp_res
         ext = fmt if fmt in ("md", "txt", "json") else "md"
-        ascii_fallback = f"twoitch-chat.{ext}"
+        ascii_fallback = f"{brand.SLUG}-chat.{ext}"
         encoded_name = urllib.parse.quote(fname, safe="")
         self._send_bytes(
             payload,
@@ -1564,7 +1569,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         default_aspect = str(self.server.config_store.get_config().get("dock_aspect") or "native")
         aspect = str(body.get("aspect") or default_aspect)
         maximize_app = _bool_field(body.get("maximize_app"), True)
-        app_title = str(body.get("app_title") or "투위치")
+        app_title = str(body.get("app_title") or brand.SHORT)
         client_id = str(body.get("client_id") or "")
         res = self.server.docker.enable(
             game_hwnd=_hwnd_field(game_hwnd or 0),
@@ -1604,7 +1609,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if raw_theme is None or not str(raw_theme).strip():
             raw_theme = self.server.config_store.get_config().get("theme")
         norm_theme = _normalize_theme_key(raw_theme)
-        app_title = str(body.get("app_title") or "투위치").strip()[:120] or "투위치"
+        app_title = str(body.get("app_title") or brand.SHORT).strip()[:120] or brand.SHORT
         pal = THEME_CHROME_PALETTE[norm_theme]
         applied = bool(
             self.server.docker.apply_window_theme(
@@ -1967,6 +1972,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 lang=req_lang,
                 provider=prov,
                 api_key=raw_key,
+                **({"cache_only": True} if body.get("cache_only") is True else {}),
             )
             audio, ctype, hit = synth_res[:3]
         except TTSError as exc:
@@ -1976,6 +1982,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             self._note_tts_ok(raw_key)
         self.server.engine.note_voice_time(time.monotonic() - started, cached=bool(hit))
         resp_headers: dict[str, str] = {"X-TTS-Cache": "hit" if hit else "miss"}
+        if tts_mod.was_shortened(str(body.get("text") or "")):
+            resp_headers["X-TTS-Cut"] = "1"
         try:
             req_speed = round(max(0.5, min(2.0, float(cfg.get("tts_speed", 1.0)))), 2)
         except (TypeError, ValueError):
@@ -2241,8 +2249,17 @@ def create_server(
                 docker=dock_inst,
                 access_key=access_key,
             )
-            engine.set_port(port)
-            return srv, port
         except OSError as exc:
+            number = getattr(exc, "winerror", None) or exc.errno
+            if exc.filename is not None or number not in (errno.EADDRINUSE, errno.EACCES, 10013, 10048):
+                raise  # 기록이나 카드 폴더를 만들지 못했을 때 포트 문제로 알리지 않아요.
             last_err = exc
+            continue
+        try:
+            engine.set_port(port)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                srv.server_close()
+            raise
+        return srv, port
     raise NoFreePort(f"포트 {start_port}~{end_port}을(를) 모두 사용할 수 없습니다.") from last_err

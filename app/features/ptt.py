@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime
 import queue
 import threading
@@ -30,7 +31,7 @@ class _Speech(NamedTuple):
     pcm: bytes
     way: str
     room: str
-    turn: int  # 말할 때의 _Talk._turn
+    turn: int  # 말할 때 저장된 설정의 회차예요.
 
 
 class _Talk:
@@ -47,11 +48,12 @@ class _Talk:
         self._sync_lock = threading.Lock()  # 키를 잡고 놓는 일만 지켜요. 키 스레드는 이 잠금을 안 써요.
         self._held_name = ""
         self._held = False
+        self._finishing: threading.Thread | None = None
         self._picked = dict(DEFAULTS)
         self._recording: ptt.Recording | None = None
+        self._mic_lock = threading.Lock()
+        self._mic_owner: threading.Thread | None = None
         self._way = self._room = ""
-        self._turn = 0  # 끄거나 길을 바꿀 때마다 올려요. 그 앞에 한 말은 다시 켜도 안 보내요.
-        self._turn_way = ""
         self._pressed = 0
         self._since = 0.0
         self._todo: queue.SimpleQueue[_Speech] = queue.SimpleQueue()
@@ -65,56 +67,118 @@ class _Talk:
     def _wanted(cfg: dict[str, Any]) -> str:
         return cfg["ptt_key"] if cfg["ptt_enabled"] and cfg["ptt_way"] else ""
 
-    def sync(self) -> None:
+    def _after_release(self, previous: threading.Thread) -> None:
+        previous.join()
+        with self._sync_lock:
+            if self._finishing is not previous:
+                return
+            self._finishing = None
+        if not self._engine._shutdown_event.is_set():
+            self.sync(retry=False)
+            with contextlib.suppress(Exception):
+                self._engine.broadcast_state()
+
+    def sync(self, *, retry: bool = True) -> None:
         while True:
             cfg = self._store.get_config()
             picked = {name: cfg[name] for name in DEFAULTS}
-            way = cfg["ptt_way"] if cfg["ptt_enabled"] else ""
             name = self._wanted(cfg)  # 잠금 밖에서 읽고, 그사이 바뀌었으면 한 번 더 돌아요.
             with self._sync_lock:
                 self._picked = picked
-                if way != self._turn_way:
-                    self._turn_way = way
-                    self._turn += 1
-                moved = name != self._held_name
+                moved = name != self._held_name or (bool(name) and not self._held)
                 if moved:
                     self._key.stop()
                     self._held_name = name
                     self._held = self._key.start(name)
-            if not moved:
-                now = self._store.get_config()
-                if all(now[key] == value for key, value in picked.items()):
-                    return
-            elif name:
+                    if retry and name and not self._held:
+                        old = getattr(self._key, "finishing", None)
+                        if old is not None and old is not self._finishing:
+                            # 녹음기를 닫는 일이 늦어졌을 때만, 끝난 뒤 최신 설정을 한 번 더 봐요.
+                            self._finishing = old
+                            threading.Thread(target=self._after_release, args=(old,), name="ptt-release", daemon=True).start()
+                warm = moved and name and self._held
+            if warm:
                 threading.Thread(target=ptt.warm_up, name="ptt-warm-up", daemon=True).start()
+            # 다른 프로그램이 쓰는 키는 다음 설정 알림 때 다시 봐요.
+            now = self._store.get_config()
+            if all(now[key] == value for key, value in picked.items()):
+                if not self._wanted(now) or now["ptt_way"] != "local":
+                    self.local.unload()
+                return
 
     def _down(self) -> None:
-        self._pressed = self._turn
-        cfg = self._store.get_config()
+        # 예전 단축키의 마이크 열기가 늦어져도, 새 키와 같은 녹음기를 덮어쓰지 않아요.
+        if not self._mic_lock.acquire(blocking=False):
+            return
+        self._mic_owner = threading.current_thread()
+        failure = None
+        try:
+            self._start_recording()
+        except Exception as exc:
+            recording, self._recording = self._recording, None
+            if recording is not None:
+                with contextlib.suppress(Exception):
+                    recording.stop()
+            failure = exc
+        finally:
+            if self._recording is None:
+                self._mic_owner = None
+                self._mic_lock.release()
+        if failure is not None:
+            self._recording_failed(failure, opening=True)
+
+    def _start_recording(self) -> None:
+        with self._engine._lock:
+            if self._engine._shutdown_event.is_set():
+                return
+            self._room = self._engine._active_session_id
+            self._pressed, cfg = self._store.ptt_start()
+        if not self._wanted(cfg):
+            return  # 설정에서 끈 직후 늦게 들어온 누름은 무시해요.
         self._way = cfg["ptt_way"]
         why = self._why_not_now(cfg)
         if why:
-            self._engine.emit_notice(why, "warn")
-            return
-        try:
-            self._recording = ptt.Recording()
-        except ptt.MicError as exc:
-            self._engine.emit_notice(str(exc), "warn")
-            return
-        except Exception as exc:  # 여기서 새면 키 스레드가 끝나 다시 못 눌러요.
-            self._engine.emit_notice(f"마이크를 열지 못했어요 ({type(exc).__name__}).", "err")
-            return
+            raise ptt.MicError(why)
+        self._recording = ptt.Recording()
         self._since = time.monotonic()
-        self._room = self._engine._active_session_id
+        if self._pressed != self._store.ptt_turn or self._engine._shutdown_event.is_set():
+            recording, self._recording = self._recording, None
+            recording.stop()
+            return
         self._engine.broadcast_state()
 
     def _up(self, cancelled: bool) -> None:
+        if self._mic_owner is not threading.current_thread():
+            return
+        failure = None
+        try:
+            self._finish_recording(cancelled)
+        except Exception as exc:
+            failure = exc
+        finally:
+            self._mic_owner = None
+            self._mic_lock.release()
+        if failure is not None:
+            self._recording_failed(failure)
+
+    def _recording_failed(self, exc: Exception, *, opening: bool = False) -> None:
+        # 오류를 알리는 중에 화면 연결이 끊겨도 다음 누름까지 막지 않아요.
+        with contextlib.suppress(Exception):
+            if isinstance(exc, ptt.MicError):
+                self._engine.emit_notice(str(exc), "warn")
+            else:
+                why = "마이크를 열지 못했어요" if opening else "녹음을 마치지 못했어요"
+                self._engine.emit_notice(f"{why} ({type(exc).__name__}). 다시 눌러 주세요.", "err")
+        with contextlib.suppress(Exception):
+            self._engine.broadcast_state()
+
+    def _finish_recording(self, cancelled: bool) -> None:
         recording, self._recording = self._recording, None
         if recording is None:
             return
         held_sec = time.monotonic() - self._since
         pcm = recording.stop()
-        if not cancelled:
+        if not cancelled and self._pressed == self._store.ptt_turn:
             if held_sec < ptt.MIN_SEC:
                 self._engine._emit_repeating_notice("너무 짧아서 보내지 않았어요. 키를 누르고 있는 동안 말해 주세요.", "info")
             else:
@@ -154,64 +218,106 @@ class _Talk:
             speech = self._todo.get()
             try:
                 self._deliver(speech)
-            except (self._stt.SttError, ValueError) as exc:
-                self._engine.emit_notice(str(exc), "err")
             except Exception as exc:
-                self._engine.emit_notice(f"말을 글로 바꾸지 못했어요 ({type(exc).__name__}). 다시 말해 주세요.", "err")
+                # 화면 연결이 끊겨 오류조차 알리지 못해도 다음 말은 계속 받아요.
+                with contextlib.suppress(Exception):
+                    turn = getattr(exc, "notice_turn", speech.turn)
+                    if self._allowed(speech._replace(turn=turn)) and self._wanted(self._store.get_config()):
+                        message = str(exc) if isinstance(exc, (self._stt.SttError, ValueError)) else (
+                            f"말을 글로 바꾸지 못했어요 ({type(exc).__name__}). 다시 말해 주세요."
+                        )
+                        self._engine.emit_notice(message, "err")
             finally:
                 self._count(-1)
-                self._engine.broadcast_state()
+                with contextlib.suppress(Exception):
+                    self._engine.broadcast_state()
+
+    def _permission_locked(self, speech: _Speech) -> tuple[bool, bool]:
+        if self._engine._shutdown_event.is_set() or speech.turn != self._store.ptt_turn:
+            return False, False
+        moved = self._engine._active_session_id != speech.room
+        return not moved, moved
+
+    def _tell_permission(self, allowed: bool, moved: bool) -> bool:
+        if moved:
+            self._engine.emit_notice("말하는 사이 대화방이 바뀌어서 보내지 않았어요.", "warn")
+        return allowed
 
     def _allowed(self, speech: _Speech) -> bool:
-        """말한 뒤로 끄거나 길을 바꾸지 않았는가. 허락한 길로만 보내요."""
-        cfg = self._store.get_config()
-        return cfg["ptt_enabled"] and cfg["ptt_way"] == speech.way and speech.turn == self._turn
+        with self._engine._lock:
+            permission = self._permission_locked(speech)
+        return self._tell_permission(*permission)
 
     def _deliver(self, speech: _Speech) -> None:
+        local_turn = self.local.turn()
+        if not self._allowed(speech):
+            return
         why = ptt.why_silent(speech.pcm)
         if why:
             self._engine.emit_notice(why, "warn")
             return
-        if not self._allowed(speech):
+        text = self._hear_by_api(speech) if speech.way == "api" else self.local.hear(speech.pcm, local_turn)
+        if text is None or not self._allowed(speech):  # 받아쓰는 몇 초 사이에 껐을 수도 있어요.
             return
-        text = self._hear_by_api(speech.pcm) if speech.way == "api" else self.local.hear(speech.pcm)
-        if not self._allowed(speech):  # 받아쓰는 몇 초 사이에 껐을 수도 있어요.
+        if speech.way == "local" and self.local.turn() != local_turn:
             return
         if not text:
             self._engine.emit_notice("말을 알아듣지 못했어요. 조금 더 또렷하게 다시 말해 주세요.", "warn")
             return
         with self._engine._lock:
-            moved = self._engine._active_session_id != speech.room
             piloting = self._engine._pilot_active_locked()
-        if moved:
-            self._engine.emit_notice("말하는 사이 대화방이 바뀌어서 보내지 않았어요.", "warn")
-            return
         # 대리 플레이 중에 화면을 붙이면 채팅이 조작 지시로 이어져요. 글만 보내 보통 채팅으로 둬요.
-        res = self._engine.send_user_message(text, attach_screen=not piloting)
-        if not res["ok"]:
+        res = self._engine.send_user_message(text, attach_screen=not piloting, voice_from=(speech.room, speech.turn))
+        if not res["ok"] and self._allowed(speech):
             self._engine.emit_notice(res["error"], "warn")
 
-    def _hear_by_api(self, pcm: bytes) -> str:
+    def _hear_by_api(self, speech: _Speech) -> str | None:
         store, engine = self._store, self._engine
-        stopped = store.wait_for_key()
+        def current() -> bool:
+            with engine._lock:
+                return self._permission_locked(speech)[0]
+
+        stopped = store.wait_for_key(still_allowed=current)
+        if not self._allowed(speech):
+            return None
         if stopped:
             raise self._stt.SttError(f"{stopped} {vault_text.WHERE_CHAT}")
         cfg, *found = store.connection()
+        if not self._allowed(speech):
+            return None
+        pcm = speech.pcm
         vertex, keys = cfg["provider"] == "vertex_sa", self._stt.Keys(*found)
-        with engine._lock:
-            why = self._no_room_locked(cfg, "api")
-            if why:
-                raise self._stt.SttError(why)
-            engine._sent_count += 1
+        def check_permission(*, count: bool) -> bool:
+            with engine._lock:
+                allowed, moved = self._permission_locked(speech)
+                if allowed:
+                    why = store.verify_call_credentials(cfg, **keys._asdict()) or self._no_room_locked(store.get_config(), "api")
+                    if why:
+                        raise self._stt.SttError(why)
+                    if count:
+                        engine._sent_count += 1
+            return self._tell_permission(allowed, moved)
+
+        def before_send() -> bool:
+            return check_permission(count=True)
+
+        if not check_permission(count=False):  # 인증을 시작하기 전에도 먼저 확인해요.
+            return None
         try:
-            heard = self._stt.by_api(cfg, keys, pcm)
+            heard = self._stt.by_api(cfg, keys, pcm, before_send)
         except self._stt.SttError as exc:
+            if exc.status is None or speech.turn != store.ptt_turn:
+                raise
             slot = "vertex" if vertex else "gemini" if cfg["provider"] == "gemini_native" else "openai"
             secret = (keys.vertex_sa or {}).get("private_key", "") if vertex else keys.api_key
             _, note = store.vault_refused(slot, secret, exc.status, str(exc), cfg)
             if not note:
                 raise
-            raise self._stt.SttError(f"{exc} {note}") from exc
+            refused = self._stt.SttError(f"{exc} {note}")
+            refused.notice_turn = store.ptt_turn
+            raise refused from exc
+        if heard is None:
+            return None
         with engine._lock:
             engine._spent["calls"] += 1
             if heard.usd is not None:
@@ -232,15 +338,22 @@ class _Talk:
         threading.Thread(target=self._download, name="ptt-model", daemon=True).start()
 
     def _download(self) -> None:
-        self._engine.broadcast_state()
         try:
+            with contextlib.suppress(Exception):
+                self._engine.broadcast_state()
             self.local.download()
-            self._engine.emit_notice("받아쓰기 모델을 다 받았어요. 이제 키를 누르고 말해 주세요.", "ok")
+            cfg = self._store.get_config()
+            guide = " 이제 키를 누르고 말해 주세요." if self._wanted(cfg) and cfg["ptt_way"] == "local" else ""
+            with contextlib.suppress(Exception):
+                self._engine.emit_notice("받아쓰기 모델을 다 받았어요." + guide, "ok")
         except self._stt.SttError as exc:
-            self._engine.emit_notice(str(exc), "err")
+            with contextlib.suppress(Exception):
+                self._engine.emit_notice(str(exc), "err")
         finally:
-            self.downloading = False
-            self._engine.broadcast_state()
+            with self._count_lock:
+                self.downloading = False
+            with contextlib.suppress(Exception):
+                self._engine.broadcast_state()
 
     def state(self) -> dict[str, Any]:
         doing = "listening" if self._recording is not None else "writing" if self._waiting else ""
@@ -261,8 +374,6 @@ def on_config(cfg: dict[str, Any]) -> None:
     if _talk is None:
         return
     _talk.sync()
-    if not cfg["ptt_enabled"] or cfg["ptt_way"] != "local":
-        _talk.local.unload()
 
 
 def state_extra() -> dict[str, Any] | None:

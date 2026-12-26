@@ -84,9 +84,25 @@ def _prepare(handler: Any) -> None:
     # 반응 시간표의 「목소리」는 소리를 틀 수 있을 때까지의 초예요. 흘려 받을 때는 첫 조각까지예요.
     handler.server.engine.note_voice_time(time.monotonic() - started, cached=hit)
     speed = tts.get_effective_tts_speed(prov, cfg.get("tts_speed", 1.0))
-    # OpenAI 호환 서버는 MP3 를 달라고 해도 WAV 를 주기도 해요. 그때는 표 없이 알려 화면이 처음부터 옛 길로 가게 해요.
-    url = f"{PATH}?ticket={_issue(chain([first], chunks), ctype)}" if _is_mp3(first) else ""
-    handler._send_json({"ok": True, "url": url, "speed": speed, "cached": hit})
+    # MP3가 아니어도 이미 받은 묶음을 한 번만 건네요. 디스크에 저장하지 못해도 다시 합성하지 않아요.
+    stream = _is_mp3(first)
+    if not stream:
+        ctype = next((mime for mark, mime in (
+            (b"RIFF", "audio/wav"), (b"OggS", "audio/ogg"), (b"fLaC", "audio/flac"),
+            (b"\x1aE\xdf\xa3", "audio/webm"),
+        ) if first.startswith(mark)), "audio/mp4" if first[4:8] == b"ftyp" else ctype)
+    def playable() -> Iterator[bytes]:
+        if isinstance(chunks, tts._StreamChunks) and chunks.failed():
+            return
+        yield first
+        yield from chunks
+
+    ticket = f"{PATH}?ticket={_issue(playable(), ctype)}"
+    handler._send_json({
+        "ok": True, "speed": speed, "cached": hit,
+        "cut": tts.was_shortened(str(body.get("text") or "")),
+        "url": ticket if stream else "", "whole_url": "" if stream else ticket,
+    })
 
 
 def _stream(handler: Any, query: str) -> None:
@@ -95,6 +111,10 @@ def _stream(handler: Any, query: str) -> None:
         handler._send_json({"ok": False, "error": "이미 틀었거나 오래된 음성이에요."}, status=404)
         return
     chunks, ctype = found
+    first = next(chunks, None)
+    if not first:
+        handler._send_json({"ok": False, "error": "소리를 받던 중 연결이 끊겼어요."}, status=502)
+        return
     handler.close_connection = True
     try:
         handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # 작은 조각을 모았다 보내면 첫 소리가 늦어져요.
@@ -108,12 +128,20 @@ def _stream(handler: Any, query: str) -> None:
         ):
             handler.send_header(name, val)
         handler.end_headers()
-        for chunk in chunks:
+        for chunk in chain([first], chunks):
             handler.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
         handler.wfile.write(b"0\r\n\r\n")
     except Exception:
         pass  # 듣는 쪽이 떠났거나 음성 서버가 중간에 끊었어요. 이미 소리를 보내는 중이라 오류 글을 붙일 수 없어요. 끝 표시 없이 닫아 화면이 끊긴 줄 알게 해요.
 
 
+def _discard(handler: Any) -> None:
+    # 재생을 건너뛴 음성은 한 번 쓰는 표와 메모리에서 바로 놓아요.
+    ticket = handler._read_json().get("ticket")
+    if isinstance(ticket, str):
+        _take(ticket)
+    handler._send_json({"ok": True})
+
+
 GET_ROUTES = {PATH: _stream}
-POST_ROUTES = {PATH: _prepare}
+POST_ROUTES = {PATH: _prepare, PATH + "/discard": _discard}

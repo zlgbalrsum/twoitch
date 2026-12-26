@@ -19,14 +19,23 @@
     modelHint);
   slot.append(box);
 
+  let saving = Promise.resolve();
+  let pending = 0;
   function draw(cfg) {
     box.hidden = !["elevenlabs", "openai_tts"].includes(cfg.tts_provider);
     modelHint.hidden = cfg.tts_provider !== "elevenlabs";
-    chk.checked = cfg.tts_stream !== false;
+    if (!pending) chk.checked = cfg.tts_stream !== false;
   }
 
-  chk.addEventListener("change", async () => {
-    if (!(await TW.patchConfig({ tts_stream: chk.checked }))) draw(TW.getConfig());
+  chk.addEventListener("change", () => {
+    const value = chk.checked;
+    pending += 1;
+    saving = saving.then(() => TW.patchConfig({ tts_stream: value }))
+      .catch(() => TW.toast("목소리 설정을 저장하지 못했어요.", "err"))
+      .finally(() => {
+        pending -= 1;
+        if (!pending) draw(TW.getConfig());
+      });
   });
   TW.onConfig(draw);
 })();

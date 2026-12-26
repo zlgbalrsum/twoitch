@@ -75,6 +75,7 @@ class Recording:
     def __init__(self) -> None:
         self._chunks: list[bytes] = []
         sd = _sounddevice()
+        self._lost = sd.PortAudioError
         try:
             self._stream = self._open(sd)
         except sd.PortAudioError:
@@ -90,8 +91,9 @@ class Recording:
         stream = sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", device=_default_mic(sd), callback=self._take)
         try:
             stream.start()
-        except sd.PortAudioError:
-            stream.close()
+        except Exception:
+            with contextlib.suppress(Exception):
+                stream.close()
             raise
         return stream
 
@@ -99,13 +101,12 @@ class Recording:
         self._chunks.append(bytes(data))
 
     def stop(self) -> bytes:
-        time.sleep(_TAIL_SEC)
-        lost = _sounddevice().PortAudioError  # 듣는 사이 마이크가 빠졌어도 들은 데까지는 써요.
         try:
-            with contextlib.suppress(lost):
+            time.sleep(_TAIL_SEC)
+            with contextlib.suppress(self._lost):
                 self._stream.stop()
         finally:  # 멈추지 못했어도 꼭 닫아요. 안 닫으면 마이크가 열린 채 남아요.
-            with contextlib.suppress(lost):
+            with contextlib.suppress(self._lost):
                 self._stream.close()
         return b"".join(self._chunks)
 

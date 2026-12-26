@@ -237,14 +237,15 @@ def _cut_at_boundary(text: str, limit: int) -> str:
         return text
     head = text[:limit]
     floor = limit // 2
-    end = max(head.rfind(ch) for ch in ".!?…。！？")
+    # 소수점·버전 번호·인터넷 주소 한가운데서는 끊지 않아요.
+    end = max((m.start() for m in re.finditer(r"[!?…。！？]|\.(?![.\w])", text) if m.start() < limit), default=-1)
     if end >= floor:
         return head[: end + 1]
     space = head.rfind(" ")
     return head[:space].rstrip() if space >= floor else head
 
 
-def strip_text_for_tts(text: str) -> str:
+def strip_text_for_tts(text: str, *, cut: bool = True) -> str:
     """TTS 낭독 전에 스티커 토큰, 이모지, 괄호 지문, 마크다운 기호를 제거합니다."""
     out = str(text if text is not None else "")
     if not out:
@@ -259,7 +260,12 @@ def strip_text_for_tts(text: str) -> str:
             break
     out = _MARKDOWN_RE.sub("", out)
     out = _WHITESPACE_RE.sub(" ", out).strip()
-    return _cut_at_boundary(out, _MAX_TTS_TEXT_CHARS)
+    return _cut_at_boundary(out, _MAX_TTS_TEXT_CHARS) if cut else out
+
+
+def was_shortened(text: str) -> bool:
+    """지문과 그림 이름을 뺀 실제 낭독문이 한 번에 읽을 수 있는 길이를 넘었는지 봐요."""
+    return len(text) > _MAX_TTS_TEXT_CHARS and len(strip_text_for_tts(text, cut=False)) > _MAX_TTS_TEXT_CHARS
 
 
 _ELEVENLABS_FAST_RE = re.compile(r"(?:^|_)(?:flash|turbo|conversational)(?:_|$)")
@@ -887,7 +893,7 @@ def _prepare_job(
     )
 
 
-def _claim(job: _Job) -> tuple[bytes | None, dict[str, Any], bool]:
+def _claim(job: _Job, *, cache_only: bool = False) -> tuple[bytes | None, dict[str, Any], bool]:
     """(저장해 둔 음성, 합성 자리, 그 자리가 내 것인지). 같은 대사는 자리를 먼저 잡은 쪽만 서버를 부릅니다."""
     flight_key = str(job.cache_file)
     with _CACHE_LOCK:
@@ -909,6 +915,8 @@ def _claim(job: _Job) -> tuple[bytes | None, dict[str, Any], bool]:
             existing = None
         if existing is not None:
             return None, existing, False
+        if cache_only:
+            raise TTSError("저장한 소리가 없어요. 직접 다시 재생하면 요금이 들 수 있어요.", 404)
         flight: dict[str, Any] = {
             "event": threading.Event(),
             "audio": None,
@@ -1067,18 +1075,21 @@ def synthesize_speech(
     provider: str = "",
     api_key: str = "",
     timeout: int = 30,
+    *,
+    cache_only: bool = False,
 ) -> tuple[bytes, str, bool]:
     """텍스트를 음성 바이트로 합성하고 (bytes, content_type, cache_hit)를 반환합니다."""
     job = _prepare_job(cfg, data_dir, text, speaker, voice_id, lang, provider, api_key, timeout)
     while True:
-        cached, flight, mine = _claim(job)
+        cached, flight, mine = _claim(job, cache_only=cache_only)
         if cached is not None:
             return cached, job.content_type, True
         if mine:
             break
-        waited_from = time.monotonic()
-        while not flight["event"].wait(timeout=job.wait_limit) and float(flight.get("moved", 0.0)) > waited_from:
-            waited_from = time.monotonic()  # 흘려 받는 중이라 아직 오고 있으면 더 기다려요.
+        while True:
+            left = float(flight["deadline"]) - time.monotonic()
+            if left <= 0 or flight["event"].wait(timeout=left):
+                break
         if flight["event"].is_set():
             if flight["error"] is not None:
                 raise _flight_error(flight["error"], job.secrets) from None
@@ -1122,6 +1133,10 @@ def _borrow_session() -> None:
             if made_by is factory:
                 _HTTP_LOCAL.session, _HTTP_LOCAL.factory = sess, made_by
                 return
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 def _return_session() -> None:
@@ -1144,6 +1159,9 @@ def _pump(job: _Job, flight: dict[str, Any]) -> None:
     try:
         _borrow_session()
         resp, label = _request_audio(job, stream=True)
+        length = resp.headers.get("content-length") or resp.headers.get("Content-Length")
+        if str(length).isdecimal() and int(length) > _MAX_AUDIO_BYTES:
+            raise TTSError(f"{label} 응답 크기가 25MB 제한을 초과했어요.", 502)
         ctype = str(resp.headers.get("content-type") or "")
         held = bytearray()
         shown = False
@@ -1200,10 +1218,13 @@ def _follow(job: _Job, flight: dict[str, Any]) -> Iterator[bytes]:
     pos = 0
     while True:
         with flight["cond"]:
-            moved = flight["cond"].wait_for(lambda: len(flight["buf"]) > pos or flight["event"].is_set(), timeout=job.wait_limit)
+            moved = flight["cond"].wait_for(
+                lambda: len(flight["buf"]) > pos or flight["event"].is_set(),
+                timeout=max(0.0, float(flight["deadline"]) - time.monotonic()),
+            )
             chunk = bytes(flight["buf"][pos : pos + _SLICE_BYTES])
             failed = flight["error"]
-        if failed is not None and (not pos or not chunk):  # 아직 안 들려줬으면 반쪽 대신 오류부터 알려요.
+        if failed is not None:  # 끊긴 것을 알면 남은 조각으로 재생을 시작하지 않아요.
             raise _flight_error(failed, job.secrets)
         if chunk:
             pos += len(chunk)
@@ -1212,6 +1233,30 @@ def _follow(job: _Job, flight: dict[str, Any]) -> Iterator[bytes]:
             raise TTSError(f"TTS 응답 시간이 초과됐어요 ({job.timeout}초).", 504)
         else:
             return
+
+
+class _StreamChunks:
+    """미리 받아 둔 음성을 틀기 전에, 그사이 합성이 끊겼는지 확인해요."""
+    def __init__(self, head: bytes, rest: Iterator[bytes], flight: dict[str, Any]) -> None:
+        self.head, self.rest, self.flight = head, rest, flight
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        if self.head:
+            head, self.head = self.head, b""
+            return head
+        return next(self.rest)
+
+    def failed(self) -> bool:
+        return self.flight["error"] is not None
+
+    def close(self) -> None:
+        self.head = b""
+        closer = getattr(self.rest, "close", None)
+        if closer is not None:
+            closer()
 
 
 def stream_speech(
@@ -1248,8 +1293,4 @@ def stream_speech(
     rest = _follow(job, flight)
     first = next(rest)
 
-    def chunks() -> Iterator[bytes]:
-        yield first
-        yield from rest
-
-    return chunks(), job.content_type, not mine
+    return _StreamChunks(first, rest, flight), job.content_type, not mine

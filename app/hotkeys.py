@@ -257,18 +257,31 @@ class HoldKey:
         """키를 잡고, 잡았는지 돌려줍니다. 다른 키로 바꾸려면 먼저 stop() 을 불러요."""
         if os.name != "nt" or not name:
             return False
+        if self._thread is not None and self._thread.is_alive():
+            return False  # 앞의 녹음이 늦게 닫혀도 한 키에 두 스레드를 붙이지 않아요.
+        self._tid = 0
         self._stop, ready, held = threading.Event(), threading.Event(), threading.Event()
         self._thread = threading.Thread(target=self._run, args=(name, self._stop, ready, held), name="hold-key", daemon=True)
         self._thread.start()
-        ready.wait(timeout=2.0)
-        return held.is_set()
+        if not ready.wait(timeout=2.0) or not held.is_set():
+            self.stop()
+            return False
+        return True
+
+    @property
+    def finishing(self) -> threading.Thread | None:
+        return self._thread if self._stop.is_set() else None
 
     def stop(self) -> None:
         self._stop.set()
-        thread, self._thread = self._thread, None
+        thread = self._thread
         if thread is not None and thread.is_alive():
-            _load_user32().PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
-            thread.join(timeout=2.0)
+            if self._tid:
+                _load_user32().PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+            if thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+        if self._thread is thread and thread is not None and not thread.is_alive():
+            self._thread, self._tid = None, 0
 
     def _run(self, name: str, stop: threading.Event, ready: threading.Event, held: threading.Event) -> None:
         user32 = _load_user32()
