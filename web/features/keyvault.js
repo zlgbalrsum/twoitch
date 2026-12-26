@@ -128,7 +128,7 @@
     const own = info.ask.some((row) => row.own);
     const wanted = info.ask.filter((row) => row.own === own);
     const rows = wanted.map((row) => say("ask_row", row.label).replace("{name}", () => row.name));
-    const now = JSON.stringify(rows);
+    const now = JSON.stringify([own, rows]);
     if (!rows.length) {
       moveWindow.node.hidden = true; // 다른 창에서 이미 답했어요.
       asked = ""; // 답한 다음 키가 또 없어지면 같은 글이라도 다시 물어봐요.
@@ -153,6 +153,8 @@
   function aboutText() {
     if (info.state === "closed") return say("about_closed");
     if (info.state === "on") return say("about_on");
+    if (info.state === "locked") return say("about_locked");
+    if (info.state === "starting") return say("about_starting");
     return say(Object.values(info.slots).some((found) => found.used) ? "about_off_held" : "about_off");
   }
 
@@ -194,7 +196,7 @@
     for (const [slot, entry] of lines) {
       const { line, text, menu } = entry;
       const found = info.slots[slot];
-      const shared = slot === "openai_tts" && reuse.checked; // 채팅 키를 같이 쓰면 고르기는 채팅 쪽에서 해요. 멈췄을 때만 여기서도 고르게 해요.
+      const shared = slot === "openai_tts" && !!found?.shared;
       line.hidden = !found || (shared && !found.used && !found.stop);
       if (line.hidden) continue;
       text.className = `hint ${found.stop || (found.used && found.refused) ? "is-err" : found.used ? "is-ok" : ""}`;

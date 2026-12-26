@@ -40,9 +40,15 @@ def allowed(key, url):
             return False
         default = {"https": 443, "http": 80}
         for base in (key or {}).get("bases") or []:
-            b = urlsplit(base)
-            want = (b.hostname or "").lower()
-            if b.scheme != u.scheme or (b.port or default[b.scheme]) != (port or default[u.scheme]):
+            if not isinstance(base, str):
+                continue
+            try:
+                b = urlsplit(base)
+                want = (b.hostname or "").lower()
+                same_port = b.scheme == u.scheme and (b.port or default[b.scheme]) == (port or default[u.scheme])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if not same_port:
                 continue
             if want.startswith("*-"):
                 if not (host.endswith(want[1:]) and re.fullmatch(r"[a-z0-9-]+", host[: -len(want) + 1])):
@@ -115,7 +121,7 @@ def _way(pick):
     """고름 글 → (갈래, 콕 집은 번호)."""
     pick = pick or "auto"
     pin = pick[6:] if isinstance(pick, str) and pick.startswith("vault:") else ""
-    if not pin and pick not in ("auto", "own", "off", "vault"):
+    if re.search(r"[\r\n\u2028\u2029]", pin) or (not pin and pick not in ("auto", "own", "off", "vault")):
         raise ValueError("고름 글이 이상해요")  # 모르는 글을 「자동」으로 넘기면 고르지 않은 키가 나가요
     return ("" if pin else pick), pin
 
@@ -154,16 +160,19 @@ def decide(view, ask, waited=False, rules=None):
         return next((k for k in keys if k["id"] == key_id), None)
 
     mine = at(used)
-    account = _account(mine.get("label") if mine else ask.get("label"), secret) if held and used else ""
+    # 거절한 번호만 알고 쓰던 번호를 모르면 다른 계정의 이름표를 쓰지 않아요.
+    stored_label = "" if held and not ask.get("used") and tried else ask.get("label")
+    named = held and not used and bool(stored_label)
+    account = _account(mine.get("label") if mine else stored_label, secret) if held and (used or named) else ""
 
     def mate(k):
-        if not held or not used or k["id"] == used:
+        if not held or (not used and not named) or (used and k["id"] == used):
             return True
         # 쓰던 키가 사라졌고 회사가 여럿이면 어느 회사 계정이었는지 몰라요
-        return bool(account) and _account(k.get("label"), secret) == account and (k["company"] == mine["company"] if mine else len(companies) < 2)
+        return bool(account) and _account(k.get("label"), secret) == account and (k["company"] == mine["company"] if mine else len(companies) == 1)
 
     def stop(why, key=None):
-        label = (key and (key.get("label") or key.get("name"))) or ask.get("label")
+        label = (key and (key.get("label") or key.get("name"))) or stored_label
         return {"key": None, "from": "", "stop": why, "label": clean_label(label, secret)}
 
     def fits(k):
@@ -175,19 +184,22 @@ def decide(view, ask, waited=False, rules=None):
         )
 
     if ask.get("failed"):
-        if str(ask["failed"]) == "401":
+        if ask["failed"] == 401 or str(ask["failed"]).strip() == "401":
             raise ValueError("거절된 키는 tried 로 넘겨요")
         if (pin or held or pick == "own") and not (_SHARED if rules is None else rules)["pinnedFallbackOnServerError"]:
             return stop("server", at(pin or used))
         return {"next": True}
     if pin:
         key = at(pin)
-        if tried:
+        if pin in tried:
             return stop("refused", key)
         if paused:
             return stop("paused", key)
-        if key:  # 문지기가 꺼져도 쥔 키는 같은 키라 그대로 써요
-            return {"key": dict(key), "from": "vault"} if fits(key) else stop("unfit", key)
+        # 콕 집은 번호가 자리보다 우선해요. 자리까지 고정하는 제품은 fits로 함께 확인해요.
+        if key and fits(key):
+            return {"key": dict(key), "from": "vault"}
+        if key and state == "on":
+            return stop("unfit", key)
         if state == "on" or pin in removed:
             return stop("gone")
         return stop(away) if waited or state == "none" else {"wait": True}
@@ -204,15 +216,21 @@ def decide(view, ask, waited=False, rules=None):
             lost = ""
         elif paused:
             lost = "paused"
-        elif mine or (not used and any(k["company"] in companies for k in keys)):
+        elif used in removed:
+            lost = "gone"
+        elif state != "on":
+            lost = away
+        elif mine or (not used and any(k["company"] in companies and mate(k) for k in keys)):
             lost = "unfit"
         else:
-            lost = "gone" if state == "on" or used in removed else away
-        if not paused and not waited and (lost in ("off", "slow", "locked") if lost else state == "starting"):
+            lost = "gone"
+        if not paused and not waited and (lost in ("off", "slow", "locked") if lost else state == "starting" or (not own and state in ("off", "locked"))):
             return {"wait": True}
         if lost:  # 여기서 직접 넣은 키로 가면 다른 계정에서 돈이 나가요
             got = stop(lost, (at(tried[-1]) if tried else None) or mine)
             return {**got, "stop": "needs_own", "why": lost} if own and not held else got
+    if tried and tried[-1] == "own":
+        return {**stop("refused"), "own": True, "label": clean_label(ask.get("label"), secret) if pick == "own" else ""}
     if tried:
         return stop("refused", at(tried[-1]))
     if pick == "own" and not own:
@@ -233,14 +251,27 @@ def repick(now, to, seen=None):
     if side in ("own", "off"):
         return none
     it = {"used": seen["id"], "label": seen.get("label") or ""} if seen and seen.get("id") else None
+    if pin and it and it["used"] == pin:
+        return {"pick": to, **it}
+    try:
+        was, old = _way(now.get("pick"))
+    except ValueError:
+        if pin:
+            return {"pick": to, "used": pin, "label": ""}
+        raise
     if pin:
-        if it and it["used"] == pin:
-            return {"pick": to, **it}
-        return {"pick": to, "used": pin, "label": (now.get("label") or "") if now.get("pick") == to or now.get("used") == pin else ""}
-    was, old = _way(now.get("pick"))
+        same = (old == pin and (not now.get("used") or now.get("used") == pin)) if old else (was in ("auto", "vault") and now.get("used") == pin)
+        return {"pick": to, "used": pin, "label": (now.get("label") or "") if not it and same else ""}
     if was in ("own", "off"):
-        return none
-    return {"pick": to, **(it or {"used": old or now.get("used") or "", "label": now.get("label") or ""})}
+        return {"pick": to, **it} if side == "vault" and it else none
+    used = old or now.get("used") or ""
+    if was == "vault" and not used and now.get("label") and side == "vault":
+        return {**none, "label": now["label"]}
+    lock = old or (used if was == "vault" else "")
+    if it and (it["used"] == lock if lock else side == "vault" or used == it["used"]):
+        return {"pick": to, **it}
+    mixed = (lock and it) or (old and now.get("used") and old != now["used"])
+    return {"pick": to, "used": used, "label": (now.get("label") or "") if used and not mixed else ""}
 
 
 def stop_say(got, where="", own=False):
@@ -248,6 +279,7 @@ def stop_say(got, where="", own=False):
 
     keep 이 있으면 그 글로 단추 하나 — 누르면 고름이 own 이 돼요.
     """
+    own = own or bool(got.get("own"))
     needs = got["stop"] == "needs_own"
     why = got["why"] if needs else got["stop"]
     name = SAY["own"] if own else SAY["vault"].replace("{label}", got["label"]) if got["label"] else SAY["vaultPlain"]
@@ -260,9 +292,16 @@ def stopping(view, items):
     """받기를 끄면 멈출 연결만 골라요(끄기 전에 창에 보여 줄 것). items = [{name, ask}] → {title, names, list: [{…그것, stop, why, label}]}"""
     out = []
     for x in items:
-        got = decide({**view, "paused": True}, {**x["ask"], "tried": [], "failed": None}, True)
-        if got.get("stop") and got["stop"] != "gone":
-            out.append({**x, **got})
+        ask = {**x["ask"], "tried": [], "failed": None}
+        before = decide({**view, "paused": False}, ask, True)
+        # 직접 키로 넘어가려면 확인해야 하는 연결도 계속 알려요.
+        if before.get("from") != "vault" and before.get("stop") != "needs_own":
+            continue
+        got = decide({**view, "paused": True}, ask, True)
+        if not got.get("key"):
+            key = before["key"]
+            label = clean_label(key.get("label") or key.get("name"), [key.get("value")]) if key else before.get("label", "")
+            out.append({**x, **got, "stop": got.get("stop") or "paused", "label": got.get("label") or label})
     title = SAY["turnOff"].replace("{n}", str(len(out))) if out else SAY["turnOffNone"]
     return {"title": title, "names": [x["name"] for x in out], "list": out}
 
@@ -376,10 +415,13 @@ class Vault:
         self._first, self._stop, self._lock = threading.Event(), threading.Event(), threading.Lock()
         self._slow, self._missed, self._seen = False, None, ""
         self._kick = threading.Event()  # 키를 기다리는 요청이 있으면 다음 차례를 안 기다리고 붙어 봐요
+        self._resting = threading.Event()
         threading.Thread(target=self._run, name="key-vault", daemon=True).start()
 
     def _tell(self):
         for fn in list(self._subs):
+            if self._stop.is_set():
+                break
             try:
                 fn()
             except Exception:  # 제품 쪽 잘못은 제품이 봐요
@@ -396,14 +438,22 @@ class Vault:
     def _rest(self, seconds):
         """다음 차례까지 쉬어요. 기다리는 요청이 있거나 문지기가 다시 켜지면 바로 True."""
         until = time.monotonic() + seconds
-        while (left := until - time.monotonic()) > 0:
-            if self._kick.wait(min(1, left)):
+        with self._lock:
+            if self._stop.is_set():
+                return False
+            self._resting.set()
+        try:
+            while not self._stop.is_set() and (left := until - time.monotonic()) > 0:
+                if self._kick.wait(min(1, left)):
+                    return True
+                now = self._mark()
+                if now and now != self._seen:
+                    return True
+            return False
+        finally:
+            with self._lock:
+                self._resting.clear()
                 self._kick.clear()
-                return True
-            now = self._mark()
-            if now and now != self._seen:
-                return True
-        return False
 
     def _pull(self, line):
         m = line.call({"op": "get"})
@@ -426,11 +476,15 @@ class Vault:
         tries = 0
         while not self._stop.is_set():
             line, locked, late, now = None, False, False, self._mark()
-            if now != self._seen:
-                self._seen, self._missed = now, None
+            with self._lock:
+                if now != self._seen:
+                    self._seen, self._missed = now, None
             try:
                 line = _Line(self.product, self.home, self._stop)
-                self._slow = True  # 붙었으니 꺼진 것은 아니에요. 키가 올 때까지는 느린 것이에요
+                with self._lock:
+                    if self._stop.is_set():
+                        return
+                    self._slow = True  # 키가 올 때까지는 느린 것이에요
                 line.call({"op": "watch"})  # 지켜보기를 먼저 걸어야 받는 순간에 바뀐 키도 안 놓쳐요
                 self._pull(line)
                 tries = 0
@@ -447,10 +501,12 @@ class Vault:
             finally:
                 if line:
                     line.f.close()
-            if self._stop.is_set():
-                return
-            self._slow = late
-            was, self.state = self.state, "locked" if locked else "off" if os.path.isdir(self.home) else "none"
+            next_state = "locked" if locked else "off" if os.path.isdir(self.home) else "none"
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                self._slow = late
+                was, self.state = self.state, next_state
             self._first.set()
             if was != self.state:
                 self._tell()  # 받아 둔 키는 끌 때까지 메모리로 계속 써요
@@ -488,18 +544,22 @@ class Vault:
         def look(waited=False):
             return decide(self.view(paused), ask, waited)
 
-        got, poke, now, missed = look(), 0, time.monotonic(), self._missed
+        got, poke, now = look(), 0, time.monotonic()
+        with self._lock:
+            missed = self._missed
         if got.get("wait"):
             until = now + (SHORT if missed is not None and now - missed < REST / 1000 else WAIT) / 1000
-            while time.monotonic() < until and look().get("wait"):
-                if time.monotonic() >= poke:
-                    if self.state != "starting":
+            while not self._stop.is_set() and time.monotonic() < until and look().get("wait"):
+                with self._lock:
+                    if not self._stop.is_set() and self._resting.is_set() and time.monotonic() >= poke:
                         self._kick.set()
-                    poke = time.monotonic() + 1
+                        poke = time.monotonic() + 1
                 self._stop.wait(0.05)
-            if time.monotonic() >= until:
-                self._missed = time.monotonic()
             got = look(True)
+            if time.monotonic() >= until and not got.get("key"):
+                with self._lock:
+                    if self.state not in ("on", "none") and not self._stop.is_set():
+                        self._missed = time.monotonic()
         return {**got, "label": self.mask(got["label"])} if got.get("stop") else got
 
     allowed = staticmethod(allowed)
@@ -517,10 +577,10 @@ class Vault:
         return lambda: self._subs.remove(fn) if fn in self._subs else None
 
     def close(self):
-        self._stop.set()
-        self._kick.set()
         with self._lock:
-            self._keys, self.state = [], "off"
+            self._stop.set()
+            self._kick.set()
+            self._keys, self.state, self._slow = [], "off", False
         self._first.set()
 
 

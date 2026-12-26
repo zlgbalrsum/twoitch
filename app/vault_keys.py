@@ -31,7 +31,6 @@ _DEAD_KEY_RE = re.compile(
     rf"|\bapi[ _-]?key(?:\s+(?:you\s+)?(?:provided|used|supplied))?(?::\s*\S+)?\s+(?:is|was|has\s+been)\s+(?:\w+ly\s+)?(?:reported\s+as\s+)?{_DEAD}\b",
     re.IGNORECASE,
 )
-_VOICE = ("elevenlabs", "openai_tts")
 LABEL_MAX = 40
 _ID_RE = re.compile(r"[\w.:-]{1,80}")
 
@@ -39,11 +38,11 @@ _ID_RE = re.compile(r"[\w.:-]{1,80}")
 def is_key_refusal(status: Any, text: str = "", slot: str = "") -> bool:
     """회사가 키 때문에 거절한 답인지. Gemini 와 구글 계정은 틀린 키에 400 을 줘요.
 
-    음성의 403 은 그 목소리 · 모델 · 지역만 안 되는 때가 많아, 키가 못 쓰게 됐다고 말할 때만 거절로 봐요.
+    403은 모델·지역·예산 제한일 수도 있어, 키 자체가 무효라고 명시했을 때만 거절로 봐요.
     """
-    if status == 403 and slot in _VOICE:
+    if status == 403:
         return bool(_BAD_KEY_RE.search(text) or _DEAD_KEY_RE.search(text))
-    return status in (401, 403) or (status == 400 and bool(_BAD_KEY_RE.search(text)))
+    return status == 401 or (status == 400 and bool(_BAD_KEY_RE.search(text)))
 
 
 def label_of(key: dict[str, Any]) -> str:

@@ -1088,7 +1088,9 @@ def _transactional(fn: Any) -> Any:
             snap_profiles = list(self._profiles)
             snap_profile_hints = dict(self._profile_hints)
             try:
-                return fn(self, *args, **kwargs)
+                result = fn(self, *args, **kwargs)
+                self._note_ptt_keys_locked(snap_secrets)
+                return result
             except BaseException:
                 self._config = snap_config
                 self._secrets_enc = snap_secrets
@@ -1223,8 +1225,11 @@ class ConfigStore:
         self._unprotect_cache: dict[tuple[int, int, str], str] = {}
         self._all_secrets_cache: tuple[int, int, list[str]] | None = None
         self._vault: vault_keys.VaultKeys | None = None  # 이 PC 의 키 보관함(없는 것이 보통)
+        self._ptt_turn = 0
+        self._ptt_route: tuple[Any, ...] = ()
         self._vault_past: list[str] = []  # 보관함을 끊은 뒤에도 가릴 값. 이미 나간 요청의 오류 글에 남을 수 있어요.
         self._load((0.05, 0.15, 0.4, 0.8, 1.6))
+        self._note_ptt_locked(self._config)
 
     @property
     def unread(self) -> bool:
@@ -1241,6 +1246,7 @@ class ConfigStore:
             self._startup_warning = ""
             self._load((), known=True)
             if not self._unread:
+                self._note_ptt_locked(self._config)
                 self.vault_changed()
             return not self._unread
 
@@ -1578,6 +1584,45 @@ class ConfigStore:
         ):
             payload.pop(forbidden, None)
         self._write_file_locked(payload)
+        self._note_ptt_locked(cfg_src)
+
+    def _note_ptt_keys_locked(self, previous: dict[str, str]) -> None:
+        """같은 서버에서 받아쓰기 계정만 바꾼 경우도 앞에 한 말을 취소해요."""
+        if not self._config.get("ptt_enabled"):
+            return
+        slot = _PROVIDER_SLOTS.get(self._config.get("provider"), "openai")
+        if any(previous.get(field) != self._secrets_enc.get(field) for field, name in _KEY_SLOTS.items() if name == slot):
+            self._ptt_turn += 1
+
+    def _note_ptt_locked(self, cfg: dict[str, Any]) -> None:
+        """제대로 저장한 순간에만 회차를 바꿔요. 빠르게 껐다 켜도 앞에 한 말은 보내지 않아요."""
+        slot = _PROVIDER_SLOTS.get(cfg.get("provider"), "openai")
+        route = (
+            cfg.get("ptt_enabled"), cfg.get("ptt_key"), cfg.get("ptt_way"), slot,
+            cfg.get(_KEY_URL_FIELDS[slot]), cfg.get("active_profile_id"),
+            cfg.get("key_vault"), slot in (cfg.get("key_vault_own") or ()),
+            ((cfg.get("key_vault_pick") or {}).get(slot) or {}).get("id"),
+            cfg.get("vertex_project_id") if slot == "vertex" else None,
+            cfg.get("vertex_region") if slot == "vertex" else None,
+            cfg.get("provider"), slot in (cfg.get("key_vault_ok") or ()),
+            slot in (cfg.get("key_vault_wait") or ()), slot in (cfg.get("key_vault_no") or ()),
+            ((cfg.get("key_vault_used") or {}).get(slot) or {}).get("id"),
+        )
+        if self._ptt_route != route:
+            first = (self._ptt_route[:-1] == route[:-1] and not self._ptt_route[-1] and route[-1]
+                     and not self._secrets_enc.get(_OWN_FIELDS[slot]))
+            self._ptt_route = route
+            if not first:  # 기다리던 첫 키를 방금 받은 경우는 계정을 바꾼 것이 아니에요.
+                self._ptt_turn += 1
+
+    @property
+    def ptt_turn(self) -> int:
+        with self._lock:
+            return self._ptt_turn
+
+    def ptt_start(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            return self._ptt_turn, self.get_config()
 
     def get_config(self) -> dict[str, Any]:
         """내부용 설정 사본(시크릿 미포함)을 반환합니다."""
@@ -1652,7 +1697,10 @@ class ConfigStore:
         pick = (cfg.get("key_vault_pick") or {}).get(slot)
         if pick:
             return "vault", slot, pick
-        if slot in (cfg.get("key_vault_own") or []) and (self._own_key_locked(slot, cfg) or self._secrets_enc[_OWN_FIELDS[slot]] or slot in (cfg.get("key_vault_no") or [])):
+        if slot in (cfg.get("key_vault_own") or []) and (
+            self._own_key_locked(slot, cfg) or self._secrets_enc[_OWN_FIELDS[slot]] or slot in (cfg.get("key_vault_no") or [])
+            or (not self._keyless_locked(slot, cfg) and (self._vault is None or self._vault.state != "on"))
+        ):
             return "own", slot, {}  # 직접 넣은 키를 고른 다음 그 키를 지운 칸은 아래에서 다시 물어봐요.
         if self._shares_chat_key_locked(slot, cfg):
             # 채팅 키를 음성에도 같이 쓰는 때는 채팅에서 고른 것을 따라요. 음성이 그 키를 못 보내는 서버면 그 키의 자리가 아니라서 자동이에요.
@@ -1737,7 +1785,7 @@ class ConfigStore:
             return pick["id"] in [key["id"] for key in self._vault.offers(vault_keys.ask_of("openai_tts", url, "auto", {}, "", {}, []))]
         # 그 키가 사라져서 알 수 없으면, 음성이 딴 키를 쓰던 것이 분명할 때만 자동으로 둬요.
         used = self._config["key_vault_used"].get("openai_tts")
-        return not is_local_url(url) and (used is None or used["id"] == pick["id"])
+        return not is_local_url(url) and used is not None and used["id"] == pick["id"]
 
     def _own_ready_locked(self, slot: str, cfg: dict[str, Any]) -> str:
         """직접 넣은 키를 지금 주소로 보낼 수 있으면 빈 글, 아니면 까닭(key_vault.STOPS)."""
@@ -1789,7 +1837,7 @@ class ConfigStore:
             unread = at in (cfg.get("key_vault_own") or []) and self._secrets_enc[_OWN_FIELDS[at]]
             if not unread and self._keyless_locked(slot, cfg):
                 got["stop"] = "unfit"  # 넣은 키가 없을 뿐이에요. 내 PC 의 서버에는 답하기 전에도, 「쓰지 않기」 뒤에도 키 없이 보내요.
-        if self._keyless_locked(slot, cfg) and (got.get("stop") == "unfit" or (kind == "auto" and not tried and not ask["own"])):
+        if self._keyless_locked(slot, cfg) and ((kind != "vault" and got.get("stop") == "unfit") or (kind == "auto" and not tried and not ask["own"])):
             got = {"key": got.get("key"), "from": got.get("from", "")}  # 내 PC 의 서버는 키 없이도 써요. 넘어갈 다른 키도 없을 때만이에요.
         return {**got, "kind": kind, "at": at}
 
@@ -1819,26 +1867,37 @@ class ConfigStore:
             slot = str(provider or self._config.get("tts_provider") or "")
             return self._stop_locked(slot, self._tts_cfg_locked(reuse, base_url)) if slot in ("elevenlabs", "openai_tts") else None
 
-    def wait_for_key(self, provider: str | None = None, cfg: dict[str, Any] | None = None) -> str:
+    def wait_for_key(self, provider: str | None = None, cfg: dict[str, Any] | None = None, *, still_allowed: Callable[[], bool] | None = None) -> str:
         """AI 로 보내기 바로 전에 불러요. 보낼 수 있으면 빈 글, 멈췄으면 알릴 말. 보관함이 잠깐 없는 것이면 한 번만 기다려요. 잠금을 쥔 채 부르지 않아요."""
-        return self._wait(lambda: (_PROVIDER_SLOTS.get(provider or self._config["provider"], "openai"), cfg or self._config))
+        return self._wait(lambda: (_PROVIDER_SLOTS.get(provider or self._config["provider"], "openai"), cfg or self._config),
+                          remember=cfg is None, still_allowed=still_allowed)
 
-    def wait_for_tts_key(self, provider: str, *, reuse: bool | None = None, base_url: str = "") -> str:
+    def wait_for_tts_key(self, provider: str, *, reuse: bool | None = None, base_url: str = "", remember: bool = True) -> str:
         """음성 서버로 보내기 바로 전에 불러요. 나머지는 wait_for_key 와 같아요."""
-        return self._wait(lambda: (provider, self._tts_cfg_locked(reuse, base_url))) if provider in ("elevenlabs", "openai_tts") else ""
+        return self._wait(lambda: (provider, self._tts_cfg_locked(reuse, base_url)), remember=remember) if provider in ("elevenlabs", "openai_tts") else ""
 
-    def _wait(self, where: Callable[[], tuple[str, dict[str, Any]]]) -> str:
+    def _wait(self, where: Callable[[], tuple[str, dict[str, Any]]], *, remember: bool = True,
+              still_allowed: Callable[[], bool] | None = None) -> str:
+        if still_allowed is not None and not still_allowed():
+            return ""
         with self._lock:
             slot, cfg = where()
+            first_slot = slot
             vault, paused = self._vault, not self._config.get("key_vault", True)
             waits = bool(self._decide_locked(slot, cfg, waited=False).get("wait"))
             ask = self._ask_locked(slot, cfg, [], False)[2]
         if waits and vault is not None:
             vault.wait(ask, paused)
+        if still_allowed is not None and not still_allowed():
+            return ""
         with self._lock:
             slot, cfg = where()  # 기다리는 사이에 고른 것이 바뀌었을 수 있어요.
             got = self._decide_locked(slot, cfg)
-            self._note_used_locked(slot, got)
+            actual = self._config
+            if (remember and slot == first_slot and self._vault_url(slot, cfg) == self._vault_url(slot, actual)
+                    and self._choice_locked(slot, cfg) == self._choice_locked(slot, actual)
+                    and (slot != "openai_tts" or cfg.get("openai_tts_reuse_key") == actual.get("openai_tts_reuse_key"))):
+                self._note_used_locked(slot, got)
             stop = self._stop_of(got)
             return stop["text"] if stop else ""
 
@@ -1860,8 +1919,16 @@ class ConfigStore:
     def _remember_used_locked(self, slot: str, got: dict[str, Any]) -> bool:
         """쓰는 보관함 키를 메모리에 적어요. 쓰고 있는 연결 프로필도 함께 기억해요. 바뀐 것이 있으면 True."""
         used = self._used_of(got)
-        if not used or self._config["key_vault_used"].get(slot) == used:
+        if not used:
             return False
+        if self._config["key_vault_used"].get(slot) == used:
+            needs_profile = got["kind"] == "auto" and any(
+                prof["id"] == self._config.get("active_profile_id") and _PROVIDER_SLOTS[prof["provider"]] == slot
+                and (not prof.get("from_vault") or prof.get("vault_used") != used)
+                for prof in self._profiles
+            )
+            if not needs_profile:
+                return False
         self._config["key_vault_used"] = {**self._config["key_vault_used"], slot: used}
         if got["kind"] == "auto":
             self._profiles = [
@@ -1876,7 +1943,8 @@ class ConfigStore:
         try:
             self._save_locked()
         except OSError:
-            pass  # 못 적어도 이번에 켠 동안은 기억해요. 보내는 것을 막지 않아요.
+            # 등록 값을 저장하지 못해도 실제 사용 계정은 메모리에서 바뀌었어요.
+            self._note_ptt_locked(self._config)
 
     def _in_use_locked(self) -> list[str]:
         """지금 쓰는 칸: AI 연결과, 켜 두었으면 음성."""
@@ -1964,6 +2032,7 @@ class ConfigStore:
                     "has_own": bool(self._own_key_locked(slot, self._config)),
                     "pin": "" if got["kind"] == "auto" else got["kind"],
                     "via": got["at"],
+                    **({"shared": got["at"] == "openai"} if slot == "openai_tts" else {}),
                     "keys": keys,
                     "stop": stop["text"] if stop else "",
                     "keep": stop["keep"] if stop else "",
@@ -1986,6 +2055,8 @@ class ConfigStore:
         items = []
         for slot, name in vault_text.SLOTS.items():
             kind, at, ask = self._ask_locked(slot, self._config, [], False)
+            if slot not in in_use and kind == "auto" and not ask.get("own") and not ask.get("used"):
+                continue  # 써 본 적 없고 직접 등록한 것도 없는 다른 연결은 끄기 안내에서 빼요.
             if kind == "auto" and not ask["own"] and self._keyless_locked(slot, self._config):
                 continue
             follows = at != slot or self._shares_chat_key_locked(slot, self._config)
@@ -1998,8 +2069,15 @@ class ConfigStore:
                 continue
             slot = _PROVIDER_SLOTS[prof["provider"]]
             pick, used = prof["vault_pick"], prof["vault_used"]
-            own = prof["sa_json_enc"] if slot == "vertex" else prof["api_key_enc"]
-            ask = vault_keys.ask_of(slot, prof["base_url"], "vault" if pick else "auto", pick, own, used, [])
+            field = _KEY_URL_FIELDS[slot]
+            url = self._vault_url(slot, {**self._config, field: prof["base_url"] or DEFAULT_CONFIG.get(field, "")})
+            if not pick and is_local_url(url):
+                continue
+            enc = prof["sa_json_enc"] if slot == "vertex" else prof["api_key_enc"]
+            own = self._unprotect_cached_locked(enc) if enc else ""
+            if slot == "vertex" and own and not self._parse_sa_locked(own):
+                own = ""
+            ask = vault_keys.ask_of(slot, url, "vault" if pick else "auto", pick, own, used, [])
             items.append({"name": vault_text.PROFILE.format(slot=vault_text.SLOTS[slot], name=prof["name"]), "ask": ask})
         got = self._vault.stopping(items)
         return {"title": got["title"], "names": got["names"]}
@@ -2020,6 +2098,8 @@ class ConfigStore:
             at = next((c for c in both if self._choice_locked(slot, c)[0] != "auto"), both[0])
             got = self._decide_locked(slot, at, tried=self._vault.refused_ids(secret))
             if got["from"] == "vault":
+                if any(self._choice_locked(slot, c)[0] != "auto" for c in both) or self._vault_url(slot, both[0]) != self._vault_url(slot, both[1]):
+                    return None, "요청하는 동안 연결이나 열쇠 선택이 바뀌어 다른 열쇠로 다시 보내지 않았어요."
                 self._note_used_locked(slot, got)
                 return got["key"], vault_text.REFUSED_NEXT.format(label=vault_keys.label_of(key), other=vault_keys.label_of(got["key"]))
             stop = self._stop_of(got)
@@ -2195,6 +2275,9 @@ class ConfigStore:
         if not isinstance(patch, dict):
             raise ValueError("설정 데이터는 JSON 객체여야 합니다.")
         with self._lock:
+            if ("watch_regions" in patch and "watch_regions_if" in patch
+                    and patch["watch_regions_if"] != self._config.get("watch_regions", [])):
+                raise ValueError("네모 목록이 먼저 바뀌었어요. 최신 목록을 확인한 뒤 다시 수정해 주세요.")
             merged = _copy_plain(self._config)
             chosen = patch.get("key_vault_choose")
             for k in DEFAULT_CONFIG:
@@ -2213,6 +2296,8 @@ class ConfigStore:
             if chosen is not None:
                 vault_keys.choose(merged, chosen)
             new_cfg = _sanitize_config(merged)
+            if str(patch.get("livechat_private_channel") or "").strip() and not new_cfg.get("livechat_private_channel"):
+                raise ValueError("채널 이름을 알아보지 못했어요. 이전 채널은 그대로 두었어요. 채널 이름이나 주소를 확인해 주세요.")
             fixed, fixes = ({*c["key_vault_own"], *c["key_vault_pick"]} for c in (self._config, new_cfg))
             agreed = {*new_cfg["key_vault_ok"], *(fixed - fixes)}  # 골라 둔 것을 자동으로 돌린 칸은 보관함 키를 써도 된다는 뜻이에요.
             new_cfg["key_vault_ok"] = [s for s in vault_keys.SLOTS if s in agreed]
@@ -2327,6 +2412,7 @@ class ConfigStore:
                 self._config, self._secrets_enc, self._key_origins, self._profiles = before
                 raise
             self._key_hints = new_hints
+            self._note_ptt_keys_locked(before[1])
             self._invalidate_secrets_cache_locked()
             self.vault_changed()  # 고른 것 · 주소 · 음성이 바뀌어 새로 보관함 키를 쓰게 된 칸도 적어요.
             return self.to_public_dict()
@@ -2723,7 +2809,7 @@ class ConfigStore:
             return dict(entry)
 
     @_transactional
-    def add_sticker_pack(self, name: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    def add_sticker_pack(self, name: str, items: list[dict[str, Any]], *, memo: str = "") -> dict[str, Any]:
         """스티커 여러 장을 새 묶음 하나로 한 번에 넣습니다. 다 못 넣으면 하나도 넣지 않아요."""
         with self._lock:
             packs = _sanitize_sticker_packs(self._config.get("sticker_packs"))
@@ -2743,8 +2829,9 @@ class ConfigStore:
             names = {p["name"] for p in packs}
             pack_name, n = want, 2
             while pack_name in names:
-                pack_name, n = f"{want} {n}", n + 1
-            pack = {"id": pid, "name": pack_name, "on": True, "memo": ""}
+                suffix = f" {n}"
+                pack_name, n = want[:28-len(suffix)].rstrip() + suffix, n + 1
+            pack = {"id": pid, "name": pack_name, "on": True, "memo": _one_line(memo, MAX_PACK_MEMO)}
             taken = {s["id"] for s in stickers}
             stickers.extend(self._new_sticker(item, taken, pid) for item in items)
             self._config["sticker_packs"] = [*packs, pack]
@@ -2753,7 +2840,7 @@ class ConfigStore:
             return dict(pack)
 
     @_transactional
-    def update_sticker_pack(self, pack_id: str, *, on: bool | None = None, memo: str | None = None) -> None:
+    def update_sticker_pack(self, pack_id: str, *, on: bool | None = None, memo: str | None = None) -> dict[str, Any]:
         """묶음을 켜고 끄거나 말투 메모를 바꿉니다."""
         with self._lock:
             packs = _sanitize_sticker_packs(self._config.get("sticker_packs"))
@@ -2766,6 +2853,7 @@ class ConfigStore:
                 pack["memo"] = _one_line(memo, MAX_PACK_MEMO)
             self._config["sticker_packs"] = packs
             self._save_locked()
+            return dict(pack)
 
     @_transactional
     def delete_sticker_pack(self, pack_id: str) -> list[dict[str, Any]]:
