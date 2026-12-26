@@ -139,8 +139,11 @@ kbd {
   min-width: 0;
 }
 
-.tb-capture {
-  margin-right: var(--ds-space-xs);
+/* 글자를 보일 때만 여백을 더해요. 아이콘 단추는 손가락 안감을 그대로 둬요. */
+@media (width > 860px) {
+  .tb-capture {
+    margin-right: var(--ds-space-xs);
+  }
 }
 
 /* ---------- 설정 옆창 ---------- */
@@ -173,6 +176,8 @@ kbd {
   min-height: var(--tw-head);
   padding: 0 var(--ds-space-md);
   border-bottom: var(--tw-win-line);
+  container-type: inline-size;
+  container-name: settings;
 }
 
 .sidebar-body {
@@ -207,10 +212,6 @@ kbd {
   gap: var(--tw-gap-in) var(--ds-space-sm);
 }
 
-.session-actions .btn {
-  padding: 0 var(--ds-space-md);
-}
-
 .session-export {
   display: inline-flex;
   gap: var(--ds-space-xs);
@@ -222,18 +223,41 @@ kbd {
   flex: none;
 }
 
-.session-actions .session-delete-btn {
-  margin-left: auto;
-  padding: 0;
+/* 확인 문구의 자리를 미리 잡아, 다시 눌러도 이웃 단추가 손가락 밑으로 오지 않아요. */
+.session-delete-slot {
+  display: inline-grid;
+  align-items: center;
+  justify-items: end;
+  margin-inline-start: auto;
+}
+
+.session-delete-slot::before,
+.session-delete-slot > .session-delete-btn {
+  grid-area: 1 / 1;
+}
+
+.session-delete-slot::before {
+  content: attr(data-confirm);
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  font-size: var(--ds-text-body);
+  font-weight: var(--ds-weight-medium);
+  margin-inline: var(--ds-lining);
+  padding-inline: calc(var(--ds-space-gap) + var(--ds-size-hair));
 }
 
 /* 한 번 더 물을 때는 그림 대신 글자로 말해요 */
 .session-actions .session-delete-btn.is-confirming {
   width: auto;
-  margin-right: 0;
-  padding: 0 var(--ds-space-md);
+  padding: 0 var(--ds-space-gap);
   background: var(--red-soft);
-  font-size: var(--ds-text-tiny);
+  font-size: var(--ds-text-body);
+  min-width: var(--tw-hit);
+}
+
+.session-actions .session-delete-btn.is-confirming::after {
+  inset-inline: calc(-1 * var(--ds-size-hair));
 }
 
 .session-actions .session-delete-btn.is-confirming > .tw-icon {
@@ -527,13 +551,7 @@ details[open] > .sub-summary::after {
 
 /* 모델 고르기 */
 
-.model-fetch-btn {
-  padding: 0 var(--ds-space-gap);
-  font-size: var(--ds-text-small);
-}
-
 .model-chip {
-  font-size: var(--ds-text-tiny);
   letter-spacing: 0;
 }
 
@@ -752,10 +770,6 @@ details[open] > .sub-summary::after {
   flex: none;
 }
 
-.avatar-row-actions .btn {
-  padding: 0 var(--ds-space-md);
-}
-
 .speaker-color-input {
   flex: none;
   width: calc(var(--ds-size-control) + 2 * var(--ds-lining));
@@ -860,19 +874,15 @@ details[open] > .sub-summary::after {
   white-space: nowrap;
 }
 
-.voice-map-top .btn {
-  padding: 0 var(--ds-space-md);
-}
-
 .voice-mute-check {
   display: flex;
   align-items: center;
-  gap: var(--ds-space-xs);
+  gap: var(--ds-space-sm);
   flex: none;
   min-width: var(--ds-size-tap);
   min-height: calc(var(--ds-size-control) + 2 * var(--ds-lining));
   color: var(--muted);
-  font-size: var(--ds-text-small);
+  font-size: var(--ds-text-body);
   cursor: pointer;
 }
 
@@ -887,8 +897,16 @@ details[open] > .sub-summary::after {
 
 .voice-id-toggle {
   flex: none;
-  padding: 0 var(--ds-space-md);
-  font-family: var(--font-mono);
+}
+
+/* 긴 이름은 글자만 줄여요. 누름 안감과 키보드 윤곽선은 자르지 않아요. */
+.choice-name {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .tts-cache-row,
@@ -927,7 +945,7 @@ details[open] > .sub-summary::after {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: var(--ds-space-md);
+  gap: var(--ds-space-sm);
   height: var(--ds-size-control);
   margin-block: var(--ds-lining);
   border: var(--ds-size-hair) solid var(--line2);
@@ -937,12 +955,14 @@ details[open] > .sub-summary::after {
   font-size: var(--ds-text-body);
   cursor: pointer;
   transition: background-color var(--ds-motion-lift);
+  padding: 0 var(--ds-space-gap);
+  font-weight: var(--ds-weight-medium);
 }
 
 .swatch-btn::after {
   content: "";
   position: absolute;
-  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair))) 0;
+  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair))) calc(-1 * var(--ds-size-hair));
 }
 
 .swatch-btn:hover {
@@ -953,7 +973,6 @@ details[open] > .sub-summary::after {
   border-color: var(--accent-icon);
   background: var(--accent-soft);
   color: var(--title);
-  font-weight: var(--ds-weight-bold);
 }
 
 .swatch-label {
@@ -1057,12 +1076,18 @@ details[open] > .sub-summary::after {
   flex: none;
   max-width: 160px;
   overflow: clip;
-  overflow-clip-margin: var(--ds-space-sm);
+  overflow-clip-margin: var(--ds-control-clip);
   white-space: nowrap;
 }
 
-.speaker-chips::-webkit-scrollbar {
-  display: none;
+.speaker-chip:focus-visible {
+  outline-offset: calc(-1 * var(--ds-size-focus));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .speaker-chips {
+    scrollbar-width: thin;
+  }
 }
 
 .chat-search-wrap {
@@ -1314,6 +1339,7 @@ details[open] > .sub-summary::after {
   border: 0;
   background: none;
   cursor: pointer;
+  display: inline-flex;
 }
 
 .scroll-bottom-face {
@@ -1327,8 +1353,9 @@ details[open] > .sub-summary::after {
   background: var(--panel);
   box-shadow: var(--tw-btn-drop);
   color: var(--title);
-  font-size: var(--ds-text-small);
+  font-size: var(--ds-text-body);
   white-space: nowrap;
+  font-weight: var(--ds-weight-medium);
 }
 
 .scroll-bottom-btn:hover .scroll-bottom-face {
@@ -1617,19 +1644,26 @@ html[data-chat-style="stream"] .msg-system {
 
 .composer-tools > .btn {
   order: 1;
-  margin-block: calc((var(--ds-size-tap) - var(--ds-size-control)) / 2);
+  margin-block: var(--ds-lining);
 }
 
 .composer-send > .tw-icon {
-  --tw-icon-size: var(--tw-icon-box);
+  --tw-icon-size: var(--ds-icon-button);
 }
 
 .composer-send {
   order: 3;
   flex: none;
-  width: var(--ds-size-tap);
-  margin-block: calc((var(--ds-size-tap) - var(--ds-size-control)) / 2);
+  width: var(--ds-size-control);
+  margin-block: var(--ds-lining);
   padding: 0;
+  min-width: 0;
+  margin-inline: var(--ds-lining);
+  gap: 0;
+}
+
+.composer-send::after {
+  inset: calc(-1 * (var(--ds-lining) + var(--ds-size-hair)));
 }
 
 .composer-send .btn-label,
@@ -1641,12 +1675,6 @@ html[data-chat-style="stream"] .msg-system {
   order: 5;
   margin-right: var(--ds-space-sm);
   margin-block: var(--tw-gap-in);
-}
-
-/* 화면 첨부 칩과 한 줄에 서는 단추라 높이도 칩에 맞춰요 */
-.pilot-quick-actions .btn {
-  min-height: var(--tw-chip);
-  height: var(--tw-chip);
 }
 
 .pilot-quick-actions {
@@ -2211,6 +2239,12 @@ html[data-dock-aspect="fill"] .stage-frame {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* 두 줄과 한 줄의 경계에서는 숫자와 음성 단추가 같은 순간에 옮겨요. */
+  .topbar,
+  .topbar :is(.topbar-left, .topbar-right, .status-pill, .counter-badge) {
+    transition-property: none;
+  }
+
   *,
   *::before,
   *::after {

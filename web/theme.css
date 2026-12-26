@@ -91,11 +91,11 @@
   --tw-btn-drop: 0 2px 0 var(--tw-drop);
   --tw-stripes: repeating-linear-gradient(180deg, var(--tw-edge) 0 1.2px, transparent 1.2px 5.9px);
 
-  /* 칸의 크기: 보이는 높이는 하나(칩만 마우스 화면에서 낮아요). 누르는 칸 44 는 투명한 안감이 지켜요 */
+  /* 칸의 크기: 보이는 높이는 하나예요. 손가락으로 누르는 안감은 입력 방식에 맞춰요 */
   --tw-chip: var(--ds-size-control);
   --tw-hit: var(--ds-size-tap);                                 /* 막대처럼 안감을 못 붙이는 것의 누르는 높이 */
   --tw-icon-box: var(--ds-icon-box);
-  --tw-icon-small: 20px;
+  --tw-icon-small: var(--ds-icon-button);
   /* 세로 간격은 두 값: 묶음 안 / 묶음 사이. 손가락 화면은 안감이 틈을 만들어서 그만큼 덜 띄워요 */
   --tw-gap-in: max(0px, var(--ds-space-row) - 2 * var(--ds-lining));
   --tw-gap-out: var(--ds-row-gap);
@@ -108,16 +108,15 @@
 
 @media (hover: hover) and (pointer: fine) {
   :root {
-    --tw-chip: var(--ds-size-control-pc);
-    --tw-hit: var(--ds-size-control-pc);
+    --tw-hit: var(--ds-size-control);
   }
 }
 
 /* 좁은 화면 */
 @media (max-width: 700px) {
   :root {
-    --tw-page: 14px;
-    --tw-card: 14px;
+    --tw-page: var(--ds-space-page-phone);
+    --tw-card: var(--ds-space-card-phone);
     --tw-head: var(--ds-frame-head-phone);
     --tw-win-drop: var(--ds-frame-drop-x-phone) var(--ds-frame-drop-y-phone) 0 var(--tw-drop);
   }

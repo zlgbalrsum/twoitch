@@ -1,10 +1,11 @@
-/* 자동 생성 · 손으로 고치지 않아요 · 지문 463b051b9e12fba9 */
+/* 자동 생성 · 손으로 고치지 않아요 · 지문 52550e111e42d127 */
 /* 앱이 넣는 값의 종류 — 단위가 없거나 이상한 값은 버리고 처음 값을 써요 */
 @property --ds-user-body { syntax: "<length>"; inherits: true; initial-value: 16px; }
 @property --ds-user-leading { syntax: "<number>"; inherits: true; initial-value: 1.5; }
 @property --ds-user-row { syntax: "<length>"; inherits: true; initial-value: 4px; }
 @property --ds-user-control { syntax: "<length>"; inherits: true; initial-value: 34px; }
 @property --ds-user-radius { syntax: "<length>"; inherits: true; initial-value: 8px; }
+@property --ds-control-clip { syntax: "<length>"; inherits: true; initial-value: 0px; }
 :root {
   --ds-font-ui: Freesentation, 'Pretendard Variable', Pretendard, 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', system-ui, sans-serif;
   --ds-font-reading: RIDIBatang, 'Noto Serif KR', 'Nanum Myeongjo', Batang, serif;
@@ -35,23 +36,40 @@
   --ds-space-card: 18px;
   --ds-space-page: 20px;
   --ds-space-page-bottom: 24px;
+  --ds-space-page-phone: 14px;
+  --ds-space-card-phone: 14px;
   --ds-size-tap: 44px;
   --ds-size-control: clamp(28px, var(--ds-user-control, 34px), 44px);
-  --ds-size-control-pc: max(24px, calc(var(--ds-size-control) - 6px));   /* 처음 값 28px */
-  --ds-size-input-pc: var(--ds-size-control);   /* 처음 값 34px */
+  --ds-size-story-bar: max(24px, calc(var(--ds-size-control) - 6px));   /* 처음 값 28px */
   --ds-size-sheet-row: 48px;
   --ds-size-focus: 2px;
   --ds-size-hair: 1px;
+  --ds-size-chip-min: 44px;
+  --ds-size-cover: 50px;
+  --ds-size-thumb-min: 118px;
   --ds-radius-control: clamp(0px, var(--ds-user-radius, 8px), 12px);
   --ds-radius-card: calc(var(--ds-radius-control) * 1.25);   /* 처음 값 10px */
   --ds-radius-window: calc(var(--ds-radius-control) * 1.375);   /* 처음 값 11px */
   --ds-radius-sheet: calc(var(--ds-radius-control) * 2);   /* 처음 값 16px */
   --ds-radius-round: 999px;
   --ds-parts-check-size: 20px;
+  --ds-parts-check-shape: stamp-round;
+  --ds-parts-check-off-line: 1.5px;
+  --ds-parts-stamp-stroke: 2.4px;
+  --ds-parts-stamp-tilt-deg: -8deg;
+  --ds-parts-bar-track: 4px;
+  --ds-parts-bar-thumb: 18px;
+  --ds-parts-toast-bottom: 76px;
+  --ds-parts-toast-max-width-pct: 92%;
+  --ds-parts-state-shape: row-card;
+  --ds-parts-state-loading: bar;
   --ds-parts-switch-width: 44px;
   --ds-parts-switch-height: 22px;
   --ds-parts-switch-knob: 16px;
+  --ds-parts-switch-knob-off: 12px;
   --ds-icon-box: 24px;
+  --ds-icon-inline: 16px;
+  --ds-icon-button: 20px;
   --ds-icon-stroke: 1.9;
   --ds-frame-line: 1.5px;
   --ds-frame-head: 52px;
@@ -60,13 +78,30 @@
   --ds-frame-drop-y: 4px;
   --ds-frame-drop-x-phone: 2px;
   --ds-frame-drop-y-phone: 3px;
+  --ds-frame-rail: 84px;
+  --ds-frame-rail-item: 50px;
+  --ds-frame-tab-bar: 56px;
+  --ds-frame-tab-count: 5;
+  --ds-frame-dialog: 420px;
+  --ds-frame-login: 340px;
+  --ds-frame-gallery-cols-phone: 3;
+  --ds-shadow-window-y: 12px;
+  --ds-shadow-window-blur: 28px;
+  --ds-shadow-window-spread: -6px;
+  --ds-shadow-float-y: 2px;
+  --ds-shadow-float-blur: 6px;
   --ds-motion-press: 80ms;
   --ds-motion-lift: 160ms;
   --ds-motion-move: 220ms;
   --ds-motion-flip: 320ms;
   --ds-state-disabled: 0.5;
+  --ds-size-control-pc: var(--ds-size-control);   /* 처음 값 34px */
+  --ds-size-input-pc: var(--ds-size-control);   /* 처음 값 34px */
+  --ds-size-dialog-button: var(--ds-size-control);   /* 처음 값 34px */
+  --ds-size-dialog-button-phone: var(--ds-size-control);   /* 처음 값 34px */
   --ds-lining: calc((var(--ds-size-tap) - var(--ds-size-control)) / 2);
   --ds-row-gap: max(var(--ds-space-row), var(--ds-space-block) - 2 * var(--ds-lining));
+  --ds-control-clip: calc(var(--ds-lining) + var(--ds-size-hair));
   --ds-h-btn: var(--ds-size-control);
   --ds-h-input: var(--ds-size-control);
   --ds-tap: var(--ds-size-tap);

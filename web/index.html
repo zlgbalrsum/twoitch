@@ -100,7 +100,7 @@
         <span class="counter-badge mono" id="counterBadge" title="이번 세션 AI 전송 횟수">전송 0 / 60</span>
       </div>
       <div class="topbar-right" role="toolbar" aria-label="빠른 조작">
-        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" data-hotkey="capture" data-icon="watchNow" title="지금 화면을 보고 반응해요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
+        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" aria-label="지금 보기" data-hotkey="capture" data-icon="watchNow" title="지금 화면을 보고 반응해요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
         <button type="button" class="btn tb-btn btn-icon" id="btnPause" data-hotkey="pause" data-icon="pause" title="일시정지 (F9)" aria-label="일시정지" aria-keyshortcuts="F9" disabled>일시정지</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTtsToggle" data-icon="mute" aria-pressed="false" title="음성(TTS) 켜기/끄기" aria-label="음성">음성</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTtsSkip" data-icon="skip" title="다음 대사로 건너뛰기" aria-label="다음 대사" hidden>다음</button>
@@ -153,7 +153,9 @@
                   </select>
                   <button type="button" class="btn btn-xs" id="btnExportSession" data-icon="download" title="현재 대화방 내보내기" disabled>내보내기</button>
                 </span>
-                <button type="button" class="btn btn-danger btn-xs btn-icon session-delete-btn" id="btnSessionDelete" data-icon="delete" title="현재 대화방 삭제" disabled>삭제</button>
+                <span class="session-delete-slot" data-confirm="삭제 확인">
+                  <button type="button" class="btn btn-danger btn-xs btn-icon session-delete-btn" id="btnSessionDelete" data-icon="delete" title="현재 대화방 삭제" disabled>삭제</button>
+                </span>
               </div>
               <div class="input-row session-rename-row" id="sessionRenameRow" hidden>
                 <input type="text" id="sessionRenameInput" class="control control-compact" maxlength="60" autocomplete="off" placeholder="새 대화방 이름" aria-label="새 대화방 이름">
@@ -1580,7 +1582,7 @@
                     </div>
                   </div>
                   <span class="composer-hint" aria-hidden="true"><kbd>Enter</kbd> 전송 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 줄바꿈</span>
-                  <button type="submit" class="btn btn-primary composer-send" id="btnSend" data-icon="send" title="보내기 (Enter)"><span class="btn-label">보내기</span></button>
+                  <button type="submit" class="btn btn-primary composer-send" id="btnSend" aria-label="보내기" data-icon="send" title="보내기 (Enter)"><span class="btn-label">보내기</span></button>
                 </div>
               </div>
             </div>
@@ -1631,6 +1633,7 @@
   <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
   <div class="toast-stack" id="toastStack" role="region" aria-label="알림" aria-live="polite"></div>
   <script src="./shared-info.js" defer></script>
+  <script src="./brand.js" defer></script>
   <script src="./icons.js" defer></script>
   <script src="./icon-motion.js" defer></script>
   <script src="./app.js" defer></script>
