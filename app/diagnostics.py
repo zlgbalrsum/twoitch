@@ -48,7 +48,7 @@ def _check_llm(store: Any, cfg: dict[str, Any]) -> dict[str, str]:
     return _check("llm", "AI 연결", "ok", f"{label}{extra} · {model} 준비됨", "실제 응답은 연결 시험 버튼으로 확인해 주세요.")
 
 
-def _check_window(state: dict[str, Any], capture_mod: Any) -> dict[str, str]:
+def _check_window(state: dict[str, Any], capture_mod: Any, selected_frame: Any) -> dict[str, str]:
     title = "화면 보기"
     if getattr(capture_mod, "mss", None) is None:
         return _check("window", title, "error", "화면 캡처 부품이 설치돼 있지 않아요.", "실행 파일을 다시 켜서 설치를 마쳐 주세요.")
@@ -61,7 +61,7 @@ def _check_window(state: dict[str, Any], capture_mod: Any) -> dict[str, str]:
         return _check("window", title, "warn", "골라 둔 창이 최소화돼 있어 볼 수 없어요.", "창을 다시 띄워 주세요.")
     if not state.get("running"):
         return _check("window", title, "warn", "창은 골랐지만 보기가 꺼져 있어요.", "시작 버튼을 눌러 주세요.")
-    img = capture_mod.capture_client_rgb(hwnd, 320)
+    img = selected_frame(hwnd, 320)
     failed = window_failed_text() if img is None else ""
     if failed:
         return _check("window", title, "error", f"{failed}.", "게임 창을 다시 띄워 보세요. 겹친 창까지 찍혀도 괜찮을 때만 「찍는 방식」을 「화면 자리」로 바꿔 주세요.")
@@ -149,7 +149,7 @@ def run_diagnostics(store: Any, engine: Any, capture_mod: Any) -> dict[str, Any]
     state = engine.get_state()
     steps = (
         ("llm", "AI 연결", lambda: _check_llm(store, cfg)),
-        ("window", "화면 보기", lambda: _check_window(state, capture_mod)),
+        ("window", "화면 보기", lambda: _check_window(state, capture_mod, engine._selected_frame)),
         ("calls", "호출 한도", lambda: _check_calls(state, cfg)),
         ("storage", "저장 공간", lambda: _check_storage(store)),
         ("tts", "음성 읽기", lambda: _check_tts(store, cfg)),

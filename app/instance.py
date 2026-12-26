@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import http.client
 import json
 import os
 from pathlib import Path
@@ -57,10 +59,13 @@ class InstanceLock:
         try:
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
+        except OSError as exc:
             handle.close()
+            if exc.errno not in (errno.EACCES,errno.EAGAIN,errno.EDEADLK) and getattr(exc,"winerror",None) not in (32,33):
+                raise
             return False
         self._file = handle
+        self.clear_registration()
         return True
 
     def publish_port(self, port: int, key: str = "") -> None:
@@ -73,6 +78,10 @@ class InstanceLock:
 
     def find_running_port(self, wait_sec: float = 3.0) -> int:
         """먼저 켜진 투위치가 실제로 응답하는 포트를 찾습니다. 없으면 0."""
+        return self.find_running(wait_sec)[0]
+
+    def find_running(self, wait_sec: float = 5.0) -> tuple[int, str]:
+        """서버의 응답을 확인한 시점의 포트와 열쇠를 한 쌍으로 돌려줘요."""
         deadline = time.monotonic() + wait_sec
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while True:
@@ -81,22 +90,27 @@ class InstanceLock:
                 if port:
                     ask = urllib.request.Request(f"http://127.0.0.1:{port}/api/sessions", headers={"Cookie": key_cookie(port, key)})
                     with opener.open(ask, timeout=1.0) as resp:
-                        if json.loads(resp.read()).get("ok") is True:
-                            return port
-            except (OSError, ValueError, AttributeError):
+                        if json.loads(resp.read(2_000_000)).get("ok") is True:
+                            return port, key
+            except (OSError, ValueError, AttributeError, http.client.HTTPException):
                 pass
             if time.monotonic() >= deadline:
-                return 0
+                return 0, ""
             time.sleep(0.2)
 
-    def release(self) -> None:
-        handle, self._file = self._file, None
-        if handle is None:
+    def clear_registration(self) -> None:
+        if self._file is None:
             return
         try:
             self._info_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+    def release(self) -> None:
+        self.clear_registration()
+        handle, self._file = self._file, None
+        if handle is None:
+            return
         try:
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)

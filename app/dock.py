@@ -15,6 +15,7 @@ import time
 from typing import Any
 import weakref
 
+from . import brand
 from .storage import atomic_write_text
 
 HWND_TOP = 0
@@ -865,13 +866,13 @@ class WindowDocker:
             return False
         return self._is_related_foreground(fg, app_hwnd, game_hwnd)
 
-    def find_app_window(self, title_hint: str = "투위치", exclude_hwnd: int = 0) -> int | None:
+    def find_app_window(self, title_hint: str = brand.SHORT, exclude_hwnd: int = 0) -> int | None:
         """제목에 title_hint가 포함된 가시·비최소화 앱(브라우저) 창을 찾습니다."""
         if not self._is_windows():
             return None
-        hint = str(title_hint or "투위치").strip().lower()
+        hint = str(title_hint or brand.SHORT).strip().lower()
         if not hint:
-            hint = "투위치"
+            hint = brand.SHORT.lower()
         excl = int(exclude_hwnd or 0)
         try:
             fg = int(self._api.get_foreground_window() or 0)
@@ -1213,7 +1214,7 @@ class WindowDocker:
         dpr: float = 1.0,
         aspect: str = "native",
         maximize_app: bool = True,
-        app_title: str = "투위치",
+        app_title: str = brand.SHORT,
         client_id: str = "",
     ) -> dict[str, Any]:
         """극장(도킹) 모드를 활성화합니다."""
@@ -1603,7 +1604,7 @@ class WindowDocker:
     def apply_window_theme(
         self,
         theme: str,
-        app_title: str = "투위치",
+        app_title: str = brand.SHORT,
         dark: bool = True,
         caption_hex: str = "",
         text_hex: str = "",
@@ -1614,7 +1615,7 @@ class WindowDocker:
         _ = theme
         if not self._is_windows():
             return False
-        title_hint = str(app_title or "투위치").strip()[:120] or "투위치"
+        title_hint = str(app_title or brand.SHORT).strip()[:120] or brand.SHORT
         with self._lock:
             active_app = int(self._app_hwnd or 0) if self._active else 0
         hwnd: int | None = None

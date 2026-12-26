@@ -23,14 +23,14 @@ import threading
 import time
 import webbrowser
 
-from app import features, report, updates
+from app import brand, features, report, updates
 from app.features import keyvault
 from app.capture import list_windows
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
 from app.engine import WatcherEngine
 from app.hotkeys import HotkeyManager, key_names
-from app.instance import InstanceLock, entry_url, read_running
+from app.instance import InstanceLock, entry_url
 from app.server import (
     DEFAULT_PORT,
     MAX_PORT_SCAN,
@@ -192,7 +192,7 @@ def _compute_clamp_rect(
 
 
 def _ensure_app_window_onscreen(
-    title: str = "투위치",
+    title: str = brand.SHORT,
     timeout_sec: float = 6.0,
     stop_event: threading.Event | None = None,
 ) -> bool:
@@ -267,7 +267,7 @@ def _ensure_app_window_onscreen(
                     t_buf = ctypes.create_unicode_buffer(t_len + 1)
                     user32.GetWindowTextW(hwnd, t_buf, len(t_buf))
                     win_title = t_buf.value.strip()
-                    if win_title != target_title and target_title not in win_title:
+                    if win_title != target_title:
                         return True
                     rc = _RECT()
                     if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
@@ -571,7 +571,8 @@ def _console_close_handler(cleanup: Callable[[], None]) -> Callable[[int], bool]
 
     def _handle(signal: int) -> bool:
         if signal in (2, 5, 6):
-            cleanup()
+            with contextlib.suppress(Exception):
+                cleanup()
         return False
 
     return _handle
@@ -585,13 +586,19 @@ def _put_away(docker: WindowDocker, engine: WatcherEngine) -> None:
         docker.shutdown()
 
 
-def _watch_console_close(cleanup: Callable[[], None]) -> None:
+def _watch_console_close(cleanup: Callable[[], None]) -> Callable[[], None] | None:
     if os.name != "nt":
         return
     try:
         handler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(_console_close_handler(cleanup))
-        ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(handler, True)
+        kernel = ctypes.WinDLL("kernel32")
+        if not kernel.SetConsoleCtrlHandler(handler, True):
+            return None
         _KEPT_HANDLERS.append(handler)  # 지워지면 신호가 왔을 때 죽어요.
+        def unregister() -> None:
+            if handler in _KEPT_HANDLERS and kernel.SetConsoleCtrlHandler(handler, False):
+                _KEPT_HANDLERS.remove(handler)
+        return unregister
     except Exception:
         pass
 
@@ -612,13 +619,13 @@ def _tell_entry(entry: str, args: argparse.Namespace) -> None:
         print(f"브라우저로 열 때는 이 주소를 써요. 열쇠가 들어 있으니 방송이나 다른 사람에게 보이지 마세요: {entry}")
 
 
-def _open_running_instance(lock: InstanceLock, args: argparse.Namespace) -> int:
-    port = lock.find_running_port()
+def _open_running_instance(lock: InstanceLock, args: argparse.Namespace, pair: tuple[int, str] | None = None) -> int:
+    port, key = pair if pair is not None else lock.find_running()
     if not port:
         print("투위치가 이미 켜져 있는데 응답이 없어요. 잠시 뒤 다시 켜거나, 먼저 켠 창을 닫아 주세요.")
         return 1
     url = f"http://127.0.0.1:{port}"
-    entry = entry_url(port, read_running(get_data_dir())[1])
+    entry = entry_url(port, key)
     print(f"투위치가 이미 켜져 있어요: {url}")
     _tell_entry(entry, args)
     if not args.no_browser:
@@ -628,8 +635,12 @@ def _open_running_instance(lock: InstanceLock, args: argparse.Namespace) -> int:
 
 def _explain_start_error(exc: OSError, args: argparse.Namespace) -> str:
     if isinstance(exc, NoFreePort):
+        first = max(1024, min(65535, int(args.port)))
+        end = min(first + MAX_PORT_SCAN, 65535)
+        number = getattr(exc.__cause__, "winerror", None) or getattr(exc.__cause__, "errno", None)
+        cause = f" (오류 번호 {number})" if number else ""
         return (
-            f"[켜지 못했어요] 내 PC 의 포트 {args.port}~{args.port + MAX_PORT_SCAN} 을 다른 프로그램이 모두 쓰고 있어요.\n"
+            f"[켜지 못했어요] 내 PC의 포트 {first}~{end}을 사용할 수 없어요.{cause}\n"
             "PC 를 다시 켜거나, 명령 창에서 run.bat --port 19000 처럼 다른 번호로 켜 주세요."
         )
     full = getattr(exc, "winerror", None) == 112 or exc.errno == errno.ENOSPC
@@ -638,7 +649,9 @@ def _explain_start_error(exc: OSError, args: argparse.Namespace) -> str:
         if full
         else "이 폴더가 읽기 전용이거나, 백신 · 동기화 프로그램이 막고 있거나, 같은 이름의 파일이 있는지 봐 주세요."
     )
-    return f"[켜지 못했어요] 자료 폴더에 저장하지 못해요: {get_data_dir()}\n{todo}\n자세한 까닭: {exc}"
+    if not full and exc.filename is None and exc.errno not in (errno.EACCES, errno.EROFS, errno.EPERM):
+        return f"[켜지 못했어요] 준비하는 동안 오류가 났어요. 오류 번호 {exc.errno or '미확인'}"
+    return f"[켜지 못했어요] 자료 폴더에 저장하지 못해요: {exc.filename or get_data_dir()}\n{todo}\n자세한 까닭: {exc}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -646,15 +659,19 @@ def main(argv: list[str] | None = None) -> int:
     _enable_dpi_awareness()
     args = parse_args(argv)
     lock = InstanceLock(get_data_dir())
-    if args.report:
-        made = report.write(get_data_dir(), lock.find_running_port(wait_sec=0))
-        print(f"문제 기록을 만들었어요: {made}")
-        print("이 파일을 AI 나 도와줄 사람에게 보여 주세요.")
-        return 0
-    if not lock.acquire():
-        return _open_running_instance(lock, args)
     try:
+        if args.report:
+            made = report.write(get_data_dir(), lock.find_running_port(wait_sec=0))
+            print(f"문제 기록을 만들었어요: {made}")
+            print("이 파일을 AI 나 도와줄 사람에게 보여 주세요.")
+            return 0
+        if not lock.acquire():
+            pair = lock.find_running()
+            if pair[0] or not lock.acquire():
+                return _open_running_instance(lock, args, pair)
         return _run(args, lock)
+    except KeyboardInterrupt:
+        return 0
     except OSError as exc:
         if getattr(args, "started", False):
             raise  # 잘 켜진 뒤에 난 오류예요.
@@ -686,18 +703,19 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
     store = ConfigStore()
     keyvault.start(store)
     engine = WatcherEngine(store, port=args.port)
-    docker = WindowDocker(state_file=store.path.parent / "dock_state.json")
-    hotkeys = HotkeyManager(
-        on_f8=lambda: engine.capture_now(),
-        on_f9=lambda: engine.set_paused(None),
-    )
+    docker = hotkeys = None
     started = False
-    _watch_console_close(lambda: _put_away(docker, engine))
+    unwatch = None
     server = None
     timer: threading.Timer | None = None
     stop_clamp = threading.Event()
     access_key = secrets.token_urlsafe(24)  # 켤 때마다 새로 만드는 로컬 열쇠
     try:
+        docker = WindowDocker(state_file=store.path.parent / "dock_state.json")
+        hotkeys = HotkeyManager(
+            on_f8=lambda: engine.capture_now(),
+            on_f9=lambda: engine.set_paused(None),
+        )
         server, port = create_server(
             store,
             engine,
@@ -706,30 +724,38 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
             docker=docker,
             access_key=access_key,
         )
-        started = args.started = True
-        lock.publish_port(port, access_key)
+        def closing() -> None:
+            try:
+                _put_away(docker, engine)
+            finally:
+                lock.clear_registration()
+        unwatch = _watch_console_close(closing)
         with contextlib.suppress(OSError):  # 창을 못 골라도 켜지는 데는 지장이 없어요.
             engine.suggest_window(list_windows())
         features.bind(engine, store, hotkeys)
         engine.attach_hotkeys(hotkeys)
+        names = key_names(store.get_config())
+        started = args.started = True
+        lock.publish_port(port, access_key)
         threading.Thread(target=_tell_new_version, args=(store, engine, stop_clamp), name="new-version", daemon=True).start()
         url = f"http://127.0.0.1:{port}"
         entry = entry_url(port, access_key)
         print(f"투위치 서버를 시작했어요: {url}")
         _tell_entry(entry, args)
-        names = key_names(store.get_config())
         keys = " · ".join(f"{names[k]}({what})" for k, what in (("capture", "즉시 반응"), ("pause", "일시정지")) if names[k])
         print(f"전역 단축키 — {keys}는 보기나 대리 플레이를 하는 동안만 써요." if keys else "전역 단축키는 모두 꺼 뒀어요.")
         print("종료하려면 이 창에서 Ctrl+C를 누르세요.")
         if not args.no_browser:
 
             def _launch_browser() -> None:
+                if stop_clamp.is_set():
+                    return
                 cur_theme = str(store.get_config().get("theme") or "folklore")
                 mode = open_app_window(entry, store.path.parent, prefer_tab=args.tab, theme=cur_theme)
                 if mode == "app" and not stop_clamp.is_set():
                     clamp_thread = threading.Thread(
                         target=_ensure_app_window_onscreen,
-                        kwargs={"title": "투위치", "timeout_sec": 6.0, "stop_event": stop_clamp},
+                        kwargs={"title": brand.SHORT, "timeout_sec": 6.0, "stop_event": stop_clamp},
                         name="app-window-clamp",
                         daemon=True,
                     )
@@ -745,16 +771,15 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         stop_clamp.set()
         if timer is not None:
             timer.cancel()
-        try:
-            docker.shutdown()
-        except Exception:
-            pass
-        engine.attach_hotkeys(None)
-        hotkeys.stop()
-        engine.stop()
-        engine.shutdown()
-        if server is not None:
-            server.server_close()
+        cleanup = [
+            unwatch, docker.shutdown if docker is not None else None, lambda: engine.attach_hotkeys(None),
+            hotkeys.stop if hotkeys is not None else None, engine.stop, engine.shutdown,
+            server.server_close if server is not None else None,
+        ]
+        for finish in cleanup:
+            if finish is not None:
+                with contextlib.suppress(Exception):
+                    finish()
         if started:
             if engine.spent_text():
                 print(engine.spent_text())
