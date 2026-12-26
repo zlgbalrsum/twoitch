@@ -34,6 +34,18 @@ _REMEMBER = 50  # 고치거나 지운 것을 알려 줄 최근 대사 수
 
 _open: set[queue.Queue[Any]] = set()
 _open_lock = threading.Lock()
+_connections: dict[queue.Queue[Any], str] = {}
+
+
+def on_config(cfg: dict[str, Any]) -> None:
+    # 끈 뒤 바로 다시 켜도 이전 연결은 끝내요.
+    with _open_lock:
+        for q, key in tuple(_connections.items()):
+            if _refusal(cfg, key) is not None:
+                with q.mutex:
+                    q.queue.clear()
+                    q.queue.append((None, {}))
+                    q.not_empty.notify()
 
 
 def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
@@ -83,6 +95,12 @@ def _line(event: str, data: dict[str, Any], shown: deque[Any], with_name: bool) 
     if event == "overlay_test":
         return "line", {"id": 0, "name": "투위치" if with_name else "", "text": "자막이 이렇게 보여요."}
     mid = data.get("id")
+    if isinstance(mid, str) and mid.startswith("chat-"):
+        if event == "message_deleted":
+            return "remove", {"id": mid}
+        if event == "message":
+            return "line", {"id": mid, "name": "시청자" if with_name else "", "text": data["text"]}
+        return None
     if event == "message" and data.get("role") == "assistant":
         shown.append(mid)
     elif event not in ("message_updated", "message_deleted") or mid not in shown:
@@ -120,6 +138,7 @@ def _get_events(handler: Any, query: str) -> None:
     q = engine.subscribe(viewer=False)  # OBS 만 켜져 있는 것은 보고 있는 것으로 치지 않아요.
     with _open_lock:
         _open.add(q)
+        _connections[q] = key
     try:
         while True:
             try:
@@ -137,10 +156,17 @@ def _get_events(handler: Any, query: str) -> None:
                 send("look", look)
             now_room = engine._active_session_id
             if now_room != room:
-                # 대사 번호는 방마다 따로예요. 앞 방의 번호를 잊고, 손에 든 알림도 앞 방의 것일 수 있어 버려요(바뀌면 상태 알림이 먼저 와요).
-                room, event = now_room, ""
+                room = now_room
                 shown.clear()
                 send("clear", {})
+                if event in ("messages_reload", "messages_cleared"):
+                    event = ""
+            if data.get("_overlay_room", room) != room:
+                event = ""
+            if event == "message" and str(data.get("id", "")).startswith("chat-") and (
+                not cfg.get("livechat_enabled") or not cfg.get("livechat_on_overlay") or cfg.get("pilot_enabled")
+            ):
+                event = ""
             line = _line(event, data, shown, cfg["overlay_show_name"]) if event else None
             if line:
                 send(*line)
@@ -154,12 +180,16 @@ def _get_events(handler: Any, query: str) -> None:
     finally:
         with _open_lock:
             _open.discard(q)
+            _connections.pop(q, None)
         engine.unsubscribe(q)
 
 
 def _post_test(handler: Any) -> None:
     """지금 붙어 있는 자막 화면에 시험 대사를 보내고, 몇 곳인지 알려 줘요."""
     handler._read_json()
+    if not handler.server.config_store.get_config().get("overlay_enabled"):
+        handler._send_json({"ok": True, "count": 0})
+        return
     count = 0
     with _open_lock:
         for q in _open:

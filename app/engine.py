@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any
 
+from . import brand
 from . import capture as default_capture
 from . import card_loader
 from . import cost
@@ -34,6 +35,7 @@ from . import report
 from . import speed
 from . import tts as tts_mod
 from . import vault_text
+from . import vault_keys
 from .config import ConfigStore
 from .hotkeys import HOTKEY_IDS, key_names
 from .pilot import (
@@ -649,6 +651,7 @@ class WatcherEngine:
         self._status = "idle"
         self._status_text = "대기 중"
         self._target_hwnd: int = 0
+        self._target_owner: tuple[int, int] | None = None
         self._suggested_hwnd: int | None = None  # 지난번 게임 창. 고르는 칸에만 미리 보이고, 화면은 읽지 않아요.
         self._target_title: str = ""
         self._proc_name_cache_hwnd: int = 0
@@ -657,6 +660,7 @@ class WatcherEngine:
         self._last_diff: float = 0.0
         self._cooldown_until: float = 0.0
         self._sent_count: int = 0
+        self._count_epoch = 0
         self._reaction_no = 0
         self._spent: dict[str, Any] = {"calls": 0, "priced": 0, "usd": 0.0}  # 켠 뒤로 부른 횟수와 어림값
         self._hotkeys: dict[str, bool] = dict.fromkeys(HOTKEY_IDS, False)
@@ -876,12 +880,21 @@ class WatcherEngine:
             if len(self._messages) <= _MAX_STORED_MESSAGES:
                 self._save_tidied_session_locked()
 
+    def _retry_tidy_locked(self) -> None:
+        """전체 쓰기가 끝난 뒤 보관이나 정리가 늦어져도 다시 확인해요."""
+        self._unsaved = "대화 내용은 저장했지만 오래된 대화를 아직 정리하지 못했어요."
+        if not self._shutdown_event.is_set():
+            self._save_due = time.monotonic() + _SAVE_RETRY_SEC
+            self._save_wake.set()
+
     def _save_tidied_session_locked(self) -> None:
         """넘친 대화를 보관으로 옮긴 뒤의 정리 저장. 방 파일에는 이미 모두 있어 실패해도 다음 저장이 이어서 합니다."""
         try:
             self._save_active_session_locked()
-        except OSError as exc:
-            self._emit_repeating_notice(f"대화방 정리를 저장하지 못했어요. 다음 대화 때 다시 저장해요: {exc}", "warn")
+        except Exception:
+            self._retry_tidy_locked()
+            with contextlib.suppress(Exception):
+                self._emit_repeating_notice(self._unsaved, "warn")
 
     def _save_active_session_locked(
         self,
@@ -913,9 +926,8 @@ class WatcherEngine:
         if not self._active_session_id:
             return
         self._note_room_source_locked(source_mode_override, source_process_override)
-        if self._unsaved:
-            # 모으는 동안에는 넘친 대화도 옮기지 않았어요. 보관과 방 파일 쓰기가 붙어 있어야 그 사이에 꺼져도 두 곳에 겹치지 않아요.
-            self._trim_messages_locked()
+        # 먼저 넘친 글까지 방 파일에 담아요. 이 쓰기에 실패하면 편집과 삭제를 온전히 되돌릴 수 있어요.
+        overflowing = self._unsaved and len(self._messages) > _MAX_STORED_MESSAGES
         self._sessions.save_session(
             {
                 "id": self._active_session_id,
@@ -931,6 +943,10 @@ class WatcherEngine:
         )
         self._unsaved, self._save_due = "", None
         self._sessions_cache = None
+        if overflowing:
+            self._trim_messages_locked(reopened=True)
+            if len(self._messages) <= _MAX_STORED_MESSAGES:
+                self._save_tidied_session_locked()
 
     def _note_room_source_locked(self, source_mode_override: str | None, source_process_override: str | None) -> None:
         """이 방이 어떤 화면을 보며 나눈 대화인지 처음 한 번 적어 둡니다."""
@@ -980,19 +996,22 @@ class WatcherEngine:
                 self._lock.release()
 
     def _save_loop(self) -> None:
+        wait = None
         while not self._shutdown_event.is_set():
-            self._save_wake.wait()
+            self._save_wake.wait(wait)
             with self._lock:
+                self._save_wake.clear()
+                wait = None
+                if self._shutdown_event.is_set():
+                    return
                 due = self._save_due
                 if due is None:
-                    self._save_wake.clear()
                     continue
                 left = due - time.monotonic()
-                if left <= 0:
-                    self._write_unsaved_locked()
-            if left > 0:
-                self._shutdown_event.wait(left)
-                continue
+                if left > 0:
+                    wait = left
+                    continue
+                self._write_unsaved_locked()
             try:
                 self._broadcast_state_if_changed()  # 방 목록의 개수와 시각이 바뀌었어요.
             except Exception:
@@ -1068,7 +1087,7 @@ class WatcherEngine:
             self.broadcast_state()
             return
         if untouched:
-            self._broadcast("messages_reload", {})
+            self._broadcast("messages_reload", {}, origin=now_open)
             self.emit_notice("잠겨 있던 마지막 방을 다시 열었어요.", "info")
         else:
             self.emit_notice(f"잠겨 있던 방 「{sess['title']}」을 다시 읽을 수 있어요. 대화방 목록에서 골라 주세요.", "info", logged="잠겨 있던 방을 다시 읽을 수 있어요.")
@@ -1289,12 +1308,22 @@ class WatcherEngine:
         with self._lock:
             self._refresh_status_locked(self._store.get_config(), override=("idle", "창이 닫혀 보기를 멈췄어요"))
 
-    def _broadcast(self, event: str, data: dict[str, Any]) -> None:
+    def _broadcast(self, event: str, data: dict[str, Any], *, origin: str | None = None) -> None:
+        tagged = event in ("message", "message_updated", "message_deleted", "messages_reload", "messages_cleared")
+        if tagged:
+            with self._lock:
+                if origin is None:
+                    origin = data.get("session_id", self._active_session_id)
+                if origin != self._active_session_id:
+                    return
         with self._sub_lock:
             subs = [*self._subscribers, *self._listeners]
+            listeners = tuple(self._listeners)
+        # 자막 전용 대기열은 방이 바뀌기 전 쌓인 대사를 구별해야 해요.
         for q in subs:
             with q.mutex:
-                self._push_event_locked(q, event, data)
+                packet = {**data, "_overlay_room": origin} if tagged and q in listeners else data
+                self._push_event_locked(q, event, packet)
                 q.not_empty.notify()
 
     @staticmethod
@@ -1708,23 +1737,112 @@ class WatcherEngine:
         return name[:24] if name else "동행"
 
     # --- 감시 제어 ---
+    def _window_owner(self, hwnd: int) -> tuple[int, int] | None:
+        if hwnd <= 0 or hwnd.bit_length() > ctypes.sizeof(ctypes.c_void_p) * 8:
+            return 0, 0
+        owner = getattr(self._capture, "get_window_owner", None)
+        if not callable(owner):
+            return None  # 가상 창만 쓰는 시험용 캡처예요.
+        try:
+            thread, process = owner(hwnd)
+        except (OSError, TypeError, ValueError, RuntimeError, OverflowError, ctypes.ArgumentError):
+            return 0, 0
+        return (thread, process) if thread and process else (0, 0)
+
+    def _selected_window(self, hwnd: int, expected_epoch: int | None = None) -> bool:
+        with self._lock:
+            target, owner, epoch = self._target_hwnd, self._target_owner, self._watch_epoch
+            if not hwnd or target != hwnd or (expected_epoch is not None and expected_epoch != epoch):
+                return False
+            if owner is None:
+                return not callable(getattr(self._capture, "get_window_owner", None))
+        if self._window_owner(hwnd) != owner:
+            self._lost_window(hwnd, epoch)
+            return False
+        with self._lock:
+            return epoch == self._watch_epoch and owner == self._target_owner and hwnd == self._target_hwnd
+
+    def _checked_pilot_owner(self, hwnd: int, epoch: int | None = None) -> dict[str, tuple[int, int]]:
+        """처음 고른 창의 주인을 실제 입력 직전까지 이어서 확인해요."""
+        with self._lock:
+            owner = self._target_owner
+            expected = self._watch_epoch if epoch is None else epoch
+        if not self._selected_window(hwnd, expected):
+            raise PilotError("대상 창이 바뀌어서 입력을 멈췄어요. 창을 다시 골라 주세요.")
+        return {"expected_owner": owner} if owner is not None else {}
+
+    def _lost_window(self, hwnd: int, epoch: int) -> None:
+        cfg = self._store.get_config()
+        with self._lock:
+            if self._target_hwnd != hwnd or self._watch_epoch != epoch:
+                return  # 그사이 다른 창을 골랐어요.
+            self._running = self._paused = self._pending = False
+            self._target_hwnd = self._pilot_hwnd = 0
+            self._suggested_hwnd = 0
+            self._target_title = ""
+            self._target_owner = None
+            self._watch_epoch += 1
+            self._forget_screens_locked()
+            self._pilot_epoch += 1
+            self._pilot_auto_running = False
+            self._pilot_next_ts = 0.0
+            self._clear_pilot_pending_and_deferred_locked()
+            self._proc_name_cache_hwnd = 0
+            self._proc_name_cache_val = ""
+            self._sync_watch_mode_locked(cfg)
+            self._refresh_status_locked(cfg, override=("error", "대상 창이 닫혔어요"))
+        self.emit_notice("보던 게임 창이 닫혀 보기를 멈췄어요. 창을 다시 골라 주세요.", "warn")
+        self.broadcast_state()
+
+    def _selected_frame(self, hwnd: int, width: int, *, pilot: bool = False) -> Any:
+        # 선택 뒤나 촬영 도중에 창 주인이 바뀌면 그 장을 미리보기나 AI 요청에 넣지 않아요.
+        with self._lock:
+            epoch = self._watch_epoch
+        if not self._selected_window(hwnd, epoch):
+            return None
+        if pilot and callable(getattr(self._capture, "capture_window_pil", None)):
+            try:
+                result = self._capture.capture_window_pil(hwnd, max_width=width)
+            except Exception:
+                if not self._selected_window(hwnd, epoch):
+                    return None
+            else:
+                if not self._selected_window(hwnd, epoch):
+                    return None
+                return (result[0] if result else None) if isinstance(result, tuple) else result
+        read = getattr(self._capture, "capture_client_rgb", None)
+        if not callable(read):
+            return None
+        image = read(hwnd, width)
+        return image if self._selected_window(hwnd, epoch) else None
+
     def _adopt_pilot_window(self, hwnd: int) -> None:
         """감시가 꺼진 채 대리 플레이할 창을 대상 창으로 삼습니다. 채팅 · F8 이 지난 게임을 찍지 않게 해요."""
         with self._lock:
-            if self._running or self._target_hwnd == hwnd:
+            check = self._running or self._target_hwnd == hwnd
+            epoch = self._watch_epoch
+        if check:
+            if self._selected_window(hwnd, epoch):
                 return
+            raise ValueError("대상 창이 바뀌었어요. 창을 다시 골라 주세요.")
+        owner = self._window_owner(hwnd)
+        if owner == (0, 0):
+            raise ValueError("대상 창을 확인하지 못했어요. 창을 다시 골라 주세요.")
         try:
             title = str(self._capture.get_window_title(hwnd) or "").strip()
         except Exception:
             title = ""
         self._get_process_name_cached(hwnd, force=True)
+        if self._window_owner(hwnd) != owner:
+            raise ValueError("고르는 사이에 대상 창이 바뀌었어요. 창을 다시 골라 주세요.")
         with self._lock:
-            if self._running or self._target_hwnd == hwnd:
-                return
+            if self._watch_epoch != epoch or self._running:
+                raise ValueError("대상 창이 바뀌었어요. 창을 다시 골라 주세요.")
             self._watch_epoch += 1
             self._forget_screens_locked()
             self._last_sent_sig = None
             self._target_hwnd = hwnd
+            self._target_owner = owner
             self._target_title = title or f"창 #{hwnd}"
             if self._pilot_hwnd:
                 self._pilot_hwnd = hwnd
@@ -1760,7 +1878,8 @@ class WatcherEngine:
         h_int = int(hwnd)
         if not h_int:
             raise ValueError("대상 창 핸들(hwnd)이 필요합니다.")
-        if not self._capture.is_window_valid(h_int):
+        owner = self._window_owner(h_int)
+        if owner == (0, 0) or not self._capture.is_window_valid(h_int):
             raise ValueError("선택한 창을 찾을 수 없습니다. 창 목록을 새로고침해 주세요.")
         try:
             fetched_title = str(self._capture.get_window_title(h_int) or "").strip()
@@ -1768,21 +1887,25 @@ class WatcherEngine:
             fetched_title = ""
         resolved_title = fetched_title or (title or "").strip()
         proc_name = self._get_process_name_cached(h_int, force=True)
+        if self._window_owner(h_int) != owner:
+            raise ValueError("고르는 사이에 대상 창이 바뀌었어요. 창을 다시 골라 주세요.")
         self._remember_process(proc_name)
         cfg = self._store.get_config()
         with self._lock:
-            if (self._target_hwnd and self._target_hwnd != h_int) or (self._pilot_hwnd and self._pilot_hwnd != h_int):
+            moved = self._target_hwnd != h_int or self._target_owner != owner
+            if (self._target_hwnd and moved) or (self._pilot_hwnd and (moved or self._pilot_hwnd != h_int)):
                 self._pilot_epoch += 1
                 self._pilot_auto_running = False
                 self._pilot_next_ts = 0.0
                 self._pilot_pending_action = None
                 self._pilot_hwnd = 0
                 self._reset_pilot_session_state_locked()
-            if self._target_hwnd != h_int:
+            if moved:
                 self._forget_screens_locked()
-            if self._target_hwnd != h_int or not self._running:
+            if moved or not self._running:
                 self._watch_epoch += 1
             self._target_hwnd = h_int
+            self._target_owner = owner
             self._target_title = resolved_title or f"창 #{h_int}"
             self._running = True
             self._paused = False
@@ -1841,6 +1964,12 @@ class WatcherEngine:
         """감시가 끝나면 찍어 둔 화면을 남기지 않습니다."""
         self._latest_preview = None
         self._latest_send_jpeg = None
+        self._last_sent_sig = self._last_commented_sig = self._prev_sig = None
+        self._recent_sent_sigs.clear()
+        self._pending, self._stable_since, self._pending_since = False, None, None
+        close = getattr(self._capture, "close_window_shots", None)
+        if callable(close):
+            close()
 
     def _pilot_active_locked(self) -> bool:
         return bool(
@@ -1977,6 +2106,7 @@ class WatcherEngine:
         cfg = self._store.get_config()
         with self._lock:
             self._sent_count = 0
+            self._count_epoch += 1
             self._cooldown_until = 0.0
             self._warned_limit = False
             self._refresh_status_locked(cfg)
@@ -2031,7 +2161,10 @@ class WatcherEngine:
             first = self._sessions.archive_messages(self._active_session_id, dropped, skip_saved=reopened)
         except (OSError, ValueError) as exc:
             # 보관하지 못했으면 버리지 않고 들고 있다가 다음에 다시 옮겨요.
-            self._emit_repeating_notice(f"오래된 대화를 보관 파일로 옮기지 못했어요: {exc}", "warn")
+            if reopened:
+                self._retry_tidy_locked()
+            with contextlib.suppress(Exception):
+                self._emit_repeating_notice(f"오래된 대화를 보관 파일로 옮기지 못했어요: {exc}", "warn")
             return
         dropped_ua = sum(1 for m in dropped if m.get("role") in ("user", "assistant"))
         self._dropped_ua_total += dropped_ua
@@ -2088,7 +2221,8 @@ class WatcherEngine:
             self._pilot_next_ts = 0.0
             self._pilot_pending_action = None
             self._reset_pilot_session_state_locked()
-        self._broadcast("messages_cleared", {})
+            room = self._active_session_id
+        self._broadcast("messages_cleared", {}, origin=room)
         self.broadcast_state()
 
     def undo_clear(self) -> int:
@@ -2130,7 +2264,8 @@ class WatcherEngine:
                 self._sessions.forget_cleared(name)
             except OSError:
                 pass  # 휴지 사본이 하나 남을 뿐이에요.
-        self._broadcast("messages_reload", {})
+            room = self._active_session_id
+        self._broadcast("messages_reload", {}, origin=room)
         self.broadcast_state()
         return len(old)
 
@@ -2142,6 +2277,22 @@ class WatcherEngine:
     def list_sessions(self) -> list[dict[str, Any]]:
         return self._sessions.list_sessions()
 
+    def _remember_active_locked(self) -> None:
+        try:
+            self._store.set_active_session_id(self._active_session_id)
+        except OSError:
+            self._emit_repeating_notice("방을 열었지만 다음에 시작할 방을 기억하지 못했어요.", "warn")
+
+    def _room_snapshot(self) -> dict[str, Any]:
+        # 기능 상태를 읽을 때 방 잠금은 놓고, 같은 방에서 읽은 대화와 묶어요.
+        while True:
+            with self._lock:
+                epoch = self._session_epoch
+            state = self.get_state()
+            with self._lock:
+                if epoch == self._session_epoch:
+                    return {"state": state, "messages": [dict(m) for m in self._messages]}
+
     def create_session(self, title: str = "새 대화") -> dict[str, Any]:
         with self._lock:
             self._ensure_not_busy_locked()
@@ -2150,7 +2301,7 @@ class WatcherEngine:
             self._sessions_cache = None
             self._apply_loaded_session_locked(sess)
             new_sid = sess["id"]
-        self._store.set_active_session_id(new_sid)
+            self._remember_active_locked()
         self._broadcast("messages_cleared", {"session_id": new_sid})
         self.broadcast_state()
         return sess
@@ -2169,12 +2320,14 @@ class WatcherEngine:
                 raise FileNotFoundError("해당 대화방을 찾을 수 없어요.")
             self._save_active_session_locked()
             self._apply_loaded_session_locked(target)
-        self._store.set_active_session_id(norm)
+            self._remember_active_locked()
         self.broadcast_state()
-        return {"state": self.get_state(), "messages": self.get_messages()}
+        return self._room_snapshot()
 
     def rename_session(self, sid: str, title: str) -> dict[str, Any]:
         with self._lock:
+            if self._unsaved and str(sid).strip().lower() == self._active_session_id:
+                self._save_active_session_locked()
             summary = self._sessions.rename_session(sid, title)
             self._sessions_cache = None
             if summary["id"] == self._active_session_id:
@@ -2184,32 +2337,37 @@ class WatcherEngine:
 
     def delete_session(self, sid: str) -> dict[str, Any]:
         norm = str(sid or "").strip().lower()
-        new_active: str | None = None
         with self._lock:
             deleting_active = norm == self._active_session_id
+            placeholder = None
             if deleting_active:
                 self._ensure_not_busy_locked()
                 if self._unsaved:
                     self._save_active_session_locked()  # 휴지 폴더로 가는 사본에도 마지막 답까지 담겨요. 못 쓰면 지우지 않아요.
-            deleted = self._sessions.delete_session(norm)
-            self._sessions_cache = None
-            if deleting_active:
-                remaining = self._sessions.list_sessions()
-                loaded = self._sessions.load_session(remaining[0]["id"]) if remaining else None
+                # 다음 방을 실제로 열 수 있을 때만 지금 방을 옮겨요.
+                loaded = None
+                for other in self._sessions.list_sessions():
+                    if other["id"] != norm:
+                        loaded = self._sessions.load_session(other["id"])
+                        if loaded is not None:
+                            break
                 if loaded is None:
-                    loaded = self._sessions.create_session(title="기본 대화방", game_title=self._target_title)
+                    placeholder = loaded = self._sessions.create_session(title="기본 대화방", game_title=self._target_title)
+            try:
+                deleted = self._sessions.delete_session(norm)
+            except OSError:
+                if placeholder is not None:
+                    with contextlib.suppress(OSError):
+                        self._sessions.discard_empty_placeholder(placeholder)
+                raise
+            finally:
+                self._sessions_cache = None
+            if deleting_active:
                 self._apply_loaded_session_locked(loaded)
-                new_active = loaded["id"]
-            cur_sid = self._active_session_id
-        if new_active is not None:
-            self._store.set_active_session_id(new_active)
+                self._remember_active_locked()
         self.broadcast_state()
-        return {
-            "deleted": deleted,
-            "active_session_id": cur_sid,
-            "state": self.get_state(),
-            "messages": self.get_messages(),
-        }
+        snapshot = self._room_snapshot()
+        return {"deleted": deleted, "active_session_id": snapshot["state"]["active_session_id"], **snapshot}
 
     def delete_message(self, msg_id: Any) -> bool:
         """개별 메시지를 삭제하고 요약 카운터·지연 동작을 정리합니다."""
@@ -2221,8 +2379,6 @@ class WatcherEngine:
         removed_id: Any = None
         cancelled_deferred: dict[str, Any] | None = None
         with self._lock:
-            if self._unsaved:
-                self._trim_messages_locked()  # 저장하다 옮기면 되돌릴 자리가 어긋나요.
             found_idx = -1
             for i, m in enumerate(self._messages):
                 mid = m.get("id")
@@ -2247,6 +2403,7 @@ class WatcherEngine:
                 self._summarized_count, self._memory_summarize_epoch = summarized, sum_epoch
 
             self._save_or_undo_locked(undo, "지우지 않았어요")
+            room = self._active_session_id
             deferred = self._pilot_deferred_action
             if deferred is not None:
                 rem_tid = str(removed.get("pilot_turn_id") or "")
@@ -2259,7 +2416,7 @@ class WatcherEngine:
         if cancelled_deferred is not None:
             self._wake_pilot()
             self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="message_deleted")
-        self._broadcast("message_deleted", {"id": removed_id})
+        self._broadcast("message_deleted", {"id": removed_id}, origin=room)
         self.broadcast_state()
         return True
 
@@ -2389,7 +2546,7 @@ class WatcherEngine:
             self._wake_pilot()
             self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="regenerated")
         for rid in removed_ids:
-            self._broadcast("message_deleted", {"id": rid})
+            self._broadcast("message_deleted", {"id": rid}, origin=job.get("session_id"))
         self.broadcast_state()
         return {"ok": True, "removed_ids": removed_ids}
 
@@ -2427,7 +2584,7 @@ class WatcherEngine:
             self._trim_messages_locked()
             self._save_or_tell_locked("대화를 저장하지 못했어요." if restore else _ANSWER_NOT_SAVED)
         if restore:
-            self._broadcast("messages_reload", {})
+            self._broadcast("messages_reload", {}, origin=job.get("session_id"))
         return restore
 
     def cancel_current_generation(self) -> dict[str, Any]:
@@ -2520,8 +2677,6 @@ class WatcherEngine:
             new_tts = ""
         actual_id: Any = None
         with self._lock:
-            if self._unsaved:
-                self._trim_messages_locked()
             target_msg: dict[str, Any] | None = None
             for m in self._messages:
                 mid = m.get("id")
@@ -2539,7 +2694,8 @@ class WatcherEngine:
                 target_msg.update(old_msg)
 
             self._save_or_undo_locked(undo, "고치지 않았어요")
-        self._broadcast("message_updated", {"id": actual_id, "text": clean_text, "tts": new_tts, "edited": True})
+            room = self._active_session_id
+        self._broadcast("message_updated", {"id": actual_id, "text": clean_text, "tts": new_tts, "edited": True}, origin=room)
         self.broadcast_state()
         return {"ok": True, "id": actual_id, "text": clean_text, "tts": new_tts, "edited": True}
 
@@ -2590,6 +2746,7 @@ class WatcherEngine:
             if switch and loaded is not None:
                 cancelled_deferred = self._pilot_deferred_action
                 self._apply_loaded_session_locked(loaded)
+                self._remember_active_locked()
                 self._pilot_deferred_action = None
                 self._pilot_pending_action = None
                 self._pilot_pipeline_active = False
@@ -2597,7 +2754,6 @@ class WatcherEngine:
             self._wake_pilot()
             self._write_pilot_log(cancelled_deferred.get("action") or {}, "cancelled", error="session_duplicated")
         if switch and new_sid:
-            self._store.set_active_session_id(new_sid)
             self._broadcast("messages_cleared", {"session_id": new_sid})
         self.broadcast_state()
         return {"id": new_sid, "session": summary}
@@ -2640,7 +2796,7 @@ class WatcherEngine:
         memory_summary = _clean(snap.get("memory_summary") or "").strip()
         raw_msgs = [m for m in (snap.get("messages") or []) if isinstance(m, dict)]
         safe_title_part = re.sub(r'[\\/:*?"<>|\r\n\t\x00-\x1f]+', "_", title).strip(" .")[:48]
-        filename = f"twoitch-chat-{safe_title_part}.{norm_fmt}" if safe_title_part else f"twoitch-chat.{norm_fmt}"
+        filename = f"{brand.SLUG}-chat-{safe_title_part}.{norm_fmt}" if safe_title_part else f"{brand.SLUG}-chat.{norm_fmt}"
 
         if norm_fmt == "json":
             export_msgs: list[dict[str, Any]] = []
@@ -2796,7 +2952,6 @@ class WatcherEngine:
                     if manual:
                         self.emit_notice(self._limit_words(), "warn")
                     return
-                self._sent_count += 1
                 existing_mem = self._memory_summary
 
             if existing_mem:
@@ -2807,7 +2962,15 @@ class WatcherEngine:
             else:
                 user_text = "Conversation turns to summarize:\n" + "\n".join(lines)
 
+            def _memory_gone() -> bool:
+                return (
+                    self._shutdown_event.is_set() or self._active_session_id != target_sid
+                    or self._session_epoch != target_epoch or self._memory_summarize_epoch != start_sum_epoch
+                )
+
             self._store.wait_for_key()
+            if _memory_gone():
+                return
             cfg, api_key, vertex_sa, vertex_proxy_key = self._store.connection()  # 기다리는 사이에 연결을 바꿨으면 바꾼 연결로 보내요.
             provider = cfg["provider"]
             secrets = self._store.get_all_secrets()
@@ -2833,20 +2996,54 @@ class WatcherEngine:
                 call_kwargs["vertex_sa"] = vertex_sa
                 call_kwargs["vertex_proxy_key"] = vertex_proxy_key
 
+            reserved: int | None = None
+            limit_hit = False
+
+            def _before_summary() -> bool:
+                nonlocal reserved, limit_hit
+                with self._lock:
+                    if _memory_gone():
+                        return False
+                    if reserved is None:
+                        if self._sent_count >= int(self._store.get_config()["max_calls"]):
+                            limit_hit = True
+                            return False
+                        # 보관함·반값 대기 중 취소됐다면 횟수에 넣지 않아요. 이미 보낸 일은 한 번만 세요.
+                        self._sent_count += 1
+                        reserved = self._count_epoch
+                    return True
+
+            def _refused_summary() -> None:
+                nonlocal reserved
+                with self._lock:
+                    # 인증 거절이 확인된 요청만 돌려줘요. 사용자가 초기화한 뒤의 새 횟수는 건드리지 않아요.
+                    if reserved is not None and reserved == self._count_epoch:
+                        self._sent_count = max(0, self._sent_count - 1)
+                    reserved = None
+
+            if _memory_gone():
+                return
+            call_kwargs["_before_send"] = _before_summary
+            call_kwargs["_on_refused"] = _refused_summary
             uncount = self._add_usage_log(call_kwargs, "memory")
-
-            def _memory_gone() -> bool:
-                return self._shutdown_event.is_set() or self._active_session_id != target_sid or self._session_epoch != target_epoch
-
             try:
                 raw = self._call_at_speed("memory", str(cfg.get("speed_memory") or ""), call_kwargs, _memory_gone)
             except Exception:
                 uncount()
+                if _memory_gone():
+                    return
                 raise
+            if reserved is None:
+                uncount()
+                if manual and limit_hit and not _memory_gone():
+                    self.emit_notice(self._limit_words(), "warn")
+                return
             if _memory_gone():
+                uncount()
                 return
             summary = default_llm.redact(str(raw or "").replace("\r\n", "\n").strip(), secrets)[:MAX_MEMORY_CHARS]
             if not summary:
+                uncount()
                 if manual:
                     self.emit_notice("장기 기억 요약 결과가 비어 있어요.", "warn")
                 else:
@@ -2904,7 +3101,7 @@ class WatcherEngine:
         safe_title = default_llm.redact(str(title), secrets).replace("\r\n", " ").replace("\n", " ")
         safe_card_name = default_llm.redact(str(card_name), secrets).replace("\r\n", " ").replace("\n", " ")
         lines = [
-            f"# 투위치 대화 기록 ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
+            f"# {brand.SHORT} 대화 기록 ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
             "",
             f"- 대상 창: {safe_title}",
             f"- 캐릭터 카드: {safe_card_name}",
@@ -2924,23 +3121,23 @@ class WatcherEngine:
         return {"ok": True, "filename": fname, "rel_path": f"logs/{fname}", "count": len(msgs)}
 
     def _enqueue_job(self, job: dict[str, Any]) -> bool:
-        if isinstance(job, dict) and "cancel_epoch" not in job:
-            with self._lock:
-                job["cancel_epoch"] = self._gen_cancel_epoch
-                job.setdefault("watch_epoch", self._watch_epoch)
-                job.setdefault("asked_at", time.monotonic())
         with self._lock:
+            if job.setdefault("cancel_epoch", self._gen_cancel_epoch) != self._gen_cancel_epoch or self._shutdown_event.is_set():
+                return False
+            job.setdefault("watch_epoch", self._watch_epoch)
+            job.setdefault("asked_at", time.monotonic())
             if not self._in_job and self._job_queue.empty():
                 self._job_screen = bool(job.get("image_jpeg"))
-        try:
-            self._job_queue.put_nowait(job)
-            return True
-        except queue.Full:
-            return False
+            try:
+                self._job_queue.put_nowait(job)
+                return True
+            except queue.Full:
+                return False
 
     def capture_now(self) -> dict[str, Any]:
         cfg = self._store.get_config()
         with self._lock:
+            start_room = (self._active_session_id, self._session_epoch, self._gen_cancel_epoch)
             if self._busy:
                 busy_now = True
             else:
@@ -2963,8 +3160,10 @@ class WatcherEngine:
             self.emit_notice(msg, "warn")
             return {"ok": True, "accepted": False, "reason": msg, "state": self.get_state()}
 
-        img = self._capture.capture_client_rgb(hwnd, cfg["max_width"])
+        img = self._selected_frame(hwnd, cfg["max_width"])
         if img is None:
+            if self._watch_epoch != watch_epoch:
+                return {"ok": True, "accepted": False, "reason": "대상 창이 바뀌었어요.", "state": self.get_state()}
             failed = default_capture.window_failed_text()
             reason = f"{failed}." if failed else "화면 캡처에 실패했어요. 창이 최소화되어 있지 않은지 확인해 주세요."
             self.emit_notice(reason, "warn")
@@ -2978,6 +3177,8 @@ class WatcherEngine:
         jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
         prev_last_sent_sig: Any = None
         with self._lock:
+            if start_room != (self._active_session_id, self._session_epoch, self._gen_cancel_epoch):
+                return {"ok": True, "accepted": False, "reason": "대화가 바뀌어 찍은 화면을 보내지 않았어요.", "state": self.get_state()}
             if self._busy:
                 return {"ok": True, "accepted": False, "reason": "이전 응답을 생성 중이에요.", "state": self.get_state()}
             if self._target_hwnd != hwnd or self._watch_epoch != watch_epoch:
@@ -3001,6 +3202,7 @@ class WatcherEngine:
                 manual_prompt = "The player pressed the instant reaction hotkey. React right now to the current game screen!"
             job = {
                 "trigger": "manual",
+                "cancel_epoch": start_room[2],
                 "watch_epoch": watch_epoch,
                 "user_text": manual_prompt,
                 "image_jpeg": jpeg,
@@ -3018,7 +3220,15 @@ class WatcherEngine:
         self.broadcast_state()
         return {"ok": True, "accepted": True, "reason": "", "state": self.get_state()}
 
-    def send_user_message(self, text: str, attach_screen: bool = True, way: str = "") -> dict[str, Any]:
+    def send_user_message(
+        self, text: str, attach_screen: bool = True, way: str = "", *, voice_from: tuple[str, int] | None = None,
+    ) -> dict[str, Any]:
+        def voice_changed() -> bool:
+            return voice_from is not None and (
+                self._shutdown_event.is_set() or voice_from != (self._active_session_id, self._store.ptt_turn)
+            )
+
+        dropped = {"ok": False, "accepted": False, "error": "말하는 동안 대화방이나 설정이 바뀌어서 보내지 않았어요."}
         cleaned = str(text or "").strip()
         if not cleaned:
             raise ValueError("보낼 메시지를 입력해 주세요.")
@@ -3027,7 +3237,14 @@ class WatcherEngine:
         jpeg: bytes | None = None
         is_override = _has_chat_override_keyword(cleaned)
         asked_screen = attach_screen
+        voice_sig = None
+        finish_pipeline = False
         with self._lock:
+            start_room = (self._active_session_id, self._session_epoch, self._gen_cancel_epoch)
+            if voice_changed():
+                return dropped
+            if voice_from is not None and self._pilot_active_locked():
+                asked_screen = False
             if self._limit_reached_locked(cfg):
                 return {"ok": False, "accepted": False, "error": self._limit_words(), "reason": self._limit_words()}
             attach_screen = asked_screen and not self._screen_off_reason_locked()
@@ -3041,8 +3258,11 @@ class WatcherEngine:
             if not is_override and not has_pending_or_resume:
                 integrate_candidate = False
                 if self._pilot_pipeline_active and not had_deferred:
-                    self._pilot_epoch += 1
-                    self._pilot_pipeline_active = False
+                    if voice_from is None:
+                        self._pilot_epoch += 1
+                        self._pilot_pipeline_active = False
+                    else:
+                        finish_pipeline = True
             else:
                 integrate_candidate = bool(
                     attach_screen
@@ -3063,25 +3283,17 @@ class WatcherEngine:
                     pilot_send_jpeg = p_send_jpeg
                     pilot_before_sig = p_sig
                     jpeg = p_prev_jpeg or p_send_jpeg
-                    with self._lock:
-                        if self._watch_epoch == watch_epoch and not self._screen_off_reason_locked():
-                            if cfg.get("preview_enabled", True) and p_prev_jpeg:
-                                self._latest_preview = p_prev_jpeg
-                            self._last_sent_sig = p_sig
+                    voice_sig = p_sig
             except Exception:
                 integrate_pilot = False
 
         if attach_screen and not integrate_pilot:
             if hwnd:
-                img = self._capture.capture_client_rgb(hwnd, cfg["max_width"])
+                img = self._selected_frame(hwnd, cfg["max_width"])
                 if img is not None:
                     sig = self._capture.frame_signature(img)
                     jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
-                    with self._lock:
-                        if self._watch_epoch == watch_epoch and not self._screen_off_reason_locked():
-                            if cfg.get("preview_enabled", True):
-                                self._latest_preview = jpeg
-                            self._last_sent_sig = sig
+                    voice_sig = sig
 
         llm_text = render_stickers_for_llm(cleaned, _sticker_name_map(cfg))
         cancelled_deferred: dict[str, Any] | None = None
@@ -3091,6 +3303,13 @@ class WatcherEngine:
         prev_resume = False
         prev_next_ts = 0.0
         with self._lock:
+            if start_room != (self._active_session_id, self._session_epoch, self._gen_cancel_epoch):
+                return {"ok": False, "accepted": False, "error": "대화가 바뀌어서 입력한 글과 화면을 보내지 않았어요."}
+            if voice_changed():
+                return dropped
+            if voice_from is not None and self._pilot_active_locked():
+                jpeg = None
+                integrate_pilot = asked_screen = False
             if self._watch_epoch != watch_epoch or self._screen_off_reason_locked():
                 jpeg = None  # 찍는 사이에 감시를 끄거나 창을 바꿨으면 방금 찍은 것도 보내지 않아요.
                 integrate_pilot = False
@@ -3103,6 +3322,14 @@ class WatcherEngine:
                 trigger="user",
             )
             self._save_or_undo_locked(lambda: self._drop_message_locked(user_msg), "보내지 않았어요")
+            # 받아쓰기는 취소되거나 저장에 실패하면 진행 중인 동작과 미리보기를 그대로 둬요.
+            if finish_pipeline and self._pilot_epoch == start_pilot_epoch and not self._pilot_active_locked():
+                self._pilot_epoch += 1
+                self._pilot_pipeline_active = False
+            if voice_sig is not None and jpeg is not None:
+                if cfg.get("preview_enabled", True):
+                    self._latest_preview = jpeg
+                self._last_sent_sig = voice_sig
             self._pending = False
             job_sid = self._active_session_id
             job_session_epoch = self._session_epoch
@@ -3193,7 +3420,9 @@ class WatcherEngine:
                         "session_id": job_sid,
                         "session_epoch": job_session_epoch,
                     }
-        self._broadcast("message", user_msg)
+            if job is not None:
+                job["cancel_epoch"] = start_room[2]
+        self._broadcast("message", user_msg, origin=job_sid)
         if asked_screen and hwnd and jpeg is None:
             self._emit_repeating_notice(
                 "화면을 찍지 못해 글만 보냈어요. 게임 창이 최소화되어 있지 않은지 확인해 주세요."
@@ -3502,20 +3731,7 @@ class WatcherEngine:
     def _capture_pilot_frame(self, hwnd: int, cfg: dict[str, Any]) -> tuple[Any, Any, bytes, bytes]:
         """대리 플레이 전용 1280px 이상 단일 JPEG 인코딩 캡처를 수행합니다."""
         target_w = max(int(cfg.get("max_width", 960)), _PILOT_CAPTURE_MIN_WIDTH)
-        img: Any = None
-        cap_pil = getattr(self._capture, "capture_window_pil", None)
-        cap_pil_done = False
-        if callable(cap_pil):
-            try:
-                res = cap_pil(hwnd, max_width=target_w)
-                img = res[0] if (isinstance(res, tuple) and res) else (None if isinstance(res, tuple) else res)
-                cap_pil_done = True
-            except Exception:
-                img = None
-        if not cap_pil_done:
-            cap_rgb = getattr(self._capture, "capture_client_rgb", None)
-            if callable(cap_rgb):
-                img = cap_rgb(hwnd, target_w)
+        img = self._selected_frame(hwnd, target_w, pilot=True)
         if img is None:
             return None, None, b"", b""
         sig = self._capture.frame_signature(img)
@@ -3541,20 +3757,7 @@ class WatcherEngine:
         if hwnd <= 0 or self._shutdown_event.is_set():
             return None
         try:
-            img: Any = None
-            cap_pil = getattr(self._capture, "capture_window_pil", None)
-            cap_pil_done = False
-            if callable(cap_pil):
-                try:
-                    res = cap_pil(hwnd, max_width=320)
-                    img = res[0] if (isinstance(res, tuple) and res) else (None if isinstance(res, tuple) else res)
-                    cap_pil_done = True
-                except Exception:
-                    img = None
-            if not cap_pil_done:
-                cap_rgb = getattr(self._capture, "capture_client_rgb", None)
-                if callable(cap_rgb):
-                    img = cap_rgb(hwnd, 320)
+            img = self._selected_frame(hwnd, 320, pilot=True)
             if img is None:
                 return None
             return self._capture.frame_signature(img)
@@ -3572,20 +3775,7 @@ class WatcherEngine:
                 sleep_fn(0.30)
             if self._shutdown_event.is_set():
                 return None
-            img: Any = None
-            cap_pil = getattr(self._capture, "capture_window_pil", None)
-            cap_pil_done = False
-            if callable(cap_pil):
-                try:
-                    res = cap_pil(hwnd, max_width=640)
-                    img = res[0] if (isinstance(res, tuple) and res) else (None if isinstance(res, tuple) else res)
-                    cap_pil_done = True
-                except Exception:
-                    img = None
-            if not cap_pil_done:
-                cap_rgb = getattr(self._capture, "capture_client_rgb", None)
-                if callable(cap_rgb):
-                    img = cap_rgb(hwnd, 640)
+            img = self._selected_frame(hwnd, 640, pilot=True)
             if img is None:
                 return None
             after_sig = self._capture.frame_signature(img)
@@ -3636,7 +3826,10 @@ class WatcherEngine:
             except OSError:
                 pass
 
-    def _call_llm(self, **kwargs: Any) -> str:
+    def _call_llm(
+        self, *, _before_send: Callable[[], bool] | None = None, _on_refused: Callable[[], None] | None = None,
+        _retry_credentials: dict[str, Any] | None = None, **kwargs: Any,
+    ) -> str:
         """AI 를 부릅니다. 키 보관함에서 온 키가 거절되면 보관함의 다음 키로 이어 보내요(거절된 요청에는 값이 안 나가요).
 
         콕 집어 고른 키가 없거나, 쓰던 보관함 키가 다 없어지면 보내지 않고 멈춰요. 기다리던 반값 요청을 다시 보낼 때도 여기를 지나요.
@@ -3655,24 +3848,35 @@ class WatcherEngine:
             if stop_msg:
                 self.broadcast_state()
                 raise default_llm.LLMError(stop_msg, code=vault_text.STOP_CODE)
+            if _before_send is not None and not _before_send():
+                return ""
             try:
                 reply = self._llm.call_llm(**kwargs)
                 if self._store.vault_accepted(secret):
                     self.broadcast_state()
                 return reply
             except default_llm.LLMError as exc:
+                if _on_refused is not None and vault_keys.is_key_refusal(exc.status_code, str(exc), slot):
+                    _on_refused()
                 other, note = self._store.vault_refused(slot, secret, exc.status_code, str(exc), kwargs["cfg"])
                 if note:
                     self._emit_repeating_notice(note, "warn")
                     self.broadcast_state()
                 if other is None:
                     raise
-                kwargs = {**kwargs, **({"vertex_sa": self._store.parse_vault_sa(other)} if slot == "vertex" else {"api_key": other["value"]})}
+                replacement = {"vertex_sa": self._store.parse_vault_sa(other)} if slot == "vertex" else {"api_key": other["value"]}
+                kwargs.update(replacement)
+                if _retry_credentials is not None:
+                    _retry_credentials.update(replacement)
 
     def _call_at_speed(self, job_kind: str, way: str, call_kwargs: dict[str, Any], gone: Any = None) -> str:
         """고른 속도로 부릅니다. 이 모델 · 연결에 반값 길이 없으면 보통 값으로 바로 받아요."""
         cfg = call_kwargs["cfg"]
+        if gone is not None and gone():
+            return ""
         if way != "flex" or speed.why_not(cfg, way) or not _accepts_param(self._llm.call_llm, "way"):
+            if gone is not None and _accepts_param(self._llm.call_llm, "should_cancel"):
+                call_kwargs = {**call_kwargs, "should_cancel": gone}
             return self._call_llm(**call_kwargs)
         if gone is not None:
             call_kwargs = {**call_kwargs, "should_cancel": gone}
@@ -3680,7 +3884,11 @@ class WatcherEngine:
         with self._lock:
             self._speed_waiting[job_kind] = waiting
         try:
-            return waiting.call(self._call_llm, call_kwargs, self.emit_notice)
+            # 같은 요청 안의 재시도만 이어서 써요. 매번 실제 보내기 직전에 주소와 선택을 다시 확인해요.
+            rotated: dict[str, Any] = {}
+            def retry(**kwargs: Any) -> str:
+                return self._call_llm(_retry_credentials=rotated, **{**kwargs, **rotated})
+            return waiting.call(retry, call_kwargs, self.emit_notice)
         finally:
             with self._lock:
                 if self._speed_waiting.get(job_kind) is waiting:
@@ -3744,7 +3952,7 @@ class WatcherEngine:
         if not _accepts_param(self._llm.call_llm, "on_usage"):
             return lambda: None
         cfg = call_kwargs["cfg"]
-        field = {"gemini_native": "gemini_model", "vertex_sa": "vertex_model"}.get(str(cfg.get("provider") or ""), "openai_model")
+        model = speed.model_of(cfg)
 
         with self._lock:
             self._spent["calls"] += 1
@@ -3758,7 +3966,7 @@ class WatcherEngine:
         def _on_usage(usage: dict[str, Any]) -> None:
             nonlocal first, answered
             answered = True
-            usd = cost.usd(speed.connection(cfg), str(cfg.get(field) or ""), usage)
+            usd = cost.usd(speed.connection(cfg), model, usage)
             if usd is not None:
                 with self._lock:
                     self._spent["usd"] += usd
@@ -3769,7 +3977,7 @@ class WatcherEngine:
                 {
                     "ts": datetime.now().isoformat(timespec="seconds"),
                     "kind": kind,
-                    "model": str(cfg.get(field) or ""),
+                    "model": model,
                     "image_bytes": len(call_kwargs.get("image_jpeg") or b""),
                     **usage,
                 },
@@ -4017,6 +4225,8 @@ class WatcherEngine:
             watch_epoch = self._watch_epoch
         img, sig, preview_jpeg, send_jpeg = self._capture_pilot_frame(h, cfg)
         if img is None:
+            if self._watch_epoch != watch_epoch:
+                return {"ok": True, "accepted": False, "reason": "대상 창이 바뀌었어요.", "state": self.get_state()}
             failed = default_capture.window_failed_text()
             err = f"{failed}." if failed else "화면 캡처에 실패했어요. 게임 창이 화면에 보이고 최소화되어 있지 않은지 확인해 주세요."
             with self._lock:
@@ -4159,7 +4369,7 @@ class WatcherEngine:
         enqueued = False
         try:
             if user_msg is not None:
-                self._broadcast("message", user_msg)
+                self._broadcast("message", user_msg, origin=start_sid)
 
             if not self._enqueue_job(job):
                 return {"ok": True, "accepted": False, "reason": "요청 대기열이 가득 찼어요.", "state": self.get_state()}
@@ -4360,7 +4570,7 @@ class WatcherEngine:
 
         h = int(pend.get("hwnd") or fallback_hwnd or 0)
         try:
-            exec_res = self._pilot.execute_action(h, pend)
+            exec_res = self._pilot.execute_action(h, pend, **self._checked_pilot_owner(h))
         except PilotError as exc:
             err = str(exc)
             blocked_act = {**pend, "speaker": spk, "status": "blocked", "error": err, "ts": ts, "ts_ms": ts_ms}
@@ -4406,9 +4616,16 @@ class WatcherEngine:
         """AI API 호출 없이 대사 넘기기 입력(클릭 또는 Space)을 1회 실행합니다."""
         cfg = self._store.get_config()
         self._require_pilot_enabled(cfg)
-        h = self._resolve_pilot_hwnd(hwnd)
+        with self._lock:
+            h = self._resolve_pilot_hwnd(hwnd)
+            previously_selected = self._target_hwnd
+            watch_epoch = self._watch_epoch
         if h <= 0:
             raise ValueError("대상 게임 창을 먼저 선택해 주세요.")
+        if not previously_selected:
+            self._adopt_pilot_window(h)
+            with self._lock:
+                watch_epoch = self._watch_epoch
         max_actions = int(cfg.get("pilot_max_actions", 30))
         with self._lock:
             if self._pilot_action_count >= max_actions:
@@ -4418,7 +4635,7 @@ class WatcherEngine:
         ts = datetime.now().strftime("%H:%M:%S")
         ts_ms = int(time.time() * 1000)
         try:
-            exec_res = self._pilot.advance_dialogue(h, method=method)
+            exec_res = self._pilot.advance_dialogue(h, method=method, **self._checked_pilot_owner(h, watch_epoch))
         except PilotError as exc:
             err = str(exc)
             with self._lock:
@@ -4867,7 +5084,7 @@ class WatcherEngine:
         eff_before_sig = fresh_before if fresh_before is not None else before_sig
 
         try:
-            exec_res = self._pilot.execute_action(hwnd, action)
+            exec_res = self._pilot.execute_action(hwnd, action, **self._checked_pilot_owner(hwnd))
         except PilotError as exc:
             pmsg = default_llm.redact(str(exc), secrets)
             stopped = False
@@ -5308,24 +5525,9 @@ class WatcherEngine:
             )
 
         if not self._capture.is_window_valid(hwnd):
-            with self._lock:
-                if not self._running or self._watch_epoch != watch_epoch:
-                    return  # 그사이 멈췄거나 다른 창으로 바꿨어요.
-                self._running = False
-                self._paused = False  # stop() 과 같아요. 남으면 다른 창의 대리 플레이가 막혀요.
-                self._watch_epoch += 1
-                self._forget_screens_locked()
-                self._pending = False
-                self._pilot_epoch += 1
-                self._pilot_auto_running = False
-                self._pilot_next_ts = 0.0
-                self._clear_pilot_pending_and_deferred_locked()
-                self._proc_name_cache_hwnd = 0
-                self._proc_name_cache_val = ""
-                self._sync_watch_mode_locked(cfg)
-                self._refresh_status_locked(cfg, override=("error", "대상 창이 닫혔어요"))
-            self.emit_notice("보던 게임 창이 닫혀 보기를 멈췄어요.", "warn")
-            self.broadcast_state()
+            self._lost_window(hwnd, watch_epoch)
+            return
+        if not self._selected_window(hwnd):
             return
 
         try:
@@ -5344,7 +5546,7 @@ class WatcherEngine:
                 self._refresh_status_locked(cfg)
             self._broadcast_state_if_changed()
             return
-        img = self._capture.capture_client_rgb(hwnd, cfg["max_width"])
+        img = self._selected_frame(hwnd, cfg["max_width"])
         if img is None:
             with self._lock:
                 if not self._running or self._target_hwnd != hwnd:
@@ -5477,6 +5679,7 @@ class WatcherEngine:
                         should_enqueue = {
                             "asked_at": asked_at,
                             "trigger": "auto",
+                            "cancel_epoch": self._gen_cancel_epoch,
                             "watch_epoch": watch_epoch,
                             "user_text": auto_prompt,
                             "image_jpeg": preview_jpeg,
@@ -5630,8 +5833,9 @@ class WatcherEngine:
             exclude_id = job.get("exclude_msg_id")
             job_sid = job.get("session_id")
             job_session_epoch = job.get("session_epoch")
-            job_cancel_epoch = job.get("cancel_epoch")
+            job_cancel_epoch = job.setdefault("cancel_epoch", self._gen_cancel_epoch)
             self._store.wait_for_key()
+            valid_frame = not job.get("image_jpeg") or self._selected_window(self._target_hwnd, job.get("watch_epoch"))
             cfg, api_key, vertex_sa, vertex_proxy_key = self._store.connection()
             provider = cfg["provider"]
             secrets = list(self._store.get_all_secrets())
@@ -5645,7 +5849,7 @@ class WatcherEngine:
                     or (job_cancel_epoch is not None and job_cancel_epoch != self._gen_cancel_epoch)
                 ):
                     return
-                same_watch = job.get("watch_epoch", self._watch_epoch) == self._watch_epoch
+                same_watch = valid_frame and job.get("watch_epoch", self._watch_epoch) == self._watch_epoch
                 if is_pilot and (self._paused or not same_watch or job.get("pilot_epoch") != self._pilot_epoch):
                     return
                 if job.get("image_jpeg") and not is_pilot and (not same_watch or self._screen_off_reason_locked()):
@@ -5688,7 +5892,8 @@ class WatcherEngine:
                 hist_src = [
                     m
                     for m in self._messages
-                    if m.get("role") in ("user", "assistant") and m.get("id") != exclude_id and not (is_pilot and m.get("outside"))
+                    if m.get("role") in ("user", "assistant") and m.get("id") != exclude_id
+                    and not ((is_pilot or not cfg.get("livechat_enabled")) and m.get("outside"))
                 ]
                 smap = _sticker_name_map(cfg)
                 raw_hist = hist_src[-max_hist:] if max_hist > 0 else []
@@ -5874,9 +6079,7 @@ class WatcherEngine:
                 if (not is_first_for_idx) and (now_d - delta_last_ts) < 0.08 and (len(text_so_far) - prev_len) < 12:
                     return
                 with self._lock:
-                    if self._active_session_id != start_sid or self._session_epoch != start_session_epoch:
-                        return
-                    if is_pilot and self._is_pilot_job_stale_locked(job, self._store.get_config()):
+                    if _should_cancel_stream():
                         return
                     dtid = _ensure_draft_turn_id_locked()
                 spk_clean = (
@@ -5891,10 +6094,12 @@ class WatcherEngine:
                 # 원시 배열 인덱스 대신 확정 인덱스(앞선 객체는 같은 스레드에서 이미 확정/드롭 처리됨)를 써서
                 # 스티커 필터·빈 텍스트로 드롭된 항목이 있어도 확정 메시지의 msg_idx/pilot_msg_idx와 맞춥니다.
                 draft_idx = len(streamed_records)
-                self._broadcast(
-                    "message_delta",
-                    {"turn_id": dtid, "msg_idx": int(draft_idx), "speaker": spk_clean, "text": txt_clean},
-                )
+                with self._lock:
+                    if not _should_cancel_stream():
+                        self._broadcast(
+                            "message_delta",
+                            {"turn_id": dtid, "msg_idx": int(draft_idx), "speaker": spk_clean, "text": txt_clean},
+                        )
 
             def _should_cancel_stream() -> bool:
                 nonlocal stream_cancelled, pipeline_stale
@@ -5909,7 +6114,7 @@ class WatcherEngine:
                     ):
                         stream_cancelled = True
                         return True
-                    if job.get("trigger") in ("auto", "manual") and (
+                    if (job.get("trigger") in ("auto", "manual") or (job.get("trigger") == "regenerate" and exclude_id is None)) and (
                         self._paused or job.get("watch_epoch", self._watch_epoch) != self._watch_epoch
                     ):
                         stream_cancelled = True
@@ -5919,6 +6124,13 @@ class WatcherEngine:
                         if bool(job.get("pilot_pipeline")):
                             pipeline_stale = True
                         return True
+                    if outside:
+                        live_cfg = self._store.get_config()
+                        if not live_cfg.get("livechat_enabled") or any(
+                            cfg.get(k) != live_cfg.get(k) for k in ("livechat_platform", "livechat_private_channel", "pilot_enabled")
+                        ):
+                            stream_cancelled = True
+                            return True
                 return False
 
             def _on_stream_message(raw_msg: Any) -> None:
@@ -5948,6 +6160,8 @@ class WatcherEngine:
                 cur_m_idx = len(streamed_records)
                 now_emit = time.monotonic()
                 with self._lock:
+                    if _should_cancel_stream():
+                        return
                     same_s = self._active_session_id == start_sid and self._session_epoch == start_session_epoch
                     if not same_s:
                         self._save_active_session_locked(
@@ -5986,9 +6200,9 @@ class WatcherEngine:
                         already_emitted_lead = True
                         lead_emitted_ts = now_emit
                     if (not is_pilot) and draft_turn_id:
-                        self._broadcast("message", {**msg_obj, "turn_id": draft_turn_id, "msg_idx": cur_m_idx})
+                        self._broadcast("message", {**msg_obj, "turn_id": draft_turn_id, "msg_idx": cur_m_idx}, origin=start_sid)
                     else:
-                        self._broadcast("message", msg_obj)
+                        self._broadcast("message", msg_obj, origin=start_sid)
 
             stream_enabled = bool(cfg.get("stream_enabled", True))
             if stream_enabled and sig_llm_params is not None and (
@@ -6121,6 +6335,10 @@ class WatcherEngine:
 
                 new_msgs: list[dict[str, Any]] = []
                 with self._lock:
+                    if _should_cancel_stream():
+                        # 답이 온 뒤의 취소도 호출 수에는 넣되 대화와 조작에 반영하지 않아요.
+                        self._sent_count += 1
+                        return
                     same_session = (
                         self._active_session_id == start_sid
                         and self._session_epoch == start_session_epoch
@@ -6204,12 +6422,12 @@ class WatcherEngine:
                     with self._lock:
                         self._pilot_last_emitted_ts = time.monotonic()
                 for upd_ev in updated_stream_events:
-                    self._broadcast("message_updated", upd_ev)
+                    self._broadcast("message_updated", upd_ev, origin=start_sid)
                 for r_idx, m in enumerate(new_msgs):
                     if (not is_pilot) and draft_turn_id:
-                        self._broadcast("message", {**m, "turn_id": draft_turn_id, "msg_idx": len(streamed_records) + r_idx})
+                        self._broadcast("message", {**m, "turn_id": draft_turn_id, "msg_idx": len(streamed_records) + r_idx}, origin=start_sid)
                     else:
-                        self._broadcast("message", m)
+                        self._broadcast("message", m, origin=start_sid)
                 _clear_draft_once()
                 if (streamed_records or new_msgs) and not self._shutdown_event.is_set():
                     cur_cfg_sum = self._store.get_config()
@@ -6233,6 +6451,8 @@ class WatcherEngine:
             if is_pilot and not pipeline_stale and not self._shutdown_event.is_set():
                 parse_action_fn = getattr(self._llm, "parse_llm_pilot_action", default_llm.parse_llm_pilot_action)
                 raw_action = parse_action_fn(raw)
+                if _should_cancel_stream():
+                    return
                 self._handle_pilot_action(
                     raw_action,
                     job,
@@ -6254,6 +6474,7 @@ class WatcherEngine:
             with self._lock:
                 cancelled_by_user = bool(
                     self._shutdown_event.is_set()
+                    or (job.get("trigger") in ("manual", "auto") and (self._paused or job.get("watch_epoch", self._watch_epoch) != self._watch_epoch))
                     or (job.get("cancel_epoch") is not None and job["cancel_epoch"] != self._gen_cancel_epoch)
                     or (job.get("session_epoch") is not None and job["session_epoch"] != self._session_epoch)
                 )
@@ -6360,5 +6581,6 @@ class WatcherEngine:
         t_sum = self._summarize_thread
         if t_sum is not None and t_sum.is_alive():
             t_sum.join(timeout=2.0)
-        self._save_thread.join(timeout=2.0)
-        self.save_unsaved()
+        if self._save_thread.is_alive():
+            self._save_thread.join(timeout=2.0)
+        self.save_unsaved(timeout=3.0)

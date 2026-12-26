@@ -14,11 +14,21 @@
     return make("button", { type: "button", className: "btn btn-sm", textContent: text, onclick });
   }
 
+  let saving = Promise.resolve();
+  const pending = new Map();
+  function save(key, value, note) {
+    pending.set(key, (pending.get(key) || 0) + 1);
+    saving = saving.then(() => TW.patchConfig({ [key]: value }, note))
+      .catch(() => TW.toast("자막 설정을 저장하지 못했어요.", "err"))
+      .finally(() => {
+        pending.set(key, pending.get(key) - 1);
+        paint(TW.getConfig(), true);
+      }).catch(() => TW.toast("자막 설정 표시를 새로 고치지 못했어요.", "warn"));
+  }
+
   function toggle(key, text) {
     const input = make("input", { type: "checkbox", className: "switch", id: key });
-    input.addEventListener("change", async () => {
-      if (!(await TW.patchConfig({ [key]: input.checked }))) paint(TW.getConfig(), true);
-    });
+    input.addEventListener("change", () => save(key, input.checked));
     return { input, row: make("label", { className: "check-row" }, input, make("span", { textContent: text })) };
   }
 
@@ -29,9 +39,7 @@
       val.textContent = `${input.value}${unit}`;
     };
     input.addEventListener("input", say);
-    input.addEventListener("change", async () => {
-      if (!(await TW.patchConfig({ [key]: Number(input.value) }))) paint(TW.getConfig(), true);
-    });
+    input.addEventListener("change", () => save(key, Number(input.value)));
     const head = make("div", { className: "field-head" }, make("label", { className: "field-label", htmlFor: key, textContent: text }), val);
     return { input, say, field: make("div", { className: "field" }, head, input) };
   }
@@ -53,6 +61,7 @@
   });
 
   let asking = 0;
+  let confirmAfter = 0;
   const stopAsking = () => {
     window.clearTimeout(asking);
     asking = 0;
@@ -60,13 +69,16 @@
   };
   const renew = button("주소 새로 만들기", () => {
     if (!asking) {
+      confirmAfter = performance.now() + 400;
       renew.textContent = "한 번 더 누르면 옛 주소가 끊겨요";
       asking = window.setTimeout(stopAsking, 4000);
       return;
     }
+    if (performance.now() < confirmAfter || pending.get("overlay_key")) return;
     stopAsking();
-    TW.patchConfig({ overlay_key: "" }, "새 주소를 만들었어요. OBS 에 다시 붙여 넣어 주세요."); // 비워 보내면 서버가 새로 만들어요
+    save("overlay_key", "", "새 주소를 만들었어요. OBS 에 다시 붙여 넣어 주세요.");
   });
+  renew.addEventListener("blur", stopAsking);
 
   const test = button("시험 대사 보내기", async () => {
     try {
@@ -106,13 +118,13 @@
 
   // force 는 저장에 실패해 앞 값으로 되돌릴 때. 평소에는 끌고 있는 막대를 건드리지 않아요.
   function paint(cfg, force = false) {
-    enabled.input.checked = Boolean(cfg.overlay_enabled);
-    named.input.checked = cfg.overlay_show_name !== false;
+    if (!pending.get("overlay_enabled")) enabled.input.checked = Boolean(cfg.overlay_enabled);
+    if (!pending.get("overlay_show_name")) named.input.checked = cfg.overlay_show_name !== false;
     for (const [part, value] of [[size, cfg.overlay_font_size], [hold, cfg.overlay_hold_sec]]) {
-      if (value !== undefined && (force || document.activeElement !== part.input)) part.input.value = value;
+      if (!pending.get(part.input.id) && value !== undefined && (force || document.activeElement !== part.input)) part.input.value = value;
       part.say();
     }
-    details.hidden = !cfg.overlay_enabled;
+    details.hidden = !enabled.input.checked;
     address.value = cfg.overlay_key ? `${location.origin}/overlay?k=${cfg.overlay_key}` : "";
   }
 

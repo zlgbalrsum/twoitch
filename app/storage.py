@@ -58,7 +58,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, durable: bool = True) -> None
     finally:
         if not replaced:
             try:
-                tmp.unlink(missing_ok=True)
+                unlink_with_retry(tmp)
             except OSError:
                 pass
 

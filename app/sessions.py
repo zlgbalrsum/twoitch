@@ -155,6 +155,9 @@ class SessionStore:
     def __init__(self, data_dir: Path | str) -> None:
         self._dir = Path(data_dir) / "sessions"
         self._index_path = self._dir / "index.json"
+        self._index_partial = False
+        self._index_retry = False
+        self._check_summaries = self._index_path.is_file()
         self._lock = threading.RLock()
         self._dir.mkdir(parents=True, exist_ok=True)
 
@@ -199,6 +202,7 @@ class SessionStore:
         try:
             paths = sorted(base.iterdir(), key=lambda p: p.name.lower())
         except OSError:
+            self._index_partial = True
             return []
         for p in paths:
             if p.suffix.lower() != ".json":
@@ -207,9 +211,12 @@ class SessionStore:
             if not SESSION_ID_RE.fullmatch(sid) or sid in seen:
                 continue
             try:
-                if p.is_symlink() or not p.is_file() or p.resolve().parent != base:
+                if p.is_symlink() or not stat.S_ISREG(p.stat().st_mode) or p.resolve().parent != base:
                     continue
                 raw = _read_json(p)
+            except OSError:
+                self._index_partial = True
+                continue
             except Exception:
                 continue
             if not isinstance(raw, dict):
@@ -237,21 +244,23 @@ class SessionStore:
             )
         recovered.sort(key=lambda x: x["updated_at"], reverse=True)
         recovered = recovered[:MAX_SESSIONS]
-        if write and recovered:
+        if write and not self._index_partial and (recovered or self._index_retry):
             try:
                 self._write_index_locked(recovered)
             except OSError:
-                pass
+                self._index_retry = True
         return recovered
 
-    def _read_index_locked(self) -> list[dict[str, Any]]:
-        if not self._index_path.is_file():
+    def _read_index_locked(self, *, include_missing: bool = False) -> list[dict[str, Any]]:
+        self._index_partial = False
+        if self._index_retry or not self._index_path.is_file():
             # 목록 파일만 없어졌고 대화 파일은 남아 있으면 파일에서 목록을 되살립니다.
             return self._rebuild_index_from_files_locked()
         try:
             raw = _read_json(self._index_path)
         except OSError:
             # 읽기 실패(잠금 등)는 손상이 아니므로 백업·덮어쓰기 없이 파일에서만 목록을 만듭니다.
+            self._index_partial = True
             return self._rebuild_index_from_files_locked(write=False)
         except Exception:
             self._backup_corrupt_index_locked()
@@ -286,17 +295,48 @@ class SessionStore:
                 }
             )
         # 방 파일을 지운 뒤 목록을 못 고쳤으면 목록에만 남은 방이 있어요. 보이지도 세지도 않고, 다음 저장 때 목록에서 빠져요.
-        out = [e for e in out if os.path.lexists(self._dir / f"{e['id']}.json")]
+        if not include_missing:
+            existing = []
+            for e in out:
+                try:
+                    (self._dir / f"{e['id']}.json").lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    self._index_partial = True
+                existing.append(e)
+            out = existing
         out.sort(key=lambda x: x["updated_at"], reverse=True)
+        if self._check_summaries and not self._index_partial:
+            # 지난번 방 본문을 쓴 뒤 목록 파일만 잠겼을 수 있어요. 더 새 방만 확인해요.
+            self._check_summaries = False
+            changed = False
+            try:
+                stamp = self._index_path.stat().st_mtime_ns
+                for i, entry in enumerate(out):
+                    path = self._session_path(entry["id"])
+                    if path.is_file() and path.stat().st_mtime_ns >= stamp:
+                        room = self.load_session(entry["id"])
+                        if room is not None and (actual := _make_summary(room)) != entry:
+                            out[i] = actual
+                            changed = True
+                if changed:
+                    out.sort(key=lambda x: x["updated_at"], reverse=True)
+                    self._write_index_locked(out)
+            except (OSError, ValueError):
+                self._check_summaries = True
         return out[:MAX_SESSIONS]
 
     def _write_index_locked(self, entries: list[dict[str, Any]]) -> None:
         ordered = sorted(entries, key=lambda x: str(x.get("updated_at") or ""), reverse=True)[:MAX_SESSIONS]
         # 목록은 대화 파일에서 언제든 되살릴 수 있어 디스크 동기화를 기다리지 않습니다.
         _atomic_write_json(self._index_path, {"sessions": ordered}, durable=False)
+        self._index_retry = False
 
     def _upsert_index_locked(self, summary: dict[str, Any]) -> None:
         entries = [e for e in self._read_index_locked() if e["id"] != summary["id"]]
+        if self._index_partial:
+            raise OSError("읽지 못한 방이 있어 대화 목록을 그대로 뒀어요.")
         entries.insert(0, dict(summary))
         self._write_index_locked(entries)
 
@@ -343,9 +383,17 @@ class SessionStore:
             self._list_new_room_locked(data)
             return copy.deepcopy(data)
 
-    def _list_new_room_locked(self, data: dict[str, Any]) -> None:
+    def _list_new_room_locked(self, data: dict[str, Any], *, archive_of: str = "") -> None:
         """새 방을 목록에 올립니다. 못 올리면 목록에 없는 방 파일이 남지 않게 치워요."""
         try:
+            if archive_of:
+                source = self._archive_path(archive_of)
+                try:
+                    source.stat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    shutil.copy2(source, self._archive_path(data["id"]))
             self._upsert_index_locked(_make_summary(data))
         except BaseException:
             for path in (self._session_path(data["id"]), self._archive_path(data["id"])):
@@ -400,11 +448,7 @@ class SessionStore:
                 "updated_at": _now_iso(),
             }
             _atomic_write_json(self._session_path(new_sid), data)
-            try:
-                shutil.copy2(self._archive_path(norm), self._archive_path(new_sid))
-            except FileNotFoundError:
-                pass
-            self._list_new_room_locked(data)
+            self._list_new_room_locked(data, archive_of=norm)
             return copy.deepcopy(data)
 
     def why_unreadable(self, sid: str) -> str:
@@ -506,7 +550,11 @@ class SessionStore:
                 "updated_at": _now_iso(),
             }
             _atomic_write_json(path, payload)
-            self._upsert_index_locked(_make_summary(payload))
+            try:
+                self._upsert_index_locked(_make_summary(payload))
+            except OSError:
+                # 방 파일에는 이미 저장됐어요. 다음 조회 때 파일에서 목록만 다시 만들어요.
+                self._index_retry = True
             return payload
 
     def update_session_source(self, sid: str, source_mode: str = "", source_process: str = "") -> dict[str, Any] | None:
@@ -559,6 +607,17 @@ class SessionStore:
             saved = self.save_session(data)
             return _make_summary(saved)
 
+    def discard_empty_placeholder(self, room: dict[str, Any]) -> None:
+        """기존 방을 옮기지 못했으면 바뀌지 않은 빈 대체 방만 휴지 폴더로 옮겨요."""
+        with self._lock:
+            sid = room["id"]
+            path = self._session_path(sid)
+            if room.get("messages") or _read_json(path) != room or self._archive_path(sid).exists():
+                return
+            replace_with_retry(path, self._trash_path(sid, "unused"))
+            self._index_retry = True
+            self._read_index_locked()
+
     def delete_session(self, sid: str) -> bool:
         """세션을 index.json에서 제거하고 sessions 폴더 내부 JSON 파일을 안전하게 삭제합니다."""
         norm = str(sid or "").strip().lower()
@@ -567,6 +626,9 @@ class SessionStore:
         with self._lock:
             base = self._dir.resolve()
             raw_path = base / f"{norm}.json"
+            entries = self._read_index_locked(include_missing=True)
+            if self._index_partial:
+                raise OSError("대화 목록을 다 읽지 못해 방을 지우지 않았어요.")
             removed_file = False
             if not _is_link_or_junction(raw_path):
                 path = raw_path.resolve()
@@ -585,11 +647,13 @@ class SessionStore:
                         raise
                     self._prune_trash(trash)
                     removed_file = True
-            entries = self._read_index_locked()
             kept = [e for e in entries if e["id"] != norm]
             removed_index = len(kept) != len(entries)
-            if removed_index:
-                self._write_index_locked(kept)
+            if removed_index or removed_file:
+                try:
+                    self._write_index_locked(kept)
+                except OSError:
+                    self._index_retry = True
             return removed_index or removed_file
 
     # --- 넘친 대화 보관 / 휴지 폴더 ---
@@ -613,12 +677,22 @@ class SessionStore:
                     return False
             path.parent.mkdir(parents=True, exist_ok=True)
             data = "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in msgs).encode("utf-8")
-            with path.open("a+b") as fp:
+            for delay in (0.03, 0.08, 0.2, None):
+                try:
+                    handle = path.open("a+b")
+                    break
+                except OSError:
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
+            with handle as fp:
                 if fp.seek(0, os.SEEK_END) > 0:
                     fp.seek(-1, os.SEEK_END)
                     if fp.read(1) != b"\n":
                         data = b"\n" + data  # 쓰다가 꺼진 반쪽 줄에 이어 붙지 않게 새 줄에서 시작해요.
                 fp.write(data)
+                fp.flush()
+                os.fsync(fp.fileno())
             return first
 
     def load_archived(self, sid: str) -> list[dict[str, Any]]:
@@ -629,10 +703,16 @@ class SessionStore:
         out: list[dict[str, Any]] = []
         broken = False
         with self._lock:
-            try:
-                raw = self._archive_path(sid).read_bytes()
-            except FileNotFoundError:
-                return out, broken
+            for delay in (0.03, 0.08, 0.2, None):
+                try:
+                    raw = self._archive_path(sid).read_bytes()
+                    break
+                except FileNotFoundError:
+                    return out, broken
+                except OSError:
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
         # str.splitlines 는 U+2028 · U+0085 같은 글자에서도 줄을 나눠 대화가 빠지므로 쓰지 않아요.
         for line in raw.split(b"\n"):
             if not line.strip():

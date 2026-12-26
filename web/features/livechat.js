@@ -20,11 +20,22 @@
     return make("div", { className: "field" }, make("label", { className: "field-label", htmlFor: input.id, textContent: label }), more.length ? make("div", { className: "input-row" }, input, ...more) : input);
   }
 
+  // 늦게 온 앞 요청이 나중의 선택을 덮지 않게 한 번에 하나씩 저장해요.
+  let saving = Promise.resolve();
+  const pending = new Map();
+  function select(key, value) {
+    pending.set(key, (pending.get(key) || 0) + 1);
+    saving = saving.then(() => TW.patchConfig({ [key]: value }))
+      .catch(() => TW.toast("방송 설정을 저장하지 못했어요.", "err"))
+      .finally(() => {
+        pending.set(key, pending.get(key) - 1);
+        paint(TW.getConfig());
+      }).catch(() => TW.toast("방송 설정 표시를 새로 고치지 못했어요. 설정을 다시 열어 주세요.", "warn"));
+  }
+
   function toggle(key, text) {
     const input = make("input", { type: "checkbox", className: "switch", id: key });
-    input.addEventListener("change", async () => {
-      if (!(await TW.patchConfig({ [key]: input.checked }))) paint(TW.getConfig());
-    });
+    input.addEventListener("change", () => select(key, input.checked));
     return { input, row: make("label", { className: "check-row" }, input, make("span", { textContent: text })) };
   }
 
@@ -41,36 +52,59 @@
   }
 
   function account(platform, fields) {
+    let busy = false;
+    async function change(what, body, done) {
+      if (busy) return null;
+      calm();
+      busy = true;
+      for (const control of [save, forget, login, logout]) control.disabled = true;
+      try { return await ask(what, body, done); }
+      finally {
+        busy = false;
+        for (const control of [save, forget, login, logout]) control.disabled = false;
+      }
+    }
     const inputs = fields.map(([name, label]) => ({
       name,
       label,
       input: make("input", { type: name === "secret" ? "password" : "text", id: `livechat_${platform}_${name}`, autocomplete: "off", spellcheck: false, maxLength: 200 }),
     }));
     const save = button("등록 값 저장", async () => {
+      const missing = inputs.find(({ input }) => !input.value.trim());
+      if (missing) {
+        TW.toast(`${missing.label} 칸을 채워 주세요.`, "warn");
+        missing.input.focus();
+        return;
+      }
       const body = { platform };
       for (const { name, input } of inputs) body[name] = input.value;
-      if (await ask("keys", body, "등록 값을 이 PC 에 잠가서 저장했어요.")) inputs.forEach(({ input }) => (input.value = ""));
+      if (await change("keys", body, "등록 값을 이 PC 에 잠가서 저장했어요.")) {
+        for (const { name, input } of inputs) if (input.value === body[name]) input.value = "";
+      }
     });
     let asking = 0;
+    let confirmAfter = 0;
     const calm = () => {
       window.clearTimeout(asking);
       asking = 0;
       forget.textContent = "등록 값 지우기";
     };
-    const forget = button("등록 값 지우기", () => {
+    const forget = button("등록 값 지우기", (event) => {
       if (!asking) {
         forget.textContent = "한 번 더 누르면 지워져요";
         asking = window.setTimeout(calm, 4000);
+        confirmAfter = performance.now() + 400;
         return;
       }
-      calm();
-      ask("keys", { platform, clear: true }, "등록 값과 로그인을 지웠어요.");
+      if (event.detail > 1 || performance.now() < confirmAfter) return;
+      change("keys", { platform, clear: true }, "등록 값과 로그인을 지웠어요.");
     });
+    forget.addEventListener("blur", calm);
     const login = button(`${NAMES[platform]} 로그인`, async () => {
-      const got = await ask("login", { platform });
+      const got = await change("login", { platform });
       if (got) window.open(got.url, "_blank", "noopener");
     });
-    const logout = button("로그아웃", () => ask("logout", { platform }, "로그아웃했어요."));
+    const logout = button("로그아웃", () => change("logout", { platform }, "로그아웃했어요."));
     const link = make("a", { target: "_blank", rel: "noopener noreferrer", textContent: "로그인 화면 열기" });
     const code = make("strong", { className: "mono" });
     const codeRow = make("span", {}, " 코드 ", code, " 를 넣어 주세요.");
@@ -87,12 +121,14 @@
         login.hidden = !keys || signed;
         logout.hidden = !signed;
         forget.hidden = !keys;
-        waiting.hidden = now.platform !== platform;
-        if (now.url) link.href = now.url;
-        codeRow.hidden = !now.code;
-        code.textContent = now.code || "";
-        failed.hidden = !now.error;
-        failed.textContent = now.error || "";
+        const mine = now.platform === platform;
+        waiting.hidden = !mine || !!now.error;
+        if (mine && now.url) link.href = now.url;
+        else link.removeAttribute("href");
+        codeRow.hidden = !mine || !now.code;
+        code.textContent = mine ? now.code || "" : "";
+        failed.hidden = !mine || !now.error;
+        failed.textContent = mine ? now.error || "" : "";
       },
     };
   }
@@ -103,17 +139,23 @@
   status.setAttribute("role", "status");
 
   const platform = make("select", { id: "livechat_platform" }, ...Object.entries(NAMES).map(([value, textContent]) => make("option", { value, textContent })));
-  platform.addEventListener("change", async () => {
-    if (!(await TW.patchConfig({ livechat_platform: platform.value }))) paint(TW.getConfig());
-  });
+  platform.addEventListener("change", () => select("livechat_platform", platform.value));
 
   const channel = make("input", { type: "text", id: "livechat_channel", autocomplete: "off", spellcheck: false, maxLength: 100, placeholder: "채널 이름이나 주소" });
-  const saveChannel = async () => {
+  let pendingChannel = 0;
+  const saveChannel = () => {
     const typed = channel.value.trim();
-    if (typed === (TW.getConfig().livechat_private_channel || "")) return;
-    const ok = await TW.patchConfig({ livechat_private_channel: typed });
-    channel.value = ok ? TW.getConfig().livechat_private_channel || "" : typed;
-    if (ok && typed && !channel.value) TW.toast("채널 이름을 알아보지 못했어요. 주소 끝의 영문 이름을 넣어 주세요.", "warn");
+    if (!pendingChannel && typed === (TW.getConfig().livechat_private_channel || "")) return;
+    pendingChannel += 1;
+    saving = saving.then(async () => {
+      const ok = await TW.patchConfig({ livechat_private_channel: typed });
+      if (pendingChannel > 1 || channel.value.trim() !== typed) return;
+      channel.value = TW.getConfig().livechat_private_channel || "";
+      if (ok && typed && !channel.value) {
+        channel.value = typed;
+        TW.toast("채널 이름을 알아보지 못했어요. 주소 끝의 영문 이름을 넣어 주세요.", "warn");
+      }
+    }).catch(() => TW.toast("채널 이름을 저장하지 못했어요.", "err")).finally(() => { pendingChannel -= 1; });
   };
   channel.addEventListener("change", saveChannel);
 
@@ -158,11 +200,11 @@
   );
 
   function paint(cfg) {
-    enabled.input.checked = Boolean(cfg.livechat_enabled);
-    onOverlay.input.checked = Boolean(cfg.livechat_on_overlay);
-    platform.value = cfg.livechat_platform || "twitch";
-    if (document.activeElement !== channel) channel.value = cfg.livechat_private_channel || "";
-    more.hidden = !cfg.livechat_enabled;
+    if (!pending.get("livechat_enabled")) enabled.input.checked = Boolean(cfg.livechat_enabled);
+    if (!pending.get("livechat_on_overlay")) onOverlay.input.checked = Boolean(cfg.livechat_on_overlay);
+    if (!pending.get("livechat_platform")) platform.value = cfg.livechat_platform || "twitch";
+    if (!pendingChannel && document.activeElement !== channel) channel.value = cfg.livechat_private_channel || "";
+    more.hidden = !enabled.input.checked;
     twitchBox.hidden = platform.value !== "twitch";
     chzzkBox.hidden = platform.value !== "chzzk";
   }

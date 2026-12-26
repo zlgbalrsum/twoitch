@@ -55,6 +55,9 @@ class _Live:
     def __init__(self, engine: Any, store: Any) -> None:
         self._engine, self._store = engine, store
         self._lock = threading.Lock()
+        self._push_lock = threading.Lock()
+        self._closed = False
+        self._captions: dict[str, tuple[float, str, str]] = {}
         self._save_lock = threading.Lock()  # 등록 값을 읽고 고쳐 쓰는 동안만. 고리에서는 잡지 않아요.
         self._digest = Digest()
         self._reader: Reader | None = None
@@ -89,6 +92,13 @@ class _Live:
         while True:
             cfg = self._store.get_config()
             with self._lock:
+                if self._closed:
+                    return
+                if not cfg.get("livechat_on_overlay") or not cfg.get("overlay_enabled"):
+                    self._remove_captions_locked()
+                if not cfg["livechat_enabled"] and self._want is not None:
+                    self._login_stop.set()
+                    self._login = {}
                 if cfg["livechat_secret_enc"] != self._enc:
                     self._enc = cfg["livechat_secret_enc"]
                     kept = _open_secrets(self._enc)
@@ -105,6 +115,7 @@ class _Live:
                     if want is None:
                         self._level, self._text = level, text
                     else:
+                        self._level, self._text = "wait", "채팅을 연결하고 있어요."
                         self._reader = Reader(self._source(want), self._tell, self._take)
                         self._reader.start()
             if self._store.get_config() == cfg:  # 그사이 설정이 또 바뀌었으면(대리 플레이를 켰다든지) 그것까지 맞춰요.
@@ -121,12 +132,17 @@ class _Live:
             self._reader.stop()
             self._reader = None
         self._digest.clear()
+        self._remove_captions_locked()
+        self._shown_at = 0.0
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._quit_locked()
             self._want = None
             self._login_stop.set()
+            self._login = {}
+            self._level, self._text = "off", ""
 
     # --- 읽는 스레드가 불러요 ---
     def _tell(self, reader: Reader, level: str, text: str) -> None:
@@ -134,39 +150,66 @@ class _Live:
             if reader is not self._reader:
                 return
             self._level, self._text = level, text
-            if level == "wait":
+            if level in ("wait", "err"):
                 self._digest.clear()  # 끊긴 동안 지워진 글을 알 수 없어요.
+                self._remove_captions_locked()
+            if level == "err":
+                self._reader = None
         self.push(force=True)
 
     def _take(self, reader: Reader, item: Item) -> None:
-        text = ""
+        cfg = self._store.get_config() if isinstance(item, Said) else {}
         with self._lock:
-            if reader is not self._reader:
+            if self._closed or reader is not self._reader:
                 return
             if isinstance(item, Said):
+                if not cfg.get("livechat_enabled") or cfg.get("pilot_enabled") or self._plan(cfg)[0] != self._want:
+                    return
                 text = self._digest.add(item)
+                if text:
+                    self._show_locked(text, item, cfg)
             elif isinstance(item, Gone):
                 self._digest.remove(item)
-        if text:
-            self._show(text)
+                self._remove_captions_locked(item)
         self.push()
 
-    def _show(self, text: str) -> None:
+    def _remove_captions_locked(self, gone: Gone | None = None) -> None:
+        if not self._captions:
+            return
+        from . import overlay
+
+        now = time.monotonic()
+        with overlay._open_lock:
+            for mid, (until, ident, user) in list(self._captions.items()):
+                if until <= now:
+                    self._captions.pop(mid)
+                    continue
+                if gone and (gone.id != ident if gone.id else bool(gone.user and gone.user != user)):
+                    continue
+                self._captions.pop(mid)
+                for q in overlay._open:
+                    with contextlib.suppress(queue.Full):
+                        q.put_nowait(("message_deleted", {"id": mid}))
+
+    def _show_locked(self, text: str, item: Said, cfg: dict[str, Any]) -> None:
         """방송 자막 화면에만 보내요. 대화 기록에는 남지 않아요."""
         from . import overlay
 
         now = time.monotonic()
         if now - self._shown_at < _OVERLAY_SEC:
             return
-        cfg = self._store.get_config()
         if not (cfg["livechat_on_overlay"] and cfg["overlay_enabled"]) or cfg.get("pilot_enabled"):
             return
         self._shown_at = now
         line = text if cfg["overlay_show_name"] else f"시청자: {text}"
+        mid = f"chat-{now}"
         with overlay._open_lock:
             for q in overlay._open:
                 with contextlib.suppress(queue.Full):
-                    q.put_nowait(("message", {"id": f"chat-{now}", "role": "assistant", "speaker": "시청자", "text": line}))
+                    q.put_nowait(("message", {"id": mid, "role": "assistant", "speaker": "시청자", "text": line,
+                                              "_overlay_room": self._engine._active_session_id}))
+                    self._captions[mid] = (now + overlay.HOLD_SEC[1], item.id, item.user)
+        self._captions = {k: v for k, v in self._captions.items() if v[0] > now}
 
     # --- 화면 ---
     def view(self) -> dict[str, Any]:
@@ -174,13 +217,14 @@ class _Live:
             return {"level": self._level, "text": self._text, "lines": self._digest.count(), **self._has, "login": dict(self._login), "back": chzzk.BACK}
 
     def push(self, force: bool = False) -> None:
-        now = time.monotonic()
-        if not force and now - self._pushed_at < _PUSH_SEC:
-            return
-        view = self.view()
-        if view != self._pushed:
-            self._pushed, self._pushed_at = view, now
-            self._engine._broadcast("livechat", view)
+        with self._push_lock:
+            now = time.monotonic()
+            if not force and now - self._pushed_at < _PUSH_SEC:
+                return
+            view = self.view()
+            if view != self._pushed:
+                self._pushed, self._pushed_at = view, now
+                self._engine._broadcast("livechat", view)
 
     # --- AI 요청 ---
     def note(self) -> str:
@@ -220,10 +264,19 @@ class _Live:
         self.apply()
 
     def login(self, platform: str) -> dict[str, str]:
+        try:
+            return self._login_start(platform)
+        except ValueError:
+            self.push(force=True)
+            raise
+
+    def _login_start(self, platform: str) -> dict[str, str]:
         stop = threading.Event()
         with self._save_lock:
             kept = self.load()
             with self._lock:
+                if self._closed:
+                    raise ValueError("채팅 읽기를 종료했어요.")
                 self._login_stop.set()
                 self._login_stop = stop
                 self._login = {}
@@ -235,13 +288,13 @@ class _Live:
                     with self._lock:
                         if stop.is_set():
                             return
-                        self._login = {"error": why} if why else {}
+                        self._login = {"platform": platform, "error": why} if why else {}
                     try:
                         self._keep_locked(self.load() | {f"{platform}_{k.removeprefix(f'{platform}_')}": v for k, v in fresh.items()})
                     except OSError:
                         with self._lock:
                             if not stop.is_set():
-                                self._login = {"error": "로그인을 저장하지 못했어요. 다시 눌러 주세요."}
+                                self._login = {"platform": platform, "error": "로그인을 저장하지 못했어요. 다시 눌러 주세요."}
                     else:
                         with self._lock:
                             stop.set()
@@ -252,7 +305,8 @@ class _Live:
                 with self._lock:
                     if stop.is_set():
                         return
-                    self._login = {"error": why} if why else {}
+                    self._login = {"platform": platform, "error": why} if why else {}
+                    stop.set()
             if saved:
                 self.apply()
             else:
