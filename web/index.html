@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>투위치</title>
   <meta id="themeColorMeta" name="theme-color"><!-- 값은 theme.css 의 방송 띠 색을 app.js 가 넣어요 -->
-  <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="/favicon.svg?theme=default">
-  <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/favicon.png?theme=default&size=256">
-  <link id="appFaviconPng48" rel="icon" type="image/png" sizes="48x48" href="/favicon.png?theme=default&size=48">
-  <link id="appFaviconIco" rel="icon" type="image/x-icon" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" href="/favicon.ico">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=air2">
+  <link rel="icon" type="image/png" sizes="256x256" href="/favicon.png?size=256&amp;v=air2">
+  <link rel="icon" type="image/png" sizes="48x48" href="/favicon.png?size=48&amp;v=air2">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=air2">
   <script>
     (function () {
       try {
@@ -29,16 +29,6 @@
         if (t === "halo_light") t = "light";
         if (t === "folklore" || t === "halo_dark") t = "default";
         if (t === "light" || t === "default") r.dataset.theme = t;
-        var activeTheme = r.dataset.theme || "default";
-        if (activeTheme !== "default") {
-          var q = encodeURIComponent(activeTheme);
-          var fs = document.getElementById("appFaviconSvg");
-          var fp = document.getElementById("appFaviconPng");
-          var fp48 = document.getElementById("appFaviconPng48");
-          if (fs) fs.setAttribute("href", "/favicon.svg?theme=" + q);
-          if (fp) fp.setAttribute("href", "/favicon.png?theme=" + q + "&size=256");
-          if (fp48) fp48.setAttribute("href", "/favicon.png?theme=" + q + "&size=48");
-        }
         if (f === "sm" || f === "md" || f === "lg" || f === "xl") r.dataset.fontSize = f;
         if (d === "compact" || d === "normal") r.dataset.density = d;
         if (im === "off" || im === "soft" || im === "rich") r.dataset.iconMotion = im;
@@ -80,27 +70,54 @@
 </head>
 <body>
   <a class="skip-link" href="#chatInput">입력창으로 건너뛰기</a>
-  <div class="app" id="app" data-sidebar="open" data-settings-tab="watch">
+  <div class="app" id="app" data-sidebar="closed" data-settings-tab="watch">
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand">
-          <svg class="brand-logo" id="brandLogo" viewBox="0 0 64 64" width="24" height="24" aria-hidden="true">
-            <path class="brand-logo-bg" d="M15.5 5.5H47A12 12 0 0 1 59 17.5V39A12 12 0 0 1 47 51H24.5L12.2 59.6Q10.2 61 11.1 58.6L14.3 50.8A12 12 0 0 1 3.5 39V17.5A12 12 0 0 1 15.5 5.5Z"></path>
-            <polygon class="brand-logo-play" points="24,16.8 42.2,28.2 24,39.8"></polygon>
-            <circle class="brand-live-ring" cx="53.2" cy="11" r="9.4"></circle>
-            <circle class="brand-live-dot" cx="53.2" cy="11" r="6"></circle>
-          </svg>
-          <h1 class="brand-title">투위치</h1>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" class="brand-logo tw-broadcast" id="brandLogo" width="32" height="32" aria-hidden="true">
+<polyline points="22 5 16 9 20 14" fill="none" stroke="var(--tw-rim, #21103d)" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="41 5 47 9 43 14" fill="none" stroke="var(--tw-rim, #21103d)" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="22 5 16 9 20 14" fill="none" stroke="var(--signal-violet, #9146ff)" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="41 5 47 9 43 14" fill="none" stroke="var(--tw-wave, #00f5ae)" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="31.5" cy="9" r="8" fill="var(--tw-rim, #21103d)"/>
+<circle cx="31.5" cy="9" r="5" fill="var(--tw-bulb, #00f5ae)"/>
+<polygon points="1 13 54 13 63 22 63 43 53 53 40 53 24 63 20 63 20 53 10 53 1 44" fill="var(--tw-rim, #21103d)"/>
+<polygon points="4 16 53 16 60 23 60 42 52 50 39 50 23 60 23 50 11 50 4 43" fill="var(--tw-trail, #00f5ae)"/>
+<polygon points="4 16 57 16 57 39 49 47 35 47 23 55 23 47 11 47 4 40" fill="var(--signal-violet, #9146ff)"/>
+<polygon points="9 21 52 21 52 37 46 43 15 43 9 37" fill="#1f143b"/>
+<polyline points="12 32 19 32 23 25 29 39" fill="none" stroke="#ffffff" stroke-width="5.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="29 39 37 24 41 32 50 32" fill="none" stroke="var(--tw-wave, #00f5ae)" stroke-width="5.2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
+          <h1 class="brand-title" aria-label="투위치"><span lang="en">TWO<span>ITCH</span></span></h1>
+          <span class="reception-trace" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" class="air-trace" viewBox="0 0 96 20" fill="none" aria-hidden="true" focusable="false">
+  <path d="M.5 17.5h95" stroke="currentColor" stroke-width="1" stroke-dasharray="1 5" opacity=".48"/>
+  <g stroke="currentColor" stroke-width="2.2" stroke-linejoin="round">
+    <path class="trace-standby" d="M1 10h15m6 0h9l4-5 6 8m14-8 5 5h8m6 0h8m4 0h9"/>
+    <path class="trace-ready" d="M1 10h30m34 0h30M44 4h-5v12h5M52 4h5v12h-5M46 10h4"/>
+    <path class="trace-watch" d="M1 10h25l5-5 6 8 9-11 8 13 6-10 5 5h30"/>
+    <path class="trace-pause" d="M1 10h37m20 0h37M45 3v13m6-13v13" stroke-width="3"/>
+    <path class="trace-hold" d="M1 10h36m22 0h36M48 3l7 7-7 7-7-7ZM48 6v5"/>
+    <path class="trace-lost" d="M1 10h35l5-6m14 12 5-6h35M52 3l-8 14"/>
+    <path class="trace-stop" d="M24 10h15m18 0h15M44 6h8v8h-8Z"/>
+  </g>
+</svg></span>
         </div>
         <div class="status-pill" id="statusPill" data-status="idle" role="status" aria-live="polite">
           <span class="status-dot" id="statusDot" data-icon="live" data-icon-size="small" aria-hidden="true"></span>
           <span class="status-text" id="statusText">대기 중</span>
-          <span class="status-target" id="statusTarget" aria-hidden="true" hidden></span>
+          <span class="status-target" id="statusTarget" hidden></span>
         </div>
         <span class="counter-badge mono" id="counterBadge" title="이번 세션 AI 전송 횟수">전송 0 / 60</span>
       </div>
+      <button type="button" id="btnScope" class="scope-route" aria-controls="panelWindow" title="외부 AI로 보낼 범위 확인">
+        <span class="source-type" data-scope="window">창만</span>
+        <span class="source-type" data-scope="screen">화면 자리 · 알림 포함</span>
+        <span class="source-type" data-scope="pending">범위 확인 중</span>
+      </button>
       <div class="topbar-right" role="toolbar" aria-label="빠른 조작">
-        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" aria-label="지금 보기" data-hotkey="capture" data-icon="watchNow" title="지금 화면을 보고 반응해요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
+        <button type="button" class="btn studio-guide" id="btnStudioGuide" title="연결과 게임 창 확인" aria-controls="sidebar"><span class="studio-action" id="studioAction">보기 준비</span></button>
+        <button type="button" class="btn studio-stop" id="btnStudioStop" title="게임 화면을 더 보내지 않아요" hidden>보기 멈춤</button>
+        <button type="button" class="btn btn-primary tb-btn tb-capture" id="btnCaptureNow" aria-label="지금 보기" data-hotkey="capture" data-icon="watchNow" title="보는 중에 지금 장면을 한 번 더 보내요 (F8)" aria-keyshortcuts="F8"><span class="btn-label">지금 보기</span></button>
         <button type="button" class="btn tb-btn btn-icon" id="btnPause" data-hotkey="pause" data-icon="pause" title="일시정지 (F9)" aria-label="일시정지" aria-keyshortcuts="F9" disabled>일시정지</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTtsToggle" data-icon="mute" aria-pressed="false" title="음성(TTS) 켜기/끄기" aria-label="음성">음성</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTtsSkip" data-icon="skip" title="다음 대사로 건너뛰기" aria-label="다음 대사" hidden>다음</button>
@@ -108,7 +125,7 @@
         <button type="button" class="btn tb-btn btn-icon" id="btnQuickShield" data-icon="safe" aria-pressed="false" title="안심 미리보기: 그대로 (클릭: 흐리게)" aria-label="미리보기 가림">가림</button>
         <button type="button" class="btn tb-btn btn-icon" id="btnTheater" data-icon="theater" aria-pressed="false" title="극장 모드 — 게임 창을 위에 올리고 아래에서 대화해요" aria-label="극장 모드">극장 모드</button>
         <span class="tb-sep" aria-hidden="true"></span>
-        <button type="button" class="btn tb-btn btn-icon" id="btnToggleSidebar" data-icon="settings" aria-expanded="true" aria-controls="sidebar" title="설정 열기/접기" aria-label="설정">설정</button>
+        <button type="button" class="btn tb-btn btn-icon" id="btnToggleSidebar" data-icon="settings" aria-expanded="false" aria-controls="sidebar" title="설정 열기/접기" aria-label="설정">설정</button>
         <button type="button" class="btn tb-btn btn-icon btn-shortcuts" id="btnShortcuts" data-icon="keyboard" title="키보드 단축키 (?)" aria-label="키보드 단축키 안내">단축키</button>
       </div>
     </header>
@@ -118,6 +135,10 @@
 
       <aside class="sidebar" id="sidebar" aria-label="설정">
         <div class="sidebar-head">
+          <div class="station-head">
+            <span class="station-label" id="stationLabel">보기</span>
+            <span class="station-code" id="stationCode" aria-hidden="true">CONTROL</span>
+          </div>
           <div class="settings-tabs" id="settingsTabs" role="tablist" aria-label="설정 갈래" aria-orientation="horizontal">
             <button type="button" class="settings-tab" role="tab" id="tabWatch" data-settings-tab="watch" data-icon="screen" aria-selected="true" aria-controls="pageWatch" tabindex="0" title="게임 창 · 대화방"><span>보기</span></button>
             <button type="button" class="settings-tab" role="tab" id="tabLink" data-settings-tab="link" data-icon="connect" aria-selected="false" aria-controls="pageLink" tabindex="-1" title="AI 연결"><span>연결</span></button>
@@ -131,44 +152,13 @@
 
         <div class="sidebar-body" id="sidebarBody">
           <section class="tab-page" id="pageWatch" role="tabpanel" aria-labelledby="tabWatch" data-tab-page="watch">
-            <div class="session-bar" id="sessionBar">
-              <div class="field-head">
-                <label class="field-label" for="sessionSelect">대화방</label>
-                <span class="hint">방마다 기록·기억이 따로예요</span>
-              </div>
-              <div class="input-row">
-                <select id="sessionSelect" class="control session-select" aria-label="대화방 선택">
-                  <option value="">기본 대화방 (0)</option>
-                </select>
-                <button type="button" class="btn btn-sm btn-icon" id="btnSessionNew" data-icon="add" title="새 대화방" aria-label="새 대화방">새 방</button>
-              </div>
-              <div class="btn-row session-actions">
-                <button type="button" class="btn btn-xs" id="btnSessionRename" data-icon="edit" disabled>이름</button>
-                <button type="button" class="btn btn-xs" id="btnDupSession" data-icon="copy" title="현재 대화방 복제" disabled>복제</button>
-                <span class="session-export">
-                  <select id="sessionExportFormat" class="control control-compact session-export-format" aria-label="내보내기 형식" title="내보내기 형식" disabled>
-                    <option value="md" selected>MD</option>
-                    <option value="txt">TXT</option>
-                    <option value="json">JSON</option>
-                  </select>
-                  <button type="button" class="btn btn-xs" id="btnExportSession" data-icon="download" title="현재 대화방 내보내기" disabled>내보내기</button>
-                </span>
-                <span class="session-delete-slot" data-confirm="삭제 확인">
-                  <button type="button" class="btn btn-danger btn-xs btn-icon session-delete-btn" id="btnSessionDelete" data-icon="delete" title="현재 대화방 삭제" disabled>삭제</button>
-                </span>
-              </div>
-              <div class="input-row session-rename-row" id="sessionRenameRow" hidden>
-                <input type="text" id="sessionRenameInput" class="control control-compact" maxlength="60" autocomplete="off" placeholder="새 대화방 이름" aria-label="새 대화방 이름">
-                <button type="button" class="btn btn-primary btn-xs" id="btnSessionRenameSave">저장</button>
-                <button type="button" class="btn btn-xs" id="btnSessionRenameCancel">취소</button>
-              </div>
-            </div>
-
           <details class="panel" id="panelWindow" open>
-            <summary class="panel-summary">게임 창 · 미리보기</summary>
+            <summary class="panel-summary">화면 설정</summary>
             <div class="panel-body">
+              <div class="source-rack" id="sourceRack">
+                <div class="source-group" id="sourceGroup">
               <div class="field">
-                <label class="field-label" for="windowSelect">대상 창</label>
+                <label class="field-label" for="windowSelect">게임 창</label>
                 <div class="input-row">
                   <select id="windowSelect" class="control"></select>
                   <button type="button" class="btn btn-sm btn-icon" id="btnRefreshWindows" data-icon="refresh" title="창 목록 새로고침" aria-label="창 목록 새로고침">새로고침</button>
@@ -190,12 +180,14 @@
               </div>
 
               <div data-slot="capture"></div>
+              <p class="rack-warning" id="sendPolicy">보기를 켜면 선택한 창의 화면을 외부 AI에 보내요.</p>
 
               <div class="btn-row">
-                <button type="button" class="btn btn-success btn-sm flex-1" id="btnStart">보기 시작</button>
-                <button type="button" class="btn btn-danger btn-sm flex-1" id="btnStop" disabled>보기 멈춤</button>
+                <button type="button" class="btn btn-success btn-sm flex-1" id="btnStart" aria-describedby="sendPolicy captureMethodHint" title="선택한 게임 창이 바뀌면 외부 AI에 화면을 보내요">보기 시작</button>
+                <button type="button" class="btn btn-danger btn-sm flex-1" id="btnStop" title="게임 화면 전송과 자동 진행을 멈춰요" disabled>보기 멈춤</button>
               </div>
-
+                </div>
+              </div>
               <label class="check-row">
                 <input type="checkbox" id="chkPreview" checked>
                 <span>미리보기 표시</span>
@@ -221,7 +213,7 @@
                   <option value="blur">흐리게</option>
                   <option value="hide">완전 가리기</option>
                 </select>
-                <p class="hint">미리보기 창에만 적용돼요. 실제 게임 창은 작게 두거나 채팅창에 시선을 두고 쓰세요.</p>
+                <p class="hint">이 창만 가려요. 게임 원본과 AI로 보내는 화면은 그대로예요.</p>
               </div>
 
               <div class="meter-wrap">
@@ -243,6 +235,39 @@
               </div>
             </div>
           </details>
+            <div class="session-bar" id="sessionBar">
+              <div class="field-head">
+                <label class="field-label" for="sessionSelect">대화방</label>
+                <span class="hint">방마다 기록·기억이 따로예요</span>
+              </div>
+              <div class="input-row">
+                <select id="sessionSelect" class="control session-select" aria-label="대화방 선택">
+                  <option value="">기본 대화방 (0)</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-icon" id="btnSessionNew" data-icon="add" title="새 대화방" aria-label="새 대화방">새 방</button>
+              </div>
+              <div class="btn-row session-actions">
+                <button type="button" class="btn btn-xs" id="btnSessionRename" data-icon="edit" title="대화방 이름 바꾸기" aria-label="대화방 이름 바꾸기" disabled>이름</button>
+                <button type="button" class="btn btn-xs" id="btnDupSession" data-icon="copy" aria-label="현재 대화방 복제" title="현재 대화방 복제" disabled>복제</button>
+                <span class="session-export">
+                  <select id="sessionExportFormat" class="control control-compact session-export-format" aria-label="내보내기 형식" title="내보내기 형식" disabled>
+                    <option value="md" selected>MD</option>
+                    <option value="txt">TXT</option>
+                    <option value="json">JSON</option>
+                  </select>
+                  <button type="button" class="btn btn-xs" id="btnExportSession" data-icon="download" title="현재 대화방 내보내기" disabled>내보내기</button>
+                </span>
+                <span class="session-delete-slot" data-confirm="삭제 확인">
+                  <button type="button" class="btn btn-danger btn-xs btn-icon session-delete-btn" id="btnSessionDelete" data-icon="delete" title="현재 대화방 삭제" disabled>삭제</button>
+                </span>
+              </div>
+              <div class="input-row session-rename-row" id="sessionRenameRow" hidden>
+                <input type="text" id="sessionRenameInput" class="control control-compact" maxlength="60" autocomplete="off" placeholder="새 대화방 이름" aria-label="새 대화방 이름">
+                <button type="button" class="btn btn-primary btn-xs" id="btnSessionRenameSave">저장</button>
+                <button type="button" class="btn btn-xs" id="btnSessionRenameCancel">취소</button>
+              </div>
+            </div>
+
           </section>
 
           <section class="tab-page" id="pageLink" role="tabpanel" aria-labelledby="tabLink" data-tab-page="link" hidden>
@@ -1410,6 +1435,32 @@
         </div>
       </aside>
 
+      <div class="line-selector">
+        <button type="button" id="btnStudioRoom" class="room-route" title="대화방 고르기" aria-controls="sessionBar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h16M4 15h16M10 4 7 20M17 4l-3 16"/></svg>
+          <span id="channelName">기본 대화방</span>
+          <svg class="route-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
+        </button>
+        <button type="button" id="btnScopeSmall" class="scope-route" aria-controls="panelWindow" title="외부 AI로 보낼 범위 확인">
+          <span class="source-type" data-scope="window">창만</span>
+          <span class="source-type" data-scope="screen">화면+알림</span>
+          <span class="source-type" data-scope="pending">확인 중</span>
+        </button>
+        <div class="view-pick" id="viewPick" role="group" aria-label="대화 모양">
+          <button type="button" data-view="bubble" aria-pressed="true" title="말풍선으로 보기" aria-label="말풍선으로 보기">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M8 10h1m3 0h1m3 0h1"/></svg>
+            <span>말풍선</span>
+          </button>
+          <button type="button" data-view="stream" aria-pressed="false" title="실황 채팅으로 보기" aria-label="실황 채팅으로 보기">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h1m4 0h11M4 12h1m4 0h8M4 19h1m4 0h11"/></svg>
+            <span>실황</span>
+          </button>
+          <button type="button" data-view="vn" aria-pressed="false" title="비주얼노벨로 보기" aria-label="비주얼노벨로 보기">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 3 5v14q5-2 9 1 4-3 9-1V5q-5-2-9 1Zm0 0v14"/></svg>
+            <span>노벨</span>
+          </button>
+        </div>
+      </div>
       <main class="chat-pane main-pane" id="mainPane">
         <section class="game-stage" id="gameStage" aria-label="극장 게임 화면 프레임" hidden>
           <div class="stage-toolbar">
@@ -1443,6 +1494,7 @@
 
         <div class="chat-area" id="chatArea">
           <div class="speaker-bar" id="speakerBar" hidden>
+            <span class="channel-name"><span class="mode-label" id="viewLabel" aria-hidden="true">CHAT</span></span>
             <span class="meta-badge" id="speakerCount">화자 0명</span>
             <div class="speaker-chips" id="speakerChips" role="group" aria-label="화자 필터"></div>
             <div class="chat-search-wrap" id="chatSearchWrap">
@@ -1467,58 +1519,195 @@
 
           <div data-slot="keyvault-stop"></div>
 
+          <div class="toast-stack" id="toastStack" role="region" aria-label="알림" aria-live="polite"></div>
+
           <div class="chat-scroll" id="chatScroll" role="log" aria-live="polite" aria-relevant="additions" tabindex="0" aria-label="대화 기록">
-            <section class="onboarding-wrap" id="emptyBanner" aria-label="시작 안내">
+            <section class="onboarding-wrap" id="emptyBanner" aria-label="같이 보기 준비">
               <div class="onboarding-card">
-                <div class="onboarding-head">
-                  <svg class="onboarding-art" viewBox="0 0 120 72" width="120" height="72" aria-hidden="true">
-                    <rect class="oa-screen" x="6" y="6" width="74" height="48" rx="7"></rect>
-                    <path class="oa-scan" d="M18 22h34M18 31h22M18 40h28"></path>
-                    <path class="oa-bubble" d="M62 30h44a8 8 0 0 1 8 8v16a8 8 0 0 1-8 8h-6l-8 7v-7H62a8 8 0 0 1-8-8V38a8 8 0 0 1 8-8Z"></path>
-                    <circle class="oa-eye" cx="76" cy="46" r="3.2"></circle>
-                    <circle class="oa-eye" cx="92" cy="46" r="3.2"></circle>
-                  </svg>
-                  <div>
-                    <h2 class="onboarding-title">같이 볼 준비를 해요</h2>
-                    <p class="onboarding-sub">세 가지만 맞추면 캐릭터가 게임 화면을 같이 보며 말을 걸어요.</p>
-                    <p class="onboarding-sub">보는 동안 고른 창의 화면이 연결한 외부 AI 로 나가요. 찍는 방식이 「화면 자리」면 그 위에 겹친 다른 창과 알림도 같이 찍히니, 보이면 안 되는 것은 치워 주세요.</p>
+                <div class="signal-monitor">
+                  <div class="signal-caption" aria-hidden="true">
+                    <span class="tower-call">TWOITCH</span>
+                    <span class="tower-scale"></span>
+                    <span id="setupLabel">STANDBY</span>
+                  </div>
+                  <div class="reception-display" aria-hidden="true">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="air-field" viewBox="-96 0 1344 576" preserveAspectRatio="xMidYMid slice" fill="none" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="tw2-night" x2="0" y2="1">
+      <stop stop-color="#0c0d27"/><stop offset=".31" stop-color="#211451"/><stop offset=".59" stop-color="#5d359b"/><stop offset=".78" stop-color="#bf68ba"/><stop offset="1" stop-color="#231642"/>
+    </linearGradient>
+    <radialGradient id="tw2-horizon" cx=".5" cy=".67" r=".57">
+      <stop stop-color="#ffa8cc"/><stop offset=".25" stop-color="#e87ad8"/><stop offset=".68" stop-color="#8738dd" stop-opacity=".2"/><stop offset="1" stop-color="#451580" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tw2-aperture" x2="0" y2="1">
+      <stop stop-color="#9878ff"/><stop offset=".38" stop-color="#a477ff"/><stop offset=".82" stop-color="#f983ce"/><stop offset="1" stop-color="#ffa884"/>
+    </linearGradient>
+    <linearGradient id="tw2-wire" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#a37aff"/><stop offset=".4" stop-color="#bf9afa"/><stop offset=".6" stop-color="#f3d7ff"/><stop offset="1" stop-color="#e0c4ff"/>
+    </linearGradient>
+    <radialGradient id="tw2-aura">
+      <stop stop-color="#a7fff2" stop-opacity=".74"/><stop offset=".24" stop-color="#83ecff" stop-opacity=".47"/><stop offset="1" stop-color="#bb94ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tw2-ocean" x2="0" y2="1">
+      <stop stop-color="#43177d"/><stop offset="1" stop-color="#121226"/>
+    </linearGradient>
+    <pattern id="tw2-grid" patternUnits="userSpaceOnUse" width="48" height="48">
+      <path d="M48 0H0V48" stroke="#ac99fe" stroke-width="2" opacity=".32"/>
+      <path d="M21 24h6m-3-3v6" stroke="#c7acff" stroke-width="1.5" opacity=".35"/>
+    </pattern>
+    <pattern id="tw2-shade" patternUnits="userSpaceOnUse" width="7" height="7">
+      <circle cx="1" cy="1" r="1.2" fill="#211450" opacity=".52"/>
+    </pattern>
+    <pattern id="tw2-raster" patternUnits="userSpaceOnUse" width="4" height="9">
+      <path d="M0 0h4v4h-4Z" fill="#211450" fill-opacity=".28"/>
+    </pattern>
+    <pattern id="tw2-blocks" patternUnits="userSpaceOnUse" width="24" height="16">
+      <path d="M0 0H24V16H0Z" fill="#251540"/><path d="M1 1h3v8H1zm6 0h3v8H7zm7 0h5v8h-5z" fill="#513776"/>
+    </pattern>
+    <g id="tw2-chroma"><rect x="0" width="21" height="17" fill="#d8c9ff"/><rect x="23" width="21" height="17" fill="#eee273"/><rect x="46" width="21" height="17" fill="#27f4bc"/><rect x="69" width="21" height="17" fill="#4dc6fa"/><rect x="92" width="21" height="17" fill="#8148ed"/><rect x="115" width="21" height="17" fill="#ee579d"/><rect x="138" width="21" height="17" fill="#44278d"/><rect x="161" width="21" height="17" fill="#191435"/><rect y="17" x="0" width="21" height="6" fill="#f7e9ff" opacity="0.125"/><rect y="17" x="23" width="21" height="6" fill="#f7e9ff" opacity="0.25"/><rect y="17" x="46" width="21" height="6" fill="#f7e9ff" opacity="0.375"/><rect y="17" x="69" width="21" height="6" fill="#f7e9ff" opacity="0.5"/><rect y="17" x="92" width="21" height="6" fill="#f7e9ff" opacity="0.625"/><rect y="17" x="115" width="21" height="6" fill="#f7e9ff" opacity="0.75"/><rect y="17" x="138" width="21" height="6" fill="#f7e9ff" opacity="0.875"/><rect y="17" x="161" width="21" height="6" fill="#f7e9ff" opacity="1"/></g>
+    <path id="tw2-scale" d="M12 0v4M24 0v4M36 0v4M48 0v8M60 0v4M72 0v4M84 0v4M96 0v15M108 0v4M120 0v4M132 0v4M144 0v8M156 0v4M168 0v4M180 0v4M192 0v15M204 0v4M216 0v4M228 0v4M240 0v8M252 0v4M264 0v4M276 0v4M288 0v15M300 0v4M312 0v4M324 0v4M336 0v8M348 0v4M360 0v4M372 0v4M384 0v15M396 0v4M408 0v4M420 0v4M432 0v8M444 0v4M456 0v4M468 0v4M480 0v15M492 0v4M504 0v4M516 0v4M528 0v8M540 0v4M552 0v4M564 0v4M576 0v15M588 0v4M600 0v4M612 0v4M624 0v8M636 0v4M648 0v4M660 0v4M672 0v15M684 0v4M696 0v4M708 0v4M720 0v8M732 0v4M744 0v4M756 0v4M768 0v15M780 0v4M792 0v4M804 0v4M816 0v8M828 0v4M840 0v4M852 0v4M864 0v15M876 0v4M888 0v4M900 0v4M912 0v8M924 0v4M936 0v4M948 0v4M960 0v15M972 0v4M984 0v4M996 0v4M1008 0v8M1020 0v4M1032 0v4M1044 0v4M1056 0v15M1068 0v4M1080 0v4M1092 0v4M1104 0v8M1116 0v4M1128 0v4M1140 0v4" stroke="#bbadfa" stroke-width="2"/>
+    <g id="tw2-mast">
+      <path d="M-54 7V2L-5-209H5L54 2V7H28L0-133L-28 7Z" fill="#1a1237"/>
+      <path d="M-48 4-4-206M48 4 4-206M-42-14H42M-36-51H36M-29-83H29M-19-119H19" stroke="#9f8df3" stroke-width="2"/>
+      <path d="M-41-15 35-50-29-83 19-119-12-155M41-15-35-50 29-83-19-119 12-155" stroke="#191239" stroke-width="6"/>
+      <path d="M-41-15 35-50-29-83 19-119-12-155M41-15-35-50 29-83-19-119 12-155" stroke="#bfafff" stroke-width="1.8"/>
+      <path d="M-44-20v-7h88v7zm15-65v-6h58v6zm9-33v-7h40v7z" fill="#130f31"/>
+      <path d="M-37-177v-14h74v14l-15 19h-44Z" fill="#17112d"/>
+      <path d="M-36-185h72v6h-72Z" fill="#8565db"/>
+      <path d="M-32-185H2" stroke="#e3d0ff" stroke-width="4"/>
+      <path d="M4-185H34" stroke="currentColor" stroke-width="4"/>
+      <path d="M-14-190v-13h28v13M-8-203v-35H8v35M-4-238v-36H4v36" fill="#191239"/>
+      <path d="M-14-219h28m-28 8h28m-22-26H8" stroke="#191239" stroke-width="5"/>
+      <path d="M-6-247H6M-4-262h8M-42-29h23M10-29h34" stroke="#ffb9e7" stroke-width="3"/>
+      <path d="M-48 2-41-12M-33-50H-17M18-85H27" stroke="#ae72fa" stroke-width="4"/>
+      <path d="M46 2 42-15M17-50H34M-25-85H-17" stroke="currentColor" stroke-width="4"/>
+    </g>
+    <g id="tw2-marker" stroke-linecap="square">
+      <path d="M-21-26H-32V-9M32-9V-26H21M-32 9V26H-21M21 26H32V9" stroke="#e3daff" stroke-width="3"/>
+      <path d="M-11 0h22m-11-11v22" stroke="currentColor" stroke-width="4"/>
+    </g>
+    <g id="tw2-scope">
+      <circle r="226" fill="none" stroke="#bfaaff" stroke-width="2"/>
+      <path d="M23 -221L23 -216M46 -217L45 -212M69 -211L67 -206M90 -203L88 -198M130 -180L128 -176M149 -165L145 -161M165 -149L161 -145M180 -130L176 -128M203 -90L198 -88M211 -69L206 -67M217 -46L212 -45M221 -23L216 -23M221 23L216 23M217 46L212 45M211 69L206 67M203 90L198 88M180 130L176 128M165 149L161 145M149 165L145 161M130 180L128 176M90 203L88 198M69 211L67 206M46 217L45 212M23 221L23 216M-23 221L-23 216M-46 217L-45 212M-69 211L-67 206M-90 203L-88 198M-130 180L-128 176M-149 165L-145 161M-165 149L-161 145M-180 130L-176 128M-203 90L-198 88M-211 69L-206 67M-217 46L-212 45M-221 23L-216 23M-221 -23L-216 -23M-217 -46L-212 -45M-211 -69L-206 -67M-203 -90L-198 -88M-180 -130L-176 -128M-165 -149L-161 -145M-149 -165L-145 -161M-130 -180L-128 -176M-90 -203L-88 -198M-69 -211L-67 -206M-46 -217L-45 -212M-23 -221L-23 -216" stroke="#cbc1ff" stroke-width="2"/>
+      <path d="M0 -224L0 -205M112 -194L102 -178M194 -112L178 -103M224 0L205 0M194 112L178 102M112 194L102 178M0 224L0 205M-112 194L-102 178M-194 112L-178 103M-224 0L-205 0M-194 -112L-178 -103M-112 -194L-102 -178" stroke="#e3dcff" stroke-width="4"/>
+      <circle r="188" fill="#18103e" stroke="#c3abff" stroke-width="2"/>
+      <circle r="176" fill="url(#tw2-aperture)"/>
+      <circle r="176" fill="url(#tw2-raster)"/>
+      <path d="M-162-86H162M-148 100H148M-188 1h376" stroke="#ddd5fa" stroke-width="1.6" stroke-dasharray="8 8" opacity=".63"/>
+    </g>
+    <g id="tw2-image">
+      <rect width="1152" height="576" fill="url(#tw2-night)"/>
+      <g opacity=".13"><path d="M0 0h96v576h-96Z" fill="#a881ff"/><path d="M96 0h96v576h-96Z" fill="#9876fe"/><path d="M192 0h96v576h-96Z" fill="#8357f7"/><path d="M288 0h96v576h-96Z" fill="#533ee0"/><path d="M384 0h96v576h-96Z" fill="#2c5fd9"/><path d="M480 0h96v576h-96Z" fill="#0d83b9"/><path d="M576 0h96v576h-96Z" fill="#12cda4"/><path d="M672 0h96v576h-96Z" fill="#51edc0"/><path d="M768 0h96v576h-96Z" fill="#df9b5a"/><path d="M864 0h96v576h-96Z" fill="#e079ad"/><path d="M960 0h96v576h-96Z" fill="#8f56b6"/><path d="M1056 0h96v576h-96Z" fill="#7953cb"/></g>
+      <rect width="1152" height="576" fill="url(#tw2-grid)"/>
+      <rect width="1152" height="576" fill="url(#tw2-horizon)"/>
+      <path d="M464 55h3M1013 117h3M1054 261h2M185 286h1M384 284h1M701 277h2M485 157h2M83 164h3M568 98h1M791 30h2M471 85h3M288 79h3M353 199h2M953 325h3M905 64h1M1131 99h1M453 322h1M604 27h1M1002 122h2M237 285h1M125 291h3M950 298h2M1037 153h2M1099 265h1M702 203h1M358 181h1M908 295h3M1074 263h2M796 93h2M272 225h3M535 82h3M925 6h2M998 162h2M1113 25h1M500 310h3M1103 242h3M487 96h3M180 70h3M468 73h1M958 136h1M525 63h2M393 228h1M103 328h3M64 73h2M101 84h1M976 134h1M609 31h3M1143 4h3M447 204h1M241 243h2M680 325h2M516 52h1M801 307h1" stroke="#eacfff" stroke-width="2"/>
+      <use href="#tw2-scope" x="576" y="274"/>
+      <g fill="#673096" color="#452578"><path d="M-8 590H-8V362h12H4V324h15H19V362h13H32V338h19H51V334h14H65V377h22H87V331h21H108V374h15H123V336h16H139V378h16H155V387h19H174V379h15H189V334h19H208V364h23H231V358h17H248V373h23H271V365h13H284V386h17H301V318h13H314V365h15H329V310h20H349V383h20H369V359h17H386V333h23H409V345h22H431V311h22H453V356h21H474V380h22H496V373h16H512V354h21H533V327h16H549V351h13H562V385h17H579V376h15H594V357h15H609V382h12H621V351h17H638V380h14H652V366h22H674V350h14H688V364h17H705V364h12H717V310h20H737V316h16H753V322h17H770V373h12H782V328h23H805V351h20H825V315h16H841V359h13H854V319h18H872V377h15H887V359h20H907V389h17H924V346h23H947V327h22H969V355h14H983V375h19H1002V331h14H1016V389h16H1032V367h14H1046V387h23H1069V320h16H1085V345h23H1108V363h18H1126V316h21H1147V376h20V590ZM35 338v-12h4v12ZM90 331v-5h8v5ZM158 387v-11h9v11ZM192 334v-10h9v10ZM211 364v-12h5v12ZM251 373v-9h4v9ZM287 386v-7h6v7ZM332 310v-6h5v6ZM352 383v-6h11v6ZM372 359v-7h7v7ZM389 333v-11h8v11ZM412 345v-9h10v9ZM434 311v-9h6v9ZM456 356v-13h7v13ZM515 354v-13h6v13ZM624 351v-6h5v6ZM655 366v-7h12v7ZM691 364v-11h6v11ZM720 310v-14h9v14ZM756 322v-6h7v6ZM785 328v-5h9v5ZM808 351v-11h5v11ZM890 359v-14h4v14ZM910 389v-6h6v6ZM927 346v-5h12v5ZM950 327v-8h11v8ZM986 375v-10h7v10ZM1049 387v-9h7v9ZM1088 345v-11h14v11ZM1111 363v-13h8v13ZM1150 376v-10h9v10Z"/><path d="M198 324v-24m-6 8h12m-9 4h8M252 364v-24m-6 8h12m-9 4h8M419 336v-24m-6 8h12m-9 4h8M460 343v-24m-6 8h12m-9 4h8M518 341v-24m-6 8h12m-9 4h8M626 345v-24m-6 8h12m-9 4h8M694 353v-24m-6 8h12m-9 4h8M791 323v-24m-6 8h12m-9 4h8M891 345v-24m-6 8h12m-9 4h8M936 341v-24m-6 8h12m-9 4h8M1099 334v-24m-6 8h12m-9 4h8M1156 366v-24m-6 8h12m-9 4h8" stroke="currentColor" stroke-width="2"/></g>
+      <g fill="url(#tw2-blocks)" color="#846ccb"><path d="M-8 590H-8V348h23H15V337h21H36V346h30H66V333h29H95V409h26H121V401h33H154V313h31H185V379h22H207V375h33H240V316h18H258V350h28H286V357h25H311V343h25H336V310h23H359V308h31H390V367h23H413V388h31H444V357h26H470V344h24H494V328h33H527V356h30H557V314h21H578V330h29H607V330h25H632V366h31H663V390h31H694V372h23H717V391h18H735V361h20H755V317h29H784V339h19H803V306h19H822V356h18H840V360h17H857V304h29H886V362h23H909V382h25H934V349h21H955V400h30H985V383h31H1016V319h22H1038V382h18H1056V310h19H1075V398h30H1105V326h25H1130V321h20H1150V357h27V590ZM18 337v-14h9v14ZM39 346v-9h4v9ZM98 409v-11h6v11ZM124 401v-14h5v14ZM157 313v-13h14v13ZM188 379v-8h4v8ZM210 375v-13h16v13ZM261 350v-14h16v14ZM314 343v-14h10v14ZM339 310v-13h9v13ZM362 308v-13h10v13ZM393 367v-7h9v7ZM416 388v-9h13v9ZM447 357v-6h8v6ZM497 328v-9h6v9ZM530 356v-12h11v12ZM560 314v-13h11v13ZM581 330v-14h4v14ZM610 330v-6h5v6ZM635 366v-11h22v11ZM666 390v-12h21v12ZM697 372v-9h7v9ZM720 391v-5h7v5ZM787 339v-12h4v12ZM806 306v-12h6v12ZM825 356v-8h6v8ZM843 360v-14h4v14ZM860 304v-11h7v11ZM889 362v-5h10v5ZM912 382v-7h9v7ZM937 349v-14h10v14ZM988 383v-7h19v7ZM1041 382v-6h5v6ZM1059 310v-11h5v11ZM1108 326v-10h14v10ZM1133 321v-14h8v14ZM1153 357v-10h18v10Z"/><path d="M345 297v-24m-6 8h12m-9 4h8M452 351v-24m-6 8h12m-9 4h8M788 327v-24m-6 8h12m-9 4h8M809 294v-24m-6 8h12m-9 4h8M828 348v-24m-6 8h12m-9 4h8M864 293v-24m-6 8h12m-9 4h8M896 357v-24m-6 8h12m-9 4h8M1004 376v-24m-6 8h12m-9 4h8M1119 316v-24m-6 8h12m-9 4h8M1168 347v-24m-6 8h12m-9 4h8" stroke="currentColor" stroke-width="2"/><path d="M-3 360h6M23 356h7M27 356h5M53 368h6M40 379h5M41 355h2M82 354h7M85 349h2M72 348h6M113 418h3M111 436h8M106 418h2M143 412h5M130 413h8M159 331h6M167 323h7M188 391h7M188 395h6M195 404h8M221 399h8M215 406h4M216 396h2M247 336h2M247 334h6M266 361h8M264 380h7M270 383h3M292 366h4M289 372h7M321 352h4M322 364h5M320 357h7M344 334h8M351 323h3M378 333h2M363 325h3M367 335h7M399 390h3M403 377h8M424 406h2M425 399h3M419 421h2M447 374h8M448 369h6M484 360h2M480 378h3M476 364h2M519 360h8M530 367h7M536 384h8M540 382h6M561 323h7M563 332h4M598 356h3M593 352h7M613 342h8M615 352h7M617 361h3M653 393h8M641 383h8M681 416h4M673 404h5M678 420h6M705 381h8M702 391h2M709 381h7M722 400h7M738 390h3M740 379h3M759 331h6M762 350h2M792 356h4M807 339h5M810 318h4M806 327h8M826 378h2M825 381h5M831 385h6M844 389h5M845 383h4M869 333h6M866 320h7M861 320h4M894 374h2M919 397h5M939 383h4M945 364h7M938 373h3M966 419h3M989 405h2M1020 331h5M1042 413h5M1041 402h3M1047 391h6M1062 321h4M1061 335h6M1062 344h5M1078 417h7M1111 336h5M1112 352h8M1138 355h2M1138 334h6M1137 331h2M1166 372h6M1162 376h8" stroke="currentColor" stroke-width="3" fill="none" opacity=".42"/></g>
+      <g fill="none" stroke="#51ebd5" opacity=".78" stroke-width="3">
+        <path d="M72 399h12m7 0h8m0-14h7m38 -32h7m18 35h4m8-18h3M226 384h5m13 0h7m18-28h6m20 6h4M339 409h14m6-10h5m8-13h7m14 6h6m29-14h7m15 13h6m-83-15h6"/>
+        <path d="M685 375h9m8-14h10m5 0h4m17 10h14m24-9h6m5 14h5m0 14h5m12 9h6M840 384h7m4 0h5m35-16h5m27 0h5m15 9h7m32 25h4m35-30h6m9 15h7m28-8h8"/>
+      </g>
+      <path d="M0 422H1152V576H0Z" fill="url(#tw2-ocean)"/>
+      <path d="M0 422H1152M0 432H1152" stroke="#a754dc" stroke-width="4"/>
+      <path d="M559 460h29M492 498h10M679 491h36M390 477h29M340 476h18M200 471h8M606 481h48M105 478h42M120 476h10M970 488h9M771 479h13M582 491h6M536 496h26M797 485h8M330 450h36M501 481h32M341 486h20M186 486h28M820 489h56M123 496h40M922 476h13M88 460h33M34 479h5M472 495h12M405 461h27M286 497h23M190 449h28M894 466h33M1057 496h9M50 490h45M1039 448h26M318 469h36M226 489h43M897 448h33M371 483h22M1055 466h32M286 474h29M379 454h26M10 478h52" stroke="#8c64e9" stroke-width="2"/>
+      <path d="M679 438h64m-32 9h8m85 4h33m24-9h16m-37 15h37m-116 11h29m97-12h23" stroke="#4ce2d070" stroke-width="2.5"/>
+      <path d="M576 481l-10 10M516 425l-7 7M570 397l-10 10M657 453l-12 12M489 404l-9 9M477 491l-6 6M401 437l-3 3M588 416l-10 10M564 478l-10 10M561 417l-10 10M517 416l-3 3M669 435l-7 7M648 409l-7 7M545 384l-7 7M478 401l-8 8" stroke="#ba9df677" stroke-width="3"/>
+      <g fill="#130f2c" color="#815de1"><path d="M-8 590H-8V472h43H35V463h36H71V499h33H104V482h32H136V496h31H167V530h45H212V490h42H254V508h29H283V483h27H310V529h45H355V493h35H390V457h45H435V524h41H476V452h38H514V449h28H542V500h31H573V520h29H602V522h25H627V477h26H653V459h25H678V485h44H722V465h30H752V506h36H788V534h41H829V501h30H859V514h30H889V502h41H930V467h41H971V469h30H1001V457h35H1036V525h37H1073V479h44H1117V501h29H1146V521h45V590ZM-5 472v-10h33v10ZM38 463v-7h19v7ZM74 499v-7h4v7ZM107 482v-12h20v12ZM170 530v-9h9v9ZM215 490v-7h28v7ZM257 508v-7h6v7ZM286 483v-6h17v6ZM358 493v-12h20v12ZM393 457v-11h34v11ZM438 524v-6h20v6ZM479 452v-11h14v11ZM517 449v-6h4v6ZM545 500v-13h10v13ZM605 522v-7h6v7ZM630 477v-6h11v6ZM656 459v-6h7v6ZM681 485v-6h8v6ZM755 506v-8h25v8ZM791 534v-10h28v10ZM832 501v-11h10v11ZM862 514v-11h21v11ZM933 467v-8h10v8ZM974 469v-7h6v7ZM1004 457v-10h15v10ZM1039 525v-13h27v13ZM1120 501v-14h17v14ZM1149 521v-7h29v7Z"/><path d="M176 521v-24m-6 8h12m-9 4h8M260 501v-24m-6 8h12m-9 4h8M552 487v-24m-6 8h12m-9 4h8M638 471v-24m-6 8h12m-9 4h8M660 453v-24m-6 8h12m-9 4h8M777 498v-24m-6 8h12m-9 4h8M839 490v-24m-6 8h12m-9 4h8M880 503v-24m-6 8h12m-9 4h8M1063 512v-24m-6 8h12m-9 4h8M1175 514v-24m-6 8h12m-9 4h8" stroke="currentColor" stroke-width="2"/><path d="M-2 492h6M-2 500h7M60 492h2M41 489h2M58 486h7M88 521h6M85 529h3M86 519h6M122 513h8M126 515h4M141 507h4M188 539h6M222 511h7M239 511h2M260 539h4M271 531h2M291 503h6M343 553h5M318 549h5M400 477h5M455 539h5M439 539h4M480 482h8M483 481h4M481 466h4M529 461h5M521 471h2M551 514h8M549 528h3M564 525h7M577 547h8M593 545h3M609 539h3M606 536h2M735 476h6M779 517h4M773 531h5M757 521h2M807 549h2M836 515h3M843 530h6M879 535h5M866 531h2M917 519h8M896 513h7M905 523h8M933 499h6M947 492h6M960 481h4M991 489h5M974 500h7M1028 477h3M1016 483h6M1007 470h5M1063 556h6M1060 545h3M1060 544h3M1108 497h8M1096 493h6M1078 497h5M1130 517h5M1129 512h3M1122 521h7M1179 531h4M1167 547h4" stroke="currentColor" stroke-width="3" fill="none" opacity=".42"/></g>
+      <path d="M0 441 128 449 226 470 401 469 505 420H666L770 461 922 503 1152 428V576H0Z" fill="#100e29"/>
+      <path d="M0 455 158 467 261 489 409 478 511 430H601" stroke="#693bd1" stroke-width="4"/>
+      <path d="m744 459 170 59 238-76" stroke="#127b7a" stroke-width="4"/>
+      <path d="M0 575H1152V490H0Z" fill="url(#tw2-shade)"/>
+      <path d="M160 576 440 441M272 576 473 441M383 576 505 441M500 576 551 441M645 576 601 441M777 576 642 441M912 576 681 441M1033 576 724 441M0 551H1152M232 508H908M430 472H723M502 449H654" stroke="#6d4fbc" stroke-opacity=".45" stroke-width="2"/>
+      <use href="#tw2-mast" x="576" y="416"/>
+      <path d="M493 423H659L684 435H467Z" fill="#100e29"/>
+      <path d="M1152 50H969L940 79H771M0 50H183L212 79H381" stroke="#d8c0ff" stroke-opacity=".47" stroke-width="2"/>
+      <use href="#tw2-scale" y="38"/>
+      <use href="#tw2-scale" transform="translate(0 536) scale(1 -1)"/>
+      <use href="#tw2-chroma" x="107" y="92"/>
+      <use href="#tw2-chroma" x="860" y="92"/>
+      <path d="M144 164H293M879 164h120" stroke="#b7aafa" stroke-width="3" stroke-dasharray="1 5"/>
+      <g color="#b79bfb"><use href="#tw2-marker" x="123" y="228"/></g>
+      <g color="#74f3d4"><use href="#tw2-marker" x="1029" y="228"/></g>
+    </g>
+    <g id="tw2-expanded">
+      <use href="#tw2-image" transform="scale(-1 1)"/><use href="#tw2-image" transform="translate(2304 0) scale(-1 1)"/>
+      <use href="#tw2-image"/>
+    </g>
+    <clipPath id="tw2-tear"><path d="M-96 166H1248V190H-96Zm0 27H1248V202H-96Zm0 27H1248V229H-96ZM-96 359H1248V380H-96Z"/></clipPath>
+    <path id="tw2-left" d="M-96 229H84M161 229H231L248 211 266 251 284 189 307 277 328 225 342 229H412L428 192 448 263 469 215 481 229H491"/>
+    <path id="tw2-right" d="M661 229H716L733 217 748 270 766 204 785 238 802 229H849L868 177 891 282 911 205 927 229H991M1067 229H1248"/>
+  </defs>
+  <use href="#tw2-expanded" class="air-land"/>
+  <g class="air-edge" stroke-width="6" stroke-linejoin="round">
+    <g stroke="#100a2f" stroke-width="12" opacity=".84"><use href="#tw2-left"/><use href="#tw2-right"/></g>
+    <use href="#tw2-left" stroke="url(#tw2-wire)"/><use href="#tw2-right" stroke="currentColor"/>
+  </g>
+  <g class="air-guides" stroke="#e9dcff" stroke-width="2.5" stroke-dasharray="7 9">
+    <path d="M491 229H538M614 229H661"/>
+  </g>
+  <path class="air-join" d="M491 229H537M615 229H661" stroke="currentColor" stroke-width="6"/>
+  <path class="air-pause-rail" d="M162 223H450M162 235H450M702 223H991M702 235H991" stroke="currentColor" stroke-width="4"/>
+  <path class="air-stop-rail" d="M370 229H483M669 229H782" stroke="currentColor" stroke-width="4"/>
+  <path class="air-break-rail" d="M167 229H283L300 206M334 249L351 229H453M700 229H802L819 206M853 249L870 229H987" stroke="currentColor" stroke-width="6"/>
+  <g class="air-beacon">
+    <path id="tw2-rings" d="M541 115Q512 142 541 170M611 115Q640 142 611 170M514 97Q470 142 514 184M638 97Q682 142 638 184" stroke="#15112b" stroke-width="16" stroke-linecap="round"/>
+    <path d="M541 115Q512 142 541 170M611 115Q640 142 611 170M514 97Q470 142 514 184M638 97Q682 142 638 184" stroke="currentColor" stroke-width="8" stroke-linecap="round"/>
+    <circle cx="576" cy="143" r="52" fill="url(#tw2-aura)"/>
+    <circle cx="576" cy="143" r="25" fill="#18112e"/>
+    <circle cx="576" cy="143" r="15" fill="currentColor"/>
+  </g>
+  <g class="air-emblem" transform="translate(576 229)">
+    <path fill="#141030" stroke="#15102a" stroke-width="7" d="M-43-28H43V21L32 32H8L-12 44V32H-32L-43 21Z"/>
+    <path d="M-42-25H42V21L33 30H5L-10 39V30H-32L-42 20Z" stroke="currentColor" stroke-width="4"/>
+    <g class="air-wave" stroke-width="6" stroke-linecap="square" stroke-linejoin="round">
+      <path d="M-30 1H-20L-12-9-1 14" stroke="#fff"/><path d="M-1 14 12-13 19 1H30" stroke="currentColor"/>
+    </g>
+    <path class="air-ready" stroke="currentColor" stroke-width="6" d="M-9-12h-11v25h11M9-12h11v25H9M-4 1h8"/>
+    <path class="air-warning" d="M0-17L19 1 0 19-19 1Z" stroke="currentColor" stroke-width="5"/>
+    <path class="air-warning" d="M0-7V3M0 6V9" stroke="currentColor" stroke-width="5"/>
+    <path class="air-hold" stroke="currentColor" stroke-width="12" d="M-12-13v28M12-13v28"/>
+    <path class="air-break" d="M-19 1H-10L-4-10M19 1H10L4 12" stroke="currentColor" stroke-width="7"/>
+    <path class="air-stop" d="M-13-11H13V15H-13Z" fill="currentColor"/>
+  </g>
+  <g class="air-tear" clip-path="url(#tw2-tear)"><use href="#tw2-expanded" class="air-offset"/></g>
+</svg>
+                  </div>
+                  <div class="monitor-base">
+                    <div class="head-meter" aria-hidden="true"></div>
+                    <span class="split-guide">게임 옆에 두기 <kbd>Win</kbd> + <kbd>←</kbd> / <kbd>→</kbd></span>
+                    <span class="stereo-slot" aria-hidden="true"></span>
                   </div>
                 </div>
-                <ol class="onboarding-steps" id="onboardingSteps">
-                  <li>
-                    <button type="button" class="onboarding-step" data-onboard-step="api" data-onboard-tab="link">
-                      <span class="step-num mono" aria-hidden="true">1</span>
-                      <span class="step-body">
-                        <strong>AI 연결</strong>
-                        <span>공급자를 고르고 키를 저장해요.</span>
-                      </span>
-                      <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
-                    </button>
-                  </li>
-                  <li>
-                    <button type="button" class="onboarding-step" data-onboard-step="window" data-onboard-tab="watch">
-                      <span class="step-num mono" aria-hidden="true">2</span>
-                      <span class="step-body">
-                        <strong>게임 창 고르기</strong>
-                        <span>같이 볼 창과 캐릭터 카드(선택)를 골라요.</span>
-                      </span>
-                      <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
-                    </button>
-                  </li>
-                  <li>
-                    <button type="button" class="onboarding-step" data-onboard-step="run" data-onboard-tab="watch">
-                      <span class="step-num mono" aria-hidden="true">3</span>
-                      <span class="step-body">
-                        <strong>보기 시작</strong>
-                        <span>화면이 바뀌면 반응하고, 언제든 말을 걸 수 있어요.</span>
-                      </span>
-                      <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
-                    </button>
-                  </li>
-                </ol>
-                <div class="onboarding-foot">
-                  <p class="hint">게임 옆에 두려면 <kbd>Win</kbd>+<kbd>←</kbd>/<kbd>→</kbd>, 위아래로 보려면 극장 모드를 써요.</p>
-                  <button type="button" class="btn btn-primary btn-sm" id="btnOpenOnboardingSettings">다음 단계 열기</button>
+                <div class="tuning">
+                  <h2 class="onboarding-title" id="setupTitle">함께 볼 준비</h2>
+                  <p class="onboarding-sub" id="setupHelp">게임 화면을 함께 볼 AI를 연결해요.</p>
+                  <ol class="onboarding-steps" id="onboardingSteps">
+                    <li>
+                      <button type="button" class="onboarding-step" data-onboard-step="api" data-onboard-tab="link">
+                        <span class="step-num" aria-hidden="true">01</span>
+                        <span class="step-body"><strong>AI 연결</strong><span id="tuneLinkDetail">공급자를 고르고 연결 설정을 저장해요.</span></span>
+                        <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
+                      </button>
+                    </li>
+                    <li>
+                      <button type="button" class="onboarding-step" data-onboard-step="window" data-onboard-tab="watch">
+                        <span class="step-num" aria-hidden="true">02</span>
+                        <span class="step-body"><strong>게임 창 고르기</strong><span id="tuneWindowDetail">대상 창과 전송 범위를 확인해요.</span></span>
+                        <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
+                      </button>
+                    </li>
+                    <li>
+                      <button type="button" class="onboarding-step" data-onboard-step="run" data-onboard-tab="watch">
+                        <span class="step-num" aria-hidden="true">03</span>
+                        <span class="step-body"><strong>보기 시작</strong><span id="tuneStartDetail">보기 설정에서 시작해요.</span></span>
+                        <span class="step-state" data-icon="play" data-icon-size="tiny" aria-hidden="true"></span>
+                      </button>
+                    </li>
+                  </ol>
+                  <div id="setupSource"></div>
+                  <p class="onboarding-note" id="introPolicy">보기를 켜면 선택한 창의 화면을 외부 AI에 보내요.</p>
+                  <button type="button" class="btn btn-primary" id="btnOpenOnboardingSettings" hidden>말 걸어 보기</button>
                 </div>
               </div>
             </section>
@@ -1563,12 +1752,12 @@
                 <textarea id="chatInput" class="composer-input" rows="1" placeholder="지금 장면에 대해 말을 걸어 보세요" aria-label="메시지 입력"></textarea>
                 <div class="composer-bar">
                   <div class="composer-tools">
-                    <label class="chip-toggle" title="보낼 때 지금 게임 화면도 같이 보여 줘요">
-                      <input type="checkbox" id="chkAttachScreen" checked>
-                      <span class="chip-toggle-face" data-icon="picture">화면 첨부</span>
+                    <label class="chip-toggle" id="screenChip" title="보기를 켠 상태에서만 게임 화면을 함께 보내요">
+                      <input type="checkbox" id="chkAttachScreen" aria-label="보는 동안 화면 첨부" checked>
+                      <span class="chip-toggle-face" data-icon="picture"><span id="screenLabel">화면 첨부</span></span>
                     </label>
                     <label class="chip-toggle" id="flexOnceWrap" title="이번 답만 바꿔요">
-                      <input type="checkbox" id="chkFlexOnce">
+                      <input type="checkbox" id="chkFlexOnce" aria-label="이번 답만 천천히 반값">
                       <span class="chip-toggle-face" data-icon="slow">천천히 반값</span>
                     </label>
                     <button type="button" class="btn btn-icon" id="btnQuickChips" data-icon="quick" aria-expanded="false" aria-controls="chatQuickChips" title="빠른 한마디 열기/닫기">빠른 말</button>
@@ -1631,7 +1820,6 @@
     </div>
   </div>
   <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
-  <div class="toast-stack" id="toastStack" role="region" aria-label="알림" aria-live="polite"></div>
   <script src="./shared-info.js" defer></script>
   <script src="./brand.js" defer></script>
   <script src="./icons.js" defer></script>

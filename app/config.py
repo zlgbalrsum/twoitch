@@ -2015,6 +2015,8 @@ class ConfigStore:
         """
         with self._lock:
             in_use = self._in_use_locked()
+            chat_slot = _PROVIDER_SLOTS[self._config["provider"]]
+            chat_ready = False
             slots: dict[str, Any] = {}
             for slot in _OWN_FIELDS:
                 got = self._decide_locked(slot)
@@ -2022,6 +2024,9 @@ class ConfigStore:
                 if key and key["refused"] and self._vault is not None:  # 남은 키가 모두 거절됐어요. 보내 볼 수는 있지만 화면에는 멈춘 것으로 보여요.
                     got = self._decide_locked(slot, tried=self._vault.refused_ids(key["value"]))
                 stop = self._stop_of(got)
+                if slot == chat_slot:
+                    # 첫 화면은 지금 쓸 연결만 봐요. 다른 회사의 프로필이나 음성용 키는 세지 않아요.
+                    chat_ready = self._chat_ready_locked(slot, got) and not (key and key["refused"])
                 keys = [] if self._vault is None else self._vault.offers(self._ask_locked(slot, self._config, [], True)[2])
                 if key is None and not keys and stop is None:
                     continue
@@ -2039,6 +2044,7 @@ class ConfigStore:
                 }
             return {
                 "state": "none" if self._vault is None else self._vault.state,
+                "chat_ready": chat_ready,
                 "slots": slots,
                 "own": list(self._config["key_vault_own"]),
                 "pick": _copy_plain(self._config["key_vault_pick"]),
@@ -2203,6 +2209,11 @@ class ConfigStore:
             enc = self._secrets_enc.get("openai_api_key_enc", "")
             return self._unprotect_cached_locked(enc) if enc and self._tts_reuse_ok_locked(cfg) else ""
 
+    def _chat_ready_locked(self, slot: str, got: dict[str, Any]) -> bool:
+        if got.get("stop"):
+            return False
+        return got["key"] is not None or (slot == "openai" and self._keyless_locked(slot, self._config))
+
     def has_credentials(self, provider: str | None = None) -> bool:
         """해당 공급자를 호출할 수 있는 자격 증명이 저장되어 있는지 확인합니다."""
         with self._lock:
@@ -2211,9 +2222,7 @@ class ConfigStore:
             got = self._decide_locked(slot, waited=False)
             if got.get("wait"):
                 return True  # 기다리면 올 수도 있는 키는 보내기 바로 전에 기다려 봐요(wait_for_key).
-            if got.get("stop"):
-                return False
-            return got["key"] is not None or (slot == "openai" and is_local_url(self._config.get("openai_base_url")))
+            return self._chat_ready_locked(slot, got)
 
     def get_all_secrets(self) -> list[str]:
         """로그 마스킹용으로 현재 등록된 시크릿 목록을 반환합니다."""

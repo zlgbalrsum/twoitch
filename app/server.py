@@ -869,7 +869,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(parsed_url.query)
                 q_theme = (qs.get("theme") or [None])[0]
                 has_q_theme = q_theme is not None and bool(str(q_theme).strip())
-                raw_theme = q_theme if has_q_theme else self.server.config_store.get_config().get("theme")
+                # 윈도우와 브라우저가 주소만으로 찾는 아이콘은 옛 설정에 관계없이 바로가기와 같아요.
+                raw_theme = q_theme if has_q_theme else "default"
                 norm_theme = _normalize_theme_key(raw_theme)
                 if path == "/favicon.svg":
                     data = _get_favicon_bytes("svg", norm_theme)
@@ -1619,7 +1620,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 caption_hex=str(pal["caption"]),
                 text_hex=str(pal["text"]),
                 border_hex=str(pal.get("border") or ""),
-                icon_provider=lambda sz, _t=norm_theme: render_favicon_png(_t, sz),
+                icon_provider=lambda sz: render_favicon_png("default", sz),
             )
         )
         with _LAUNCHED_THEME_LOCK:

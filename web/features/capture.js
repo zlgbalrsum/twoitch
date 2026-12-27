@@ -29,11 +29,22 @@
     window: "위에 겹친 메신저나 알림은 안 찍혀요. 윈도우 10에서는 창에 노란 테두리가 보일 수 있고, HDR 화면은 색을 맞춰 찍어요.",
   };
   const radios = [...slot.querySelectorAll("input")];
+  const confirmArea = make("button", "btn btn-sm", { type: "button", id: "confirmScreenArea" }, "화면 자리로 선택");
+  const fallback = make("div", "scope-fallback", { id: "scopeFallback", hidden: "" },
+    make("p", "hint", { role: "status" }, "창만 찍기로 바꾸지 못했어요. 화면 자리는 겹친 창과 알림도 찍혀요."),
+    confirmArea);
+  slot.append(fallback);
+  confirmArea.addEventListener("click", () => {
+    // 이 단추는 직전 범위만 확인해요. 보기 시작은 별도로 눌러야 해요.
+    fallback.hidden = true;
+    radios.find((radio) => radio.checked)?.focus({ preventScroll: true });
+  });
 
   function show(method) {
     const picked = method === "window" ? "window" : "screen";
     for (const radio of radios) radio.checked = radio.value === picked;
     hint.textContent = HINTS[picked];
+    if (picked === "window") fallback.hidden = true;
   }
 
   // 못 쓰는 PC 면 까닭과 할 일을 알리고 false 를 돌려줘요.
@@ -68,7 +79,10 @@
       for (const radio of radios) radio.disabled = false;
       picking = false;
     }
-    show(TW.getConfig().capture_method); // 저장이 됐든 안 됐든 서버에 적힌 값이에요.
+    const saved = TW.getConfig().capture_method;
+    show(saved);
+    // 지원 확인 뒤 실패했을 때 직전의 더 넓은 범위로 곧장 시작하지 않아요.
+    fallback.hidden = method !== "window" || saved === "window";
     if (document.activeElement === document.body) radios.find((radio) => radio.checked).focus({ preventScroll: true });
   }
 

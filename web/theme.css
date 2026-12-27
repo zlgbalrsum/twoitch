@@ -1,39 +1,47 @@
 /* 투위치 고유 색과 꾸밈. 색은 이 파일 한 곳에서만 정해요(창 제목줄과 로고 색도 app/appearance.py 가 여기서 읽어 가요).
-   읽는 차례: design-shared.css(뼈대 값 · 자동 생성) → theme.css(색) → icons.css(아이콘 색 · 크기) → parts.css(부품) → style.css(화면).
-   크기 · 간격 · 모서리 · 글자 단계 · 움직임은 design-shared.css 의 --ds-* 를 그대로 써요. 여기서 다시 정하지 않아요. */
+   방송 효과와 표시는 투위치의 색을 따르고, 사용자 테마가 덮어쓸 수 있어요. */
 
 /* ---------- 밤(처음) ---------- */
 :root {
   color-scheme: dark;
+  --tw-studio-dot: #9993da22;
+  --tw-shadow: #04040b2e;
+  --tw-base-shadow: #030309b8;
+  --tw-aura: #7338e24d;
+  --tw-glow: #4426832b;
+  --tw-scan: #b9c3f90e;
+  --tw-attn: #ffb762;
+  --tw-rail: #101118;
+  --tw-sidebar-face: #171922;
   /* 바탕과 면 */
-  --tw-desk: #1c1730;
-  --tw-paper: #2a1d44;
-  --tw-soft: #342652;
-  --tw-field: #22183a;
-  --tw-sel: #45326c;
+  --tw-desk: #0c0d13;
+  --tw-paper: #171820;
+  --tw-soft: #242532;
+  --tw-field: #101119;
+  --tw-sel: #39295d;
   /* 글자 */
-  --tw-text: #ded9ee;
-  --tw-muted: #b4accc;
-  --tw-title: #f1edfb;
+  --tw-text: #e9e8f3;
+  --tw-muted: #b5b3c8;
+  --tw-title: #faf9ff;
   /* 대표 보라: 면에는 원색, 글자와 아이콘에는 읽히는 밝기로 */
   --tw-main: var(--ds-color-accent);
   --tw-main-press: #7d29e6;
   --tw-on-main: #ffffff;
-  --tw-main-text: #c9a8ff;
-  --tw-main-icon: #b18ef6;
+  --tw-main-text: #c6a2ff;
+  --tw-main-icon: #b18bff;
   --tw-on-icon: #140e24;
   /* 짝 색(둘째 화자 · 다 됨) */
-  --tw-pair: #62d6a9;
+  --tw-pair: #2af2bd;
   /* 선 · 진한 테두리 · 딱딱한 그림자 */
-  --tw-line: rgba(196, 180, 242, 0.17);
-  --tw-line2: rgba(196, 180, 242, 0.34);
-  --tw-edge: #8172a9;
-  --tw-drop: #0b0616;
+  --tw-line: #31323e;
+  --tw-line2: #58536d;
+  --tw-edge: #554e6e;
+  --tw-drop: #06060d;
   --tw-icon: #ece7f8;
   /* 방송 띠 */
   --tw-strip: #140e24;
   --tw-strip-text: #ece7f8;
-  --tw-strip-muted: #b4accc;
+  --tw-strip-muted: #b5b3c8;
   /* 위험 */
   --tw-bad: #f2958d;
   --tw-bad-face: #562d2d;
@@ -45,22 +53,31 @@
 /* ---------- 낮 ---------- */
 :root[data-theme="light"] {
   color-scheme: light;
-  --tw-desk: #ebe8f4;
+  --tw-studio-dot: #45388b22;
+  --tw-shadow: #21195d14;
+  --tw-base-shadow: #28234c51;
+  --tw-aura: #ac82ff6b;
+  --tw-glow: #dcc9ff57;
+  --tw-scan: #4747740e;
+  --tw-attn: #af5000;
+  --tw-rail: #eeeef6;
+  --tw-sidebar-face: #f8f8fc;
+  --tw-desk: #f4f5fa;
   --tw-paper: #fefeff;
-  --tw-soft: #f4f3f7;
+  --tw-soft: #ededf6;
   --tw-field: #ffffff;
   --tw-sel: #ebe6fb;
-  --tw-text: #332d44;
-  --tw-muted: #5a546c;
-  --tw-title: #512891;
+  --tw-text: #292639;
+  --tw-muted: #59566d;
+  --tw-title: #252034;
   --tw-main-text: #7a2fe6;
   --tw-main-icon: var(--ds-color-accent);
   --tw-on-icon: #ffffff;
-  --tw-pair: #0b7453;
+  --tw-pair: #00654d;
   --tw-line: #dfdce7;
   --tw-line2: #c5c0d5;
-  --tw-edge: #2c1d49;
-  --tw-drop: #2c1d49;
+  --tw-edge: #554b76;
+  --tw-drop: #554b76;
   --tw-icon: #2a2240;
   --tw-strip: #281a43;
   --tw-strip-text: #f0ecfa;
@@ -74,9 +91,14 @@
 /* ---------- 낮밤이 같은 것 ---------- */
 :root {
   --tw-knob: #ffffff;
+  --tw-on-live: #091e1a;
+  --signal-violet: var(--accent);
+  --signal-mint: var(--tw-strip-live);
+  --signal-ink: #100c1c;
+  --tw-test-card: linear-gradient(90deg, #d4c1fc 0 16%, #e7d680 16% 32%, var(--signal-mint) 32% 49%, #3996b6 49% 66%, var(--signal-violet) 66% 84%, #ff7198 84%);
   /* 방송 띠는 낮에도 짙어서 그 위의 색은 한 벌이에요 */
-  --tw-strip-icon: #b18ef6;
-  --tw-strip-live: #62d6a9;
+  --tw-strip-icon: #b18bff;
+  --tw-strip-live: #00f5ae;
   --tw-strip-bad: #f2958d;
 
   /* 초점 테와 끈 스위치 */
@@ -87,8 +109,8 @@
   --tw-r-point: 3px;                                            /* 말풍선의 뾰족한 모서리 */
   --tw-dots: 11%;                                               /* 바탕 점무늬의 진하기(0% 면 없음) */
   --tw-win-line: var(--ds-frame-line) solid var(--tw-edge);
-  --tw-win-drop: var(--ds-frame-drop-x) var(--ds-frame-drop-y) 0 var(--tw-drop);
-  --tw-btn-drop: 0 2px 0 var(--tw-drop);
+  --tw-win-drop: 0 6px 24px var(--tw-shadow);
+  --tw-btn-drop: 0 2px 0 color-mix(in srgb, var(--accent) 40%, var(--tw-drop));
   --tw-stripes: repeating-linear-gradient(180deg, var(--tw-edge) 0 1.2px, transparent 1.2px 5.9px);
 
   /* 칸의 크기: 보이는 높이는 하나예요. 손가락으로 누르는 안감은 입력 방식에 맞춰요 */
@@ -101,7 +123,7 @@
   --tw-gap-out: var(--ds-row-gap);
   --tw-page: var(--ds-space-page);
   --tw-card: var(--ds-space-card);
-  --tw-head: var(--ds-frame-head);
+  --tw-head: max(var(--ds-frame-head), 58px);
   --tw-strip-line: 26px;                                        /* 좁은 화면 띠의 둘째 줄 */
   --tw-sidebar: 440px;
 }
@@ -118,7 +140,7 @@
     --tw-page: var(--ds-space-page-phone);
     --tw-card: var(--ds-space-card-phone);
     --tw-head: var(--ds-frame-head-phone);
-    --tw-win-drop: var(--ds-frame-drop-x-phone) var(--ds-frame-drop-y-phone) 0 var(--tw-drop);
+    --tw-win-drop: 0 6px 20px var(--tw-shadow);
   }
 }
 
@@ -166,13 +188,13 @@
 
   --topbar-h: var(--tw-head);
   --sidebar-w: var(--tw-sidebar);
-  --chat-max: 800px;
+  --chat-max: 900px;
   --theater-ratio: 64%;
   --composer-stack-h: 96px;
 
   --font: var(--ds-font-ui);
   --font-mono: var(--ds-font-mono);
-  --tracking: var(--ds-font-tracking-em);
+  --tracking: -0.008em;
   --chat-font: var(--font);
   --msg-font: var(--ds-text-body);
   --msg-line: var(--ds-leading-body);

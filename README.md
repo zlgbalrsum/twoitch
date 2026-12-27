@@ -1,10 +1,11 @@
-<p align="center">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/banner-dark.png"><img src="docs/readme/banner-light.png" alt="투위치 (Twoitch) — 같이 보는 게임 화면. 혼자 하기 무서운 게임도 AI 캐릭터들과 수다 떨며 즐깁니다." width="100%"></picture>
-</p>
-
 <h1 align="center">투위치 (Twoitch)</h1>
 
-<p align="center">모든 PC 게임을 반반 화면이나 듀얼 모니터 브라우저 창으로 캐릭터와 함께 즐길 수 있는 로컬 동행 AI 프로그램입니다.</p>
+<p align="center">PC 게임을 하며 AI 캐릭터와 같은 장면을 보고 다음 수를 의논할 수 있습니다.</p>
+
+<p align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-chat-dark.webp"><img src="docs/readme/screen-chat-light.webp" alt="투위치 v3.9.4에서 노을과 단풍이 저녁 등대를 함께 보는 모습. 왼쪽은 대화, 오른쪽은 게임 창 미리보기와 전송 설정입니다." width="100%"></picture>
+</p>
+<p align="center"><sub>투위치 v3.9.4 · 게임 화면과 대화는 소개를 위해 만든 예시입니다. 그림 속 <b>화면 자리</b>는 게임 위에 뜬 알림도 함께 보냅니다.</sub></p>
 
 <p align="center">
 <a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-download-dark.png"><img src="docs/readme/button-download-light.png" alt="최신 다운로드" width="158"></picture></a>
@@ -13,7 +14,7 @@
 </p>
 
 <p align="center">
-<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.3-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.4-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
 <img src="https://img.shields.io/badge/Python-3.11%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.11+">
 </p>
@@ -26,11 +27,6 @@
 <a href="#05-이용-안내"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/tab-05-dark.png"><img src="docs/readme/tab-05-light.png" alt="05 이용 안내" width="102"></picture></a>
 </p>
 
-<p align="center">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-chat-dark.webp"><img src="docs/readme/screen-chat-light.webp" alt="투위치 v3.9.0 화면. 왼쪽에 캐릭터들과 나눈 대화가, 오른쪽에 설정과 게임 창 미리보기가 있습니다." width="100%"></picture>
-</p>
-<p align="center"><sub>v3.9.0 화면입니다. 화면 속 게임과 대화는 보여 주려고 만든 예시입니다. GitHub의 밝은 테마 · 어두운 테마에 맞춰 바뀝니다.</sub></p>
-
 ## 다운로드
 
 최신 버전은 이 저장소의 Releases 페이지에서 내려받을 수 있습니다.
@@ -41,10 +37,12 @@
 
 ## 01 소개 · 기능
 
+`보기 시작`을 누르면 장면이 바뀔 때 캐릭터가 반응합니다. 지금 보이는 장면에 대해 바로 묻고 싶을 때는 `지금 보기`를 누릅니다.
+
 <table>
 <tr>
 <td width="50%" valign="top"><sub>화면 배치</sub><br><b>극장(도킹) 모드</b><br><br>설정 · 게임 · 대화창을 한 화면에 배치합니다. 원래 크기(기본) · 16:9 · 채우기를 전환합니다.</td>
-<td width="50%" valign="top"><sub>꾸미기</sub><br><b>채팅 3종 · 테마 2종</b><br><br>말풍선 · 비주얼노벨 · 실황 채팅과 어두운 판 · 밝은 판을 제공합니다.</td>
+<td width="50%" valign="top"><sub>대화 모양</sub><br><b>말풍선 · 실황 · 노벨</b><br><br>꾸미기에서 밝은 판과 어두운 판, 글꼴과 글자 크기를 고릅니다.</td>
 </tr>
 <tr>
 <td width="50%" valign="top"><sub>음성 낭독</sub><br><b>다국어 TTS 4종</b><br><br>브라우저 내장 음성 · ElevenLabs · OpenAI 호환 · VOICEVOX를 지원합니다.</td>
@@ -55,16 +53,16 @@
 <td width="50%" valign="top"><sub>실험 · 기본 꺼짐</sub><br><b>AI 대리 플레이</b><br><br>싱글 플레이 전용입니다. <kbd>F9</kbd>(바꿀 수 있음)로 즉시 정지합니다.</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><sub>v3.9.0 · 기본 꺼짐</sub><br><b>누르고 말하기</b><br><br>고른 키를 누르고 있는 동안 말하면 글로 바꿔 채팅으로 보냅니다.</td>
-<td width="50%" valign="top"><sub>v3.9.0 · 기본 꺼짐</sub><br><b>방송 자막 · 채팅 읽기</b><br><br>OBS에 대사만 띄우고, 트위치 · 치지직 채팅을 다음 반응에 참고합니다.</td>
+<td width="50%" valign="top"><sub>기본 꺼짐</sub><br><b>누르고 말하기</b><br><br>고른 키를 누르고 있는 동안 말하면 글로 바꿔 채팅으로 보냅니다.</td>
+<td width="50%" valign="top"><sub>기본 꺼짐</sub><br><b>방송 자막 · 채팅 읽기</b><br><br>OBS에 캐릭터의 대사를 띄우고, 켜 둔 방송 채팅의 시청자 말을 다음 반응에 참고합니다.</td>
 </tr>
 </table>
 
 <p align="center">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-novel-dark.webp"><img src="docs/readme/screen-novel-light.webp" alt="비주얼노벨 채팅 모습" width="405"></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-live-dark.webp"><img src="docs/readme/screen-live-light.webp" alt="실황 채팅 모습" width="405"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-novel-dark.webp"><img src="docs/readme/screen-novel-light.webp" alt="노벨 보기. 화자별로 색이 다른 대화 블록에 이름과 대사가 보입니다." width="49%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-live-dark.webp"><img src="docs/readme/screen-live-light.webp" alt="실황 보기. 노을과 단풍의 말을 시간순으로 한 줄씩 모아 봅니다." width="49%"></picture>
 </p>
-<p align="center"><sub>채팅 모습 — 앞은 비주얼노벨, 뒤는 실황 채팅입니다.</sub></p>
+<p align="center"><sub><b>노벨</b>은 말하는 사람마다 문단을 나눕니다. <b>실황</b>에서는 이어진 대화를 한 줄씩 읽을 수 있습니다.</sub></p>
 
 항목을 누르면 자세한 설명이 펼쳐집니다.
 
@@ -75,7 +73,7 @@
 - 반반 모니터 사용을 권장합니다. 게임 창을 `Win+←`로 왼쪽에, 투위치 브라우저 창을 `Win+→`로 오른쪽에 배치하면 함께 보기 편합니다.
 - 듀얼 모니터에서는 한쪽에 게임, 다른 쪽에 브라우저 창을 배치합니다.
 - 게임은 **창 모드** 또는 **테두리 없는 창 모드**로 실행해야 화면을 정상적으로 캡처할 수 있습니다. 창이 최소화되어 있으면 캡처를 건너뜁니다(독점 전체화면은 `미확인`).
-- **극장(도킹) 모드** (Windows 전용): 왼쪽 설정 · 위쪽 게임 창 · 아래쪽 넓은 대화창 구성으로 한 화면처럼 사용할 수 있습니다. 게임 창 크기는 <b>원래 크기 유지(기본, 렌더링 잘림 방지)</b>와 **16:9 확대** · **채우기** 사이에서 전환할 수 있습니다. `SetParent` 대신 앱 창 프레임 좌표에 게임 창을 겹쳐 올리는 방식이라 안전하며, 다른 앱으로 `Alt+Tab`해도 자연스럽게 뒤로 이동하고 도킹 해제나 프로그램 종료 시 원래 창 위치·크기로 자동 원복됩니다.
+- **극장(도킹) 모드**에서는 위쪽에 게임 창을 놓고 아래에서 대화합니다. `원래 크기`·`16:9 확대`·`프레임 채움` 중에서 고른 뒤 `다시 맞추기`를 누릅니다. `나가기`로 극장 모드를 끄거나 프로그램을 종료하면 게임 창이 원래 위치와 크기로 돌아갑니다.
 
 </details>
 
@@ -84,9 +82,9 @@
 <br>
 
 - 기본 테마 2종을 제공합니다: **어두운 판**과 **밝은 판**. 예전 테마를 쓰던 설정은 가까운 쪽으로 자동 연결됩니다.
-- **테마 연동 아이콘 · 제목표시줄 · 고DPI 보정**: 테마에 맞춘 파비콘·로고·Windows 11 제목표시줄 색 동기화와 고DPI 환경 전용 앱 창 위치 자동 보정을 지원합니다.
+- **전용 창**은 테마를 바꾼 뒤 다시 열면 제목 표시줄에도 새 색이 반영됩니다. 수신탑 아이콘은 Windows 배율에 맞춰 표시됩니다.
 - 설정에서 글자 크기(`sm` · `md` · `lg` · `xl`), 줄간격(`tight` · `normal` · `relaxed`), 모서리 둥글기(`sharp` · `normal` · `round`), 채팅 간격(`compact` · `normal`)을 세부 조절할 수 있습니다.
-- **채팅 스타일 3종**: **말풍선**(`bubble`), **비주얼노벨**(`vn`), **실황 채팅**(`stream`) 중에서 선택할 수 있습니다.
+- **대화 모양**은 상단의 `말풍선` · `실황` · `노벨`로 바꿉니다. 창이 좁으면 아이콘만 보입니다. `꾸미기 → 채팅 스타일`에서도 각각 말풍선 · 실황 채팅 · 비주얼노벨을 고를 수 있습니다.
 - **글꼴 선택**: 기본 6종(`system` · `malgun` · `serif` · `gungsuh` · `rounded` · `mono`)과 **PC 설치 글꼴 직접 지정**(`custom`, `GET /api/fonts`로 레지스트리 표시명 조회)을 지원합니다.
 - **자간 · 이모티콘/카오모지 · 프로필 사진**: 자간(`tight` · `normal` · `wide`)과 이모티콘/카오모지 사용 강도(`off` · `auto` · `on`)를 조절할 수 있으며, 캐릭터별·내 프로필 사진(`256x256` PNG)은 `%LOCALAPPDATA%\game-buddy\avatars\`에만 로컬 저장되어 공유 폴더에 포함되지 않습니다.
 - **화자별 이름표 색상**: 화자마다 고유 이름표 색상(최대 120명)을 지정할 수 있으며, 다크·라이트 테마 배경에 맞춰 가독성이 자동으로 보정됩니다.
@@ -214,12 +212,16 @@
 
 ## 02 설치 · 시작
 
+> **보기 전에 확인하세요.** 보기를 시작하면 연결한 AI에 화면이 전송됩니다. `화면 자리`는 겹친 창과 알림도 담을 수 있습니다. 겹친 창을 제외하려면 `창만`을 고릅니다.
+>
+> AI 서비스에 따라 요금이 발생할 수 있습니다. 상단의 숫자는 전송 횟수와 상한을 표시하며, 요금은 제한하지 않습니다.
+
 | 순서 | 할 일 | 설명 |
 |:---:|---|---|
 | **STEP&nbsp;01** | ZIP 압축 해제 | 받은 ZIP을 원하는 폴더에 풉니다. 한글이나 공백이 들어 있는 폴더 경로에서도 그대로 실행됩니다. |
 | **STEP&nbsp;02** | **`install-deps.bat`** 더블클릭 | 필수 패키지 4개(`mss`, `Pillow`, `requests`, `urllib3`)를 자동으로 설치합니다. 먼저 [Python 3.11 이상](https://www.python.org/downloads/)이 있어야 합니다. |
 | **STEP&nbsp;03** | **`run.bat`** 더블클릭 | 로컬 서버가 켜지고 주소창 없는 전용 앱 창이 열립니다. |
-| **STEP&nbsp;04** | 키 · 창 선택 후 시작 | AI 키와 게임 창(필요하면 카드)을 고르고 `보기 시작`을 누릅니다. |
+| **STEP&nbsp;04** | 처음 연결하고 보기 | <b>연결</b>에서 AI 설정을 저장합니다. 첫 화면이나 <b>보기</b> 탭에서 <b>게임 창</b>과 <b>찍는 방식</b>을 고른 뒤 <b>보기 시작</b>을 누릅니다. |
 
 <details>
 <summary><b>3단계 빠른 설치 — 옵션까지 자세히</b></summary>
@@ -383,6 +385,20 @@ AI 서비스에 이미 보낸 화면과 대화는 이 PC에서 지울 수 없습
 
 ## 04 바뀐 점
 
+### v3.9.4 변경 사항
+
+업데이트하려면 투위치를 종료한 뒤 새 ZIP을 풀어 기존 프로그램 폴더에 덮어씁니다. v3.8.4 이하에서 올릴 때는 `install-deps.bat`을 한 번 더 실행합니다.
+
+- **게임 창 이름과 전송 횟수**를 위쪽에 표시합니다. `보기 멈춤`을 누르면 화면 전송을 중단합니다. 처음 화면을 열거나 보기를 시작하면 옛 TV의 신호가 잡히는 듯한 효과가 잠깐 나타납니다.
+- 창이 넓을 때는 대화방 옆에서 **말풍선 · 실황 · 노벨**을 바로 바꿀 수 있습니다. 대화 모양이나 글자 크기를 바꿔도 읽던 글이 화면에 남고, 맨 아래에서는 마지막 답이 입력칸 위에 보입니다.
+- **수신탑의 전파와 말풍선**을 합친 아이콘을 적용했습니다. 설정 패널의 제목에는 도트 글꼴을, 전송 횟수와 대화 시각에는 숫자를 구분하기 쉬운 글꼴을 썼습니다. 대화 글꼴은 `꾸미기`에서 고른 설정을 따릅니다.
+- **제목 표시줄**은 Edge 전용 창에서 앱 상단과 같은 색으로 이어집니다. 테마를 바꾼 뒤에는 전용 창을 다시 열어 주세요. 작업 표시줄과 탭에는 배율에 맞춰 그린 새 아이콘이 표시됩니다.
+- **첫 연결 안내**는 선택한 AI와 저장된 설정에 맞춰 표시됩니다. 키를 쓰지 않는 로컬 서버도 연결할 수 있습니다. 게임 창만 고른 상태에서 `지금 보기`를 누르면 먼저 `보기 시작`을 누르도록 안내합니다.
+
+<details>
+<summary><b>이전 판 — v3.9.3부터 v3.1.2까지</b></summary>
+<br>
+
 ### v3.9.3 변경 사항
 
 v3.9.0~v3.9.2를 쓰던 분은 투위치를 종료하고 새 ZIP을 풀어 기존 프로그램 폴더에 덮어쓰면 돼요. v3.8.4 이하에서 올린다면 `install-deps.bat`을 한 번 더 실행해 주세요.
@@ -390,10 +406,6 @@ v3.9.0~v3.9.2를 쓰던 분은 투위치를 종료하고 새 ZIP을 풀어 기�
 - **대화방과 메시지 삭제**를 확인할 때 Enter를 길게 누르거나 빠르게 두 번 눌러도 바로 삭제하지 않아요. 지우려면 잠깐 기다렸다가 확인 단추를 한 번 더 눌러 주세요.
 - **삭제를 취소**하려면 Esc를 누르거나 다른 곳으로 초점을 옮겨 주세요.
 - **스티커 안내**를 실제 한도에 맞췄어요. 한 묶음에 최대 100개, 전체 600개까지 저장하고 AI에는 켜 둔 스티커 중 최대 60개를 알려 줘요. 기존 한도는 그대로예요.
-
-<details>
-<summary><b>이전 판 — v3.9.2부터 v3.1.2까지</b></summary>
-<br>
 
 ### v3.9.2 변경 사항
 
@@ -610,5 +622,7 @@ v3.9.0을 쓰시던 분은 패키지를 다시 설치하지 않고 바로 덮어
 자세한 조건은 [LICENSE](LICENSE)에 있습니다.
 
 ## 글꼴 표시
+
+게임 화면 제목에는 [Galmuri11 Bold](https://github.com/quiple/galmuri/tree/main/dist), 로고에는 [Chakra Petch Bold Italic](https://github.com/google/fonts/tree/main/ofl/chakrapetch), 전송 횟수와 시각에는 [Oxanium](https://github.com/google/fonts/tree/main/ofl/oxanium)를 사용합니다. 앱의 배포 조건과 별개로 글꼴에는 [SIL Open Font License 1.1](https://openfontlicense.org/open-font-license-official-text/)이 적용됩니다. 저작권 고지와 라이선스 전문은 [web/style.css](web/style.css)에 각 글꼴 바로 앞에 수록했습니다. 설치하거나 외부 서버에 연결할 필요가 없습니다.
 
 화면 글꼴 **Freesentation**은 SIL Open Font License 1.1을 따르며, `web/style.css`에 필요한 글자만 넣어 함께 배포합니다. 라이선스 전문은 [licenses/Freesentation-OFL.txt](licenses/Freesentation-OFL.txt)에 있고, 글꼴 공식 저장소([Freesentation/freesentation](https://github.com/Freesentation/freesentation))의 `OFL license.txt`를 그대로 옮겼습니다.

@@ -25,6 +25,7 @@ import webbrowser
 
 from app import brand, features, report, updates
 from app.features import keyvault
+from app.appearance import shown_theme, write_window_theme
 from app.capture import list_windows
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
@@ -438,6 +439,18 @@ def _detect_profile_browser_theme(profile_dir: Path | str) -> str:
         data = json.loads(prefs_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return ""
+        # 폴더와 그 안의 캐시 경로를 함께 읽어요. 잘못된 값이면 기존 색 설정을 확인해요.
+        extensions = data.get("extensions")
+        theme = extensions.get("theme") if isinstance(extensions, dict) else None
+        worn = theme.get("pack") if isinstance(theme, dict) else None
+        if isinstance(worn, str) and worn:
+            folder = Path(worn)
+            if folder.name.lower() == "cached theme.pak":
+                folder = folder.parent
+            key, _, stamp = folder.name.partition("-")
+            if (folder.parent.name == "window-theme" and key in ("default", "light")
+                    and len(stamp) == 8 and all(c in "0123456789abcdef" for c in stamp)):
+                return key
         browser_obj = data.get("browser")
         if not isinstance(browser_obj, dict):
             return ""
@@ -505,7 +518,9 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False, theme: s
 
         eff_theme = str(theme).strip() if (theme is not None and str(theme).strip()) else _read_saved_theme_readonly(Path(data_dir))
         if not eff_theme:
-            eff_theme = "folklore"
+            eff_theme = "default"
+        eff_theme = shown_theme(eff_theme)
+        window_theme = write_window_theme(profile_dir, eff_theme)
         synced_theme = False
         try:
             synced_theme = sync_browser_profile_theme(profile_dir, eff_theme)
@@ -522,6 +537,8 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False, theme: s
             # 새 프로필이면 Edge가 PC의 Microsoft 계정으로 저절로 로그인하고 동기화 안내를 앱 위에 띄워요.
             "--disable-features=msImplicitSignin",
         ]
+        if window_theme is not None:
+            cmd.append(f"--load-extension={window_theme}")
         popen_kwargs: dict[str, object] = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,

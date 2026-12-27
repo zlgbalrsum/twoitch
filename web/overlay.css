@@ -42,10 +42,11 @@ body {
   position: absolute;
   inset: 0;
   z-index: -1;
-  border: var(--tw-win-line);
+  border: var(--ds-size-hair) solid var(--tw-edge);
+  border-left: calc(var(--size) * 0.15) solid var(--tw-strip-live);
   border-radius: calc(var(--size) * 0.3);
   background: var(--tw-strip);
-  opacity: 0.86;
+  opacity: 0.91;
 }
 
 .line.is-gone {
@@ -54,7 +55,7 @@ body {
 
 .name {
   display: block;
-  color: var(--tw-strip-icon);
+  color: var(--tw-strip-live);
   font-size: 0.72em;
   font-weight: var(--ds-weight-bold);
 }
@@ -64,4 +65,27 @@ body {
     opacity: 0;
     transform: translateY(calc(var(--size) * 0.3));
   }
+}
+
+/* 게임으로 나가는 자막은 배경을 투명하게 유지하고 화자 쪽에만 수신 표시를 붙여요. */
+.line::before {
+  border-radius: 2px calc(var(--size) * .17) calc(var(--size) * .17) 2px;
+  border-left-width: max(3px, calc(var(--size) * .12));
+  box-shadow: inset 0 1px 0 var(--tw-edge);
+}
+.name {
+  letter-spacing: .025em;
+  font-weight: 760;
+}
+.name::before {
+  content: "";
+  display: inline-block;
+  vertical-align: .02em;
+  margin-inline-end: .4em;
+  width: .65em;
+  height: .58em;
+  background: linear-gradient(90deg, var(--tw-strip-icon) 0 23%, transparent 23% 38%, var(--tw-strip-icon) 38% 60%, transparent 60% 76%, currentColor 76%);
+}
+@media (prefers-reduced-motion: reduce) {
+  .line { animation: none; transition: none; }
 }

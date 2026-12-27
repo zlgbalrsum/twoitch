@@ -16,6 +16,7 @@ from typing import Any
 import weakref
 
 from . import brand
+from .appearance import WINDOW_ICON_SIZES
 from .storage import atomic_write_text
 
 HWND_TOP = 0
@@ -37,6 +38,7 @@ DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_BORDER_COLOR = 34
 DWMWA_CAPTION_COLOR = 35
 DWMWA_TEXT_COLOR = 36
+WM_GETICON = 0x007F
 WM_SETICON = 0x0080
 ICON_SMALL = 0
 ICON_BIG = 1
@@ -354,6 +356,14 @@ class _Win32Api:
         except Exception:
             return 0
 
+    def get_icon(self, hwnd: int, icon_type: int) -> int | None:
+        """앱 창이 실제로 쓰는 아이콘을 읽어요. 창이 응답하지 않으면 그대로 둬요."""
+        res = ctypes.c_size_t(0)
+        ok = self._u().SendMessageTimeoutW(
+            int(hwnd), WM_GETICON, int(icon_type), None, 0x0002, 250, ctypes.byref(res)
+        )
+        return int(res.value) if ok else None
+
     def send_set_icon(self, hwnd: int, icon_type: int, hicon: int) -> bool:
         if not hwnd or not hicon:
             return False
@@ -504,19 +514,9 @@ def _parse_rect_css(rect_css: Any) -> tuple[float, float, float, float] | None:
 
 
 def _icon_sizes_for_dpi(dpi: int) -> tuple[int, int]:
-    """창 DPI에 맞는 네이티브 (ICON_BIG, ICON_SMALL) 픽셀 크기를 반환합니다."""
-    d = max(96, int(dpi or 96))
-    if d <= 108:
-        return 32, 16
-    if d <= 132:
-        return 40, 20
-    if d <= 168:
-        return 48, 24
-    if d <= 216:
-        return 64, 32
-    if d <= 312:
-        return 96, 48
-    return 128, 64
+    """작업 표시줄 24와 제목 줄 16을 윈도우의 25% 간격에 맞춰 바로 그려요."""
+    step = min(max(WINDOW_ICON_SIZES), max(min(WINDOW_ICON_SIZES), (int(dpi or 96) + 12) // 24))
+    return WINDOW_ICON_SIZES[step]
 
 
 class WindowDocker:
@@ -553,8 +553,11 @@ class WindowDocker:
         self._last_error: str = ""
         self._last_reason: str = "never_enabled"
         self._owner_client_id: str = ""
-        self._big_hicon: int = 0
-        self._small_hicon: int = 0
+        # 동시에 열린 창마다 두 손잡이를 따로 보관하고 교체와 해제를 한 줄로 처리해요.
+        self._window_icons: dict[tuple[int, int], int] = {}
+        self._icon_checks: dict[int, threading.Timer] = {}
+        self._icon_apply_lock = threading.Lock()
+        self._icons_closed = False
         self._atexit_registered = False
         if self._is_windows():
             self._recover_stale_topmost()
@@ -1585,21 +1588,57 @@ class WindowDocker:
         rect_css = {"left": left, "top": top, "width": width, "height": height}
         self.update(rect_css, dpr=scale, aspect=self._aspect)
 
-    def _destroy_cached_icons(self) -> None:
-        with self._lock:
-            old_big = self._big_hicon
-            old_small = self._small_hicon
-            self._big_hicon = 0
-            self._small_hicon = 0
-        destroy_fn = getattr(self._api, "destroy_icon", None) if self._api is not None else None
-        if not callable(destroy_fn):
-            return
-        for hicon in (old_big, old_small):
-            if hicon:
+    def _release_icon(self, hicon: int) -> None:
+        if hicon:
+            try:
+                self._api.destroy_icon(hicon)
+            except Exception:
+                pass
+
+    def _release_closed_icons_locked(self) -> None:
+        for key in tuple(self._window_icons):
+            if not self._icons_closed:
                 try:
-                    destroy_fn(hicon)
+                    if self._api.is_window(key[0]):
+                        continue
                 except Exception:
-                    pass
+                    continue
+            self._release_icon(self._window_icons.pop(key))
+
+    def _schedule_icon_check_locked(self, hwnd: int, *, last: bool = False) -> None:
+        """늦게 읽은 탭 그림이 작업 표시줄 아이콘을 덮었는지 두 번만 확인해요."""
+        get_icon = getattr(self._api, "get_icon", None)
+        if not callable(get_icon):
+            return
+
+        def check() -> None:
+            with self._icon_apply_lock:
+                if self._icons_closed or self._icon_checks.get(hwnd) is not timer:
+                    return
+                del self._icon_checks[hwnd]
+                self._release_closed_icons_locked()
+                if not any(window == hwnd for window, _ in self._window_icons):
+                    return
+                for kind in (ICON_BIG, ICON_SMALL):
+                    wanted = self._window_icons.get((hwnd, kind))
+                    if not wanted:
+                        continue
+                    try:
+                        actual = get_icon(hwnd, kind)
+                        if actual is not None and actual != wanted:
+                            self._api.send_set_icon(hwnd, kind, wanted)
+                    except OSError:
+                        continue
+                if not last:
+                    self._schedule_icon_check_locked(hwnd, last=True)
+
+        previous = self._icon_checks.get(hwnd)
+        if previous is not None:
+            previous.cancel()
+        timer = threading.Timer(3.0 if last else 1.0, check)
+        timer.daemon = True
+        self._icon_checks[hwnd] = timer
+        timer.start()
 
     def apply_window_theme(
         self,
@@ -1654,7 +1693,6 @@ class WindowDocker:
         if callable(icon_provider):
             create_fn = getattr(self._api, "create_icon_from_png", None)
             send_fn = getattr(self._api, "send_set_icon", None)
-            destroy_fn = getattr(self._api, "destroy_icon", None)
             get_dpi_fn = getattr(self._api, "get_dpi_for_window", None)
             if callable(create_fn) and callable(send_fn):
                 try:
@@ -1662,34 +1700,31 @@ class WindowDocker:
                 except Exception:
                     dpi = 96
                 big_sz, small_sz = _icon_sizes_for_dpi(dpi)
-                for attr_name, icon_type, sz in (
-                    ("_big_hicon", ICON_BIG, big_sz),
-                    ("_small_hicon", ICON_SMALL, small_sz),
-                ):
-                    try:
-                        png_data = icon_provider(sz)
-                        if not png_data:
-                            continue
-                        new_hicon = int(create_fn(png_data, sz, sz) or 0)
-                        if not new_hicon:
-                            continue
-                        if send_fn(hwnd, icon_type, new_hicon):
-                            with self._lock:
-                                old_hicon = int(getattr(self, attr_name) or 0)
-                                setattr(self, attr_name, new_hicon)
-                            if old_hicon and old_hicon != new_hicon and callable(destroy_fn):
-                                try:
-                                    destroy_fn(old_hicon)
-                                except Exception:
-                                    pass
-                            applied = True
-                        elif callable(destroy_fn):
-                            try:
-                                destroy_fn(new_hicon)
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
+                with self._icon_apply_lock:
+                    if self._icons_closed:
+                        return applied
+                    self._release_closed_icons_locked()
+                    for icon_type, sz in ((ICON_BIG, big_sz), (ICON_SMALL, small_sz)):
+                        retired = 0
+                        try:
+                            png_data = icon_provider(sz)
+                            if not png_data:
+                                continue
+                            new_hicon = int(create_fn(png_data, sz, sz) or 0)
+                            if not new_hicon:
+                                continue
+                            retired = new_hicon
+                            if send_fn(hwnd, icon_type, new_hicon):
+                                key = hwnd, icon_type
+                                old_hicon = self._window_icons.get(key, 0)
+                                self._window_icons[key] = new_hicon
+                                retired = old_hicon if old_hicon != new_hicon else 0
+                                applied = True
+                        except Exception:
+                            pass
+                        finally:
+                            self._release_icon(retired)
+                    self._schedule_icon_check_locked(hwnd)
         return applied
 
     def shutdown(self) -> None:
@@ -1697,4 +1732,9 @@ class WindowDocker:
             self.disable()
         except Exception:
             pass
-        self._destroy_cached_icons()
+        with self._icon_apply_lock:
+            self._icons_closed = True
+            for timer in self._icon_checks.values():
+                timer.cancel()
+            self._icon_checks.clear()
+            self._release_closed_icons_locked()

@@ -148,6 +148,7 @@
     previewShield: "gb_preview_shield",
     quickChipsOpen: "gb_quick_chips_open",
     settingsTab: "gb_settings_tab",
+    stationOpen: "gb_station_open",
     closedPanels: "gb_closed_panels",
   };
   const THEATER_RATIO_MIN = 45;
@@ -169,17 +170,26 @@
     app: $("app"),
     brandLogo: $("brandLogo"),
     settingsTabs: $("settingsTabs"),
+    stationLabel: $("stationLabel"),
+    stationCode: $("stationCode"),
+    studioGuide: $("btnStudioGuide"),
+    studioAction: $("studioAction"),
+    studioStop: $("btnStudioStop"),
+    screenChip: $("screenChip"),
+    screenLabel: $("screenLabel"),
+    viewPick: $("viewPick"),
+    viewLabel: $("viewLabel"),
+    setupLabel: $("setupLabel"),
+    setupTitle: $("setupTitle"),
+    setupHelp: $("setupHelp"),
     sidebarBody: $("sidebarBody"),
     onboardingSteps: $("onboardingSteps"),
     themeColorMeta: $("themeColorMeta"),
-    appFaviconSvg: $("appFaviconSvg"),
-    appFaviconPng: $("appFaviconPng"),
-    appFaviconPng48: $("appFaviconPng48"),
-    appFaviconIco: $("appFaviconIco"),
     statusPill: $("statusPill"),
     statusTarget: $("statusTarget"),
     statusText: $("statusText"),
     counterBadge: $("counterBadge"),
+    channelName: $("channelName"),
     themeSelect: $("themeSelect"),
     btnCaptureNow: $("btnCaptureNow"),
     btnPause: $("btnPause"),
@@ -725,7 +735,6 @@
     dockRetrySeq: 0,
     dockUnloadSent: false,
     pilotStopUnloadSent: false,
-    lastChromeTheme: "",
     lastWindowThemeSent: "",
     windowThemeSeq: 0,
     resizingStage: false,
@@ -743,6 +752,7 @@
     sentCount: 0,
     maxCalls: 60,
     hotkeys: { f8: false, f9: false },
+    chatReady: false,
     hasOpenaiKey: false,
     vaultSlots: {},
     openaiKeyHint: "",
@@ -829,17 +839,31 @@
       }
       if (item.parentNode === el.toastStack) {
         el.toastStack.removeChild(item);
+        syncNoticeFocus();
       }
     };
     item._dismiss = dismiss;
     const timer = window.setTimeout(dismiss, (isErr || isWarn) ? 6000 : 3000);
     item.addEventListener("click", dismiss);
+    const follow = state.autoFollow && el.chatList.childElementCount && isNearBottom();
+    syncNoticeSlot();
     el.toastStack.appendChild(item);
     while (el.toastStack.children.length > 4) {
       const first = el.toastStack.firstChild;
       if (!first) break;
       if (typeof first._dismiss === "function") first._dismiss();
       else el.toastStack.removeChild(first);
+    }
+    // 앞 그림을 붙인 뒤의 실제 줄바꿈을 반영해요.
+    nextFrame(() => {
+      if (item !== el.toastStack.lastElementChild) return;
+      revealLatestNotice();
+      if (follow && state.autoFollow) scrollToBottom(false);
+    });
+    if (follow) scrollToBottom(false);
+    const active = document.activeElement;
+    if (el.toastStack.parentNode === el.sidebar && el.sidebarBody.contains(active)) {
+      active.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   }
 
@@ -921,49 +945,54 @@
     if (el.themeColorMeta && el.themeColorMeta.getAttribute("content") !== caption) {
       el.themeColorMeta.setAttribute("content", caption);
     }
-    if (state.lastChromeTheme !== t) {
-      state.lastChromeTheme = t;
-      const q = encodeURIComponent(t);
-      const svgHref = `/favicon.svg?theme=${q}`;
-      const pngHref = `/favicon.png?theme=${q}&size=256`;
-      const png48Href = `/favicon.png?theme=${q}&size=48`;
-      const icoHref = `/favicon.ico?theme=${q}`;
-      if (el.appFaviconSvg && el.appFaviconSvg.getAttribute("href") !== svgHref) {
-        el.appFaviconSvg.setAttribute("href", svgHref);
-      }
-      if (el.appFaviconPng && el.appFaviconPng.getAttribute("href") !== pngHref) {
-        el.appFaviconPng.setAttribute("href", pngHref);
-      }
-      if (el.appFaviconPng48 && el.appFaviconPng48.getAttribute("href") !== png48Href) {
-        el.appFaviconPng48.setAttribute("href", png48Href);
-      }
-      if (el.appFaviconIco && el.appFaviconIco.getAttribute("href") !== icoHref) {
-        el.appFaviconIco.setAttribute("href", icoHref);
-      }
-    }
-    if (state.lastWindowThemeSent !== t) {
-      state.lastWindowThemeSent = t;
-      const seq = (state.windowThemeSeq += 1);
-      const appTitle = (document.title || BRAND.short).trim() || BRAND.short;
-      apiFetch("/api/window/theme", {
+    if (state.lastWindowThemeSent === t && !opts.refresh) return;
+    state.lastWindowThemeSent = t;
+    const seq = ++state.windowThemeSeq;
+    // 처음 켤 때는 브라우저가 제목과 기본 아이콘을 정한 뒤에 창을 찾아요.
+    // 기기 배율이나 테마가 먼저 바뀌었으면 앞선 예약은 버려요.
+    const current = () => seq === state.windowThemeSeq && !state.dockUnloadSent;
+    const apply = async (retry) => {
+      if (!current()) return;
+      const data = await apiFetch("/api/window/theme", {
         method: "POST",
-        body: { theme: t, app_title: appTitle },
-      })
-        .then((data) => {
-          if (!notify) return;
-          if (seq !== state.windowThemeSeq || state.lastWindowThemeSent !== t) return;
-          if (data && data.titlebar_restart_required === true) {
-            showToast("맨 위 제목 표시줄 색은 투위치를 껐다 켜면 반영돼요.", "info");
-          }
-        })
-        .catch(() => {});
-    }
+        body: { theme: t, app_title: (document.title || BRAND.short).trim() || BRAND.short },
+      }).catch(() => null);
+      if (!current()) return;
+      if (retry && !data?.applied) {
+        window.setTimeout(() => apply(false), 1200);
+        return;
+      }
+      if (notify && data?.titlebar_restart_required) {
+        showToast("맨 위 제목 표시줄 색은 투위치를 껐다 켜면 반영돼요.", "info");
+      }
+    };
+    const ready = () => window.setTimeout(() => apply(true), notify ? 0 : 900);
+    if (document.readyState === "complete") ready();
+    else window.addEventListener("load", ready, { once: true });
   }
 
+// 방송 송출 표시가 아니에요. 선택한 창을 함께 보는 기능의 실제 상태만 읽어요.
+  let stoppedReceiver = null;
   function syncBrandLiveState() {
-    if (!el.brandLogo) return;
-    const isLive = Boolean(state.running || (state.pilot && state.pilot.auto_running));
-    el.brandLogo.classList.toggle("is-live", isLive);
+    if (!el.app) return;
+    const pilot = state.pilot || {};
+    const waiting = Boolean(pilot.pending_action || pilot.has_deferred_action || pilot.phase === "pending_confirm");
+    const target = isTargetLocked() ? getValidTargetHwnd() : Number(el.windowSelect?.value) || 0;
+    const prev = el.app.dataset.reception;
+    const opened = Boolean(state.running || pilot.auto_running);
+    // 창을 닫거나 통신이 먼저 끊겨도 보던 창의 정지 표시를 잃지 않아요.
+    if (opened) stoppedReceiver = target || stoppedReceiver || 0;
+    else if (target && target !== stoppedReceiver) stoppedReceiver = null;
+    const next = state.quitting ? "stop" :
+      state.sseDisconnected || state.serverGone ? "lost" :
+      state.status === "limit" || waiting || (!opened && isTargetLocked()) ? "hold" :
+      state.paused && opened ? "pause" :
+      opened ? "watch" :
+      stoppedReceiver !== null ? "stop" :
+      state.chatReady && target ? "ready" : "standby";
+    if (next === prev) return;
+    el.app.dataset.reception = next;
+    el.brandLogo?.classList.toggle("is-live", next === "watch");
   }
 
   function isLightTheme(theme) {
@@ -1287,10 +1316,63 @@
     return window.innerWidth >= 980;
   }
 
+  function syncStudioNavigation() {
+    if (el.settingsTabs) el.settingsTabs.setAttribute("aria-orientation", "horizontal");
+    const blocked = !isDesktop() && el.app.dataset.sidebar === "open";
+    // 좁은 창에서는 설정 뒤의 입력칸과 대화 단추를 탭으로 누르지 않아요.
+    for (const node of [document.getElementById("mainPane"), document.querySelector(".line-selector")]) {
+      if (node) node.inert = blocked;
+    }
+  }
+
+  function syncNoticeFocus() {
+    const stack = el.toastStack;
+    if (stack.scrollHeight > stack.clientHeight + 1) {
+      stack.tabIndex = 0;
+    } else {
+      if (document.activeElement === stack) {
+        const back = getOpenModal()?.querySelector(".modal-head button") ||
+          (stack.parentNode === el.sidebar ? el.btnCloseSidebar : el.chatScroll);
+        back?.focus({ preventScroll: true });
+      }
+      stack.removeAttribute("tabindex");
+    }
+  }
+
+  function revealLatestNotice() {
+    const stack = el.toastStack;
+    const last = stack.lastElementChild;
+    if (!last) return;
+    // 긴 안내도 첫 줄부터 읽을 수 있게 맞춰요.
+    stack.scrollTop += last.getBoundingClientRect().top - stack.getBoundingClientRect().top;
+    syncNoticeFocus();
+  }
+
+  function syncNoticeSlot() {
+    const modalBody = getOpenModal()?.querySelector(".modal-head")?.nextElementSibling;
+    const next = modalBody || (!isDesktop() && el.app.dataset.sidebar === "open" ? el.sidebarBody : el.chatScroll);
+    if (!next || !el.toastStack || next === el.toastStack || el.toastStack.nextElementSibling === next) return;
+    next.before(el.toastStack);
+    revealLatestNotice();
+    if (state.autoFollow && el.toastStack.childElementCount && el.chatList.childElementCount) scrollToBottom(false);
+  }
+
   function setSidebarOpen(open, opts = {}) {
     const wasOpen = el.app.dataset.sidebar === "open";
+    const maintain = (isDesktop() || el.toastStack.childElementCount) && wasOpen !== Boolean(open) ? rememberReadingPosition() : null;
+    if (isDesktop() && !open && wasOpen && !opts.skipFocus && el.sidebar?.contains(document.activeElement)) {
+      el.settingsTabs?.querySelector('.settings-tab[aria-selected="true"]')?.focus();
+    }
     el.app.dataset.sidebar = open ? "open" : "closed";
+    syncStudioNavigation();
+    if (isDesktop() && wasOpen !== Boolean(open)) {
+      // 현재 탭을 다시 읽을 때만 조작대 위치를 이어받아요.
+      try { window.sessionStorage.setItem(LS_KEYS.stationOpen, el.app.dataset.sidebar); } catch {}
+    }
+    syncSourceStation();
+    syncNoticeSlot();
     el.btnToggleSidebar.setAttribute("aria-expanded", open ? "true" : "false");
+    if (maintain) maintain();
     // 좁은 폭에서는 설정이 채팅을 덮는 서랍이라, 열면 안으로 · 닫으면 연 단추로 초점을 돌려줘요.
     if (!isDesktop() && wasOpen !== Boolean(open) && !opts.skipFocus) {
       if (open) {
@@ -1310,7 +1392,9 @@
   }
 
   function initSidebar() {
-    setSidebarOpen(isDesktop(), { skipFocus: true });
+    let reopen = false;
+    try { reopen = isDesktop() && window.sessionStorage.getItem(LS_KEYS.stationOpen) === "open"; } catch {}
+    setSidebarOpen(reopen, { skipFocus: true });
     const stored = readStorage(LS_KEYS.settingsTab);
     setSettingsTab(SETTINGS_TABS.includes(stored) ? stored : "watch", { persist: false });
     let closed = [];
@@ -1359,6 +1443,11 @@
     document.querySelectorAll("#sidebar .tab-page").forEach((page) => {
       page.hidden = page.dataset.tabPage !== tab;
     });
+    const activeTab = document.querySelector('#settingsTabs [aria-selected="true"] span');
+    if (el.stationLabel && activeTab) el.stationLabel.textContent = activeTab.textContent;
+    if (el.stationCode) el.stationCode.textContent = ({
+      watch: "MONITOR", link: "CONNECT", cast: "CAST", voice: "AUDIO", look: "DISPLAY", auto: "AUTO"
+    })[tab];
     if (el.sidebarBody && !opts.keepScroll) el.sidebarBody.scrollTop = 0;
     if (opts.persist !== false) writeStorage(LS_KEYS.settingsTab, tab);
     if (opts.focus) {
@@ -1383,16 +1472,113 @@
 
   // 시작 안내의 세 단계가 실제 상태를 따라가요.
   function getOnboardingProgress() {
-    const hasProfile = Array.isArray(state.apiProfiles) && state.apiProfiles.length > 0;
-    const api = Boolean(state.hasOpenaiKey || state.hasGeminiKey || state.hasVertexSa || hasProfile || anyFromVault());
-    const win = getValidTargetHwnd() > 0;
+    const api = state.chatReady;
+    const win = isTargetLocked() ? getValidTargetHwnd() > 0 : Number(el.windowSelect?.value) > 0;
     const run = Boolean(state.running);
     return { api, window: win, run };
   }
 
+  let studioStopping = false;
+
+  function syncStudioControls() {
+    syncBrandLiveState();
+    syncSourceStation();
+    if (!el.studioGuide || !el.studioStop || !el.studioAction) return;
+    const { api, window: hasWindow } = getOnboardingProgress();
+    const active = isTargetLocked();
+    const sending = pilotIsActive() || (state.running && !state.paused);
+    const focusStop = document.activeElement === el.studioStop;
+    el.studioGuide.hidden = active;
+    el.studioStop.hidden = !active;
+    el.studioStop.disabled = studioStopping || (state.running && el.btnStop.disabled);
+    const label = state.running ? "보기 멈춤" : "자동 정지";
+    if (el.studioStop.textContent !== label) el.studioStop.textContent = label;
+    const action = !api ? "AI 연결" : !hasWindow ? "창 고르기" : "시작 준비";
+    if (el.studioAction.textContent !== action) el.studioAction.textContent = action;
+    if (focusStop && !active) el.btnToggleSidebar.focus();
+    el.app.dataset.prepared = String(Boolean(api && hasWindow));
+    el.app.dataset.sending = String(Boolean(sending));
+    if (el.screenChip && el.screenLabel) {
+      const name = sending || !el.chkAttachScreen.checked ? "화면 첨부" : "화면 대기";
+      if (el.screenLabel.textContent !== name) el.screenLabel.textContent = name;
+      el.screenChip.title = sending ? "이 기능을 켜면 보낼 때 게임 화면도 함께 보내요." :
+        "지금은 글만 보내요. 켜 두면 보기를 시작하거나 자동 진행할 때 화면을 함께 보내요.";
+    }
+  }
+
+  async function stopStudio() {
+    if (studioStopping || !isTargetLocked() || (state.running && el.btnStop.disabled)) return;
+    if (document.activeElement === el.studioStop) el.btnToggleSidebar.focus();
+    studioStopping = true;
+    syncStudioControls();
+    try {
+      // 감시가 켜져 있으면 기존 멈춤이 대리 플레이도 멈춰요.
+      if (state.running) await stopWatcher();
+      else await stopPilot();
+    } finally {
+      studioStopping = false;
+      syncStudioControls();
+    }
+  }
+
+  // 게임 대상과 전송 범위는 시작 화면과 조작대가 같은 입력칸을 써요.
+  // 창을 오가도 선택한 핸들·동작·저장 주체가 나뉘지 않아요.
+  function syncSourceStation() {
+    const source = $("sourceGroup");
+    const home = $("setupSource");
+    const panel = $("sourceRack");
+    if (!source || !home || !panel || !el.emptyBanner) return;
+    const atHome = el.app.dataset.sidebar === "closed" && !el.emptyBanner.hidden &&
+      state.chatReady && !isTargetLocked() && state.layoutMode !== "theater";
+    const station = atHome ? home : panel;
+    if (source.parentNode !== station) {
+      const hadFocus = source.contains(document.activeElement);
+      station.appendChild(source);
+      if (hadFocus) {
+        if (isTargetLocked()) el.studioStop?.focus({ preventScroll: true });
+        else if (el.emptyBanner.hidden) el.chatInput?.focus({ preventScroll: true });
+      }
+    }
+    el.app.dataset.sourceAtHome = String(atHome);
+  }
+
+  function renderTuning(prog) {
+    const stage = state.sseDisconnected || state.serverGone ? "lost" :
+      el.app.dataset.reception === "hold" ? "hold" : state.paused ? "pause" : prog.run ? "active" : !prog.api ? "api" : prog.window ? "ready" : "window";
+    const text = {
+      api: ["STANDBY", "AI를 연결해요", "연결하면 게임을 보며 캐릭터와 대화할 수 있어요."],
+      window: ["SELECT INPUT", "같이 볼 게임은?", "컴퓨터에 열려 있는 게임 창을 골라요."],
+      ready: ["READY", "같이 볼까요?", "보낼 화면과 찍는 방식을 확인해 주세요."],
+      active: ["MONITOR", "함께 보고 있어요", "최근 장면을 두고 캐릭터와 이야기해 보세요."],
+      hold: ["HOLD", "확인이 필요해요", "위쪽 상태와 남은 전송 횟수를 확인해 주세요."],
+      pause: ["PAUSED", "잠시 멈췄어요", "위쪽의 일시정지 단추를 다시 누르면 이어져요."],
+      lost: ["NO SIGNAL", "연결이 끊겼어요", "연결 상태를 위쪽에서 확인해 주세요."],
+    }[stage];
+    const write = (node, value) => {
+      if (node && node.textContent !== value) node.textContent = value;
+    };
+    el.emptyBanner.dataset.stage = stage;
+    write(el.setupLabel, text[0]);
+    write(el.setupTitle, text[1]);
+    write(el.setupHelp, text[2]);
+    write($("tuneLinkDetail"), prog.api ? "설정 바꾸기" : "공급자를 고르고 연결 설정을 저장해요.");
+    const current = el.windowSelect?.selectedOptions?.[0]?.textContent;
+    write($("tuneWindowDetail"), prog.window && current ? current : "대상 창과 전송 범위를 확인해요.");
+    write($("tuneStartDetail"), prog.run ? "보기 설정으로 이동" : "보기 설정에서 시작해요.");
+  }
+
+  function openStudioRoom() {
+    setSidebarOpen(true, { skipFocus: true });
+    setSettingsTab("watch");
+    el.sessionSelect?.scrollIntoView({ block: "center" });
+    (el.sessionSelect?.disabled ? $("btnSessionNew") : el.sessionSelect)?.focus({ preventScroll: true });
+  }
+
   function renderOnboarding() {
-    if (!el.onboardingSteps || !el.emptyBanner || el.emptyBanner.hidden) return;
+    syncStudioControls();
     const prog = getOnboardingProgress();
+    if (!el.onboardingSteps || !el.emptyBanner || el.emptyBanner.hidden) return;
+    renderTuning(prog);
     let current = "";
     el.onboardingSteps.querySelectorAll(".onboarding-step").forEach((btn) => {
       const key = btn.dataset.onboardStep;
@@ -1408,7 +1594,9 @@
       btn.setAttribute("aria-label", done ? `${label} — 끝났어요` : label);
     });
     if (el.btnOpenOnboardingSettings) {
-      el.btnOpenOnboardingSettings.textContent = current ? "다음 단계 열기" : "말 걸어 보기";
+      // 준비할 항목은 바로 누를 수 있으니 같은 단추를 아래에서 반복하지 않아요.
+      el.btnOpenOnboardingSettings.hidden = Boolean(current);
+      el.btnOpenOnboardingSettings.textContent = "말 걸어 보기";
     }
     const tabLink = document.getElementById("tabLink");
     if (tabLink) {
@@ -1464,6 +1652,7 @@
     document.documentElement.dataset.dockAspect = state.dockAspect;
     document.documentElement.style.setProperty("--theater-ratio", `${state.theaterRatio}%`);
     if (el.app) el.app.classList.toggle("layout-theater", isTheater);
+    syncSourceStation();
     if (el.btnTheater) el.btnTheater.setAttribute("aria-pressed", isTheater ? "true" : "false");
     if (el.stageLabel) el.stageLabel.textContent = formatDockAspectLabel(state.dockAspect);
     if (el.dockAspectSelect && document.activeElement !== el.dockAspectSelect && el.dockAspectSelect.value !== state.dockAspect) {
@@ -1536,6 +1725,10 @@
     }
 
     const root = document.documentElement;
+    const resizeChat = root.dataset.chatStyle !== state.chatStyle || root.dataset.fontSize !== state.fontSize ||
+      root.dataset.density !== state.chatDensity || root.dataset.fontFamily !== state.fontFamily ||
+      root.dataset.lineHeight !== state.lineHeight || root.dataset.tracking !== state.letterSpacing;
+    const restoreReading = resizeChat && rememberReadingPosition();
     root.dataset.theme = state.theme;
     root.dataset.fontSize = state.fontSize;
     root.dataset.density = state.chatDensity;
@@ -1561,6 +1754,10 @@
     setRadioValue("chatDensity", state.chatDensity);
     setRadioValue("iconMotion", state.iconMotion);
     setRadioValue("chatStyle", state.chatStyle);
+    if (el.viewLabel) el.viewLabel.textContent = { bubble: "CHAT", stream: "STREAM", vn: "STORY" }[state.chatStyle] || "CHAT";
+    el.viewPick?.querySelectorAll("button[data-view]").forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.dataset.view === state.chatStyle));
+    });
     setRadioValue("lineHeight", state.lineHeight);
     setRadioValue("letterSpacing", state.letterSpacing);
     setRadioValue("bubbleRadius", state.bubbleRadius);
@@ -1577,6 +1774,7 @@
       renderAvatarPanel();
     }
     syncThemeChrome(state.theme, { notify: Boolean(opts.notifyTheme) });
+    if (restoreReading) restoreReading();
 
     if (persistLocal) {
       writeStorage(LS_KEYS.theme, state.theme);
@@ -1704,9 +1902,13 @@
   }
 
   // 감시나 대리 플레이가 도는 동안에는 서버가 보는 창이 곧 대상이에요. 여기서 바꾸면 보이는 창과 보내는 창이 달라져요.
-  function isTargetLocked() {
+  function pilotIsActive() {
     const p = state.pilot || {};
-    return state.running || Boolean(p.auto_running || p.pending_action || p.has_deferred_action || p.resume_auto_after_pending);
+    return Boolean(p.auto_running || p.pending_action || p.has_deferred_action || p.resume_auto_after_pending);
+  }
+
+  function isTargetLocked() {
+    return state.running || pilotIsActive();
   }
 
   function syncWindowSelection() {
@@ -1808,6 +2010,7 @@
     const dpr = getCurrentDpr();
     if (dpr === state.lastDpr) return;
     state.lastDpr = dpr;
+    syncThemeChrome(state.theme, { refresh: true });
     scheduleDockUpdate(DOCK_UPDATE_DEBOUNCE_MS);
   }
 
@@ -2166,6 +2369,7 @@
   }
 
   function syncTopStatusPill() {
+    syncBrandLiveState();
     if (!el.statusPill || !el.statusText) return;
     el.statusPill.title = "";
     if (el.statusTarget) {
@@ -2208,6 +2412,9 @@
       el.statusPill.dataset.status = "paused";
       el.statusText.textContent = state.statusText || "전송 상한에 닿았어요 — 횟수 초기화";
       el.statusPill.title = el.statusText.textContent;
+    } else if (!state.running && p.auto_running) {
+      el.statusPill.dataset.status = "running";
+      el.statusText.textContent = "자동 진행 중";
     } else if (state.running && state.cooldownRemainingSec > 0) {
       el.statusPill.dataset.status = "cooldown";
       el.statusText.textContent = `쿨다운 대기 (${Math.ceil(state.cooldownRemainingSec)}s)`;
@@ -2312,12 +2519,15 @@
     syncTopStatusPill();
 
     el.counterBadge.textContent = `전송 ${state.sentCount} / ${state.maxCalls}`;
+    if (el.counterBadge.style?.setProperty) {
+      const share = state.maxCalls > 0 ? Math.min(1, Math.max(0, state.sentCount / state.maxCalls)) : 0;
+      el.counterBadge.style.setProperty("--used", `${share * 100}%`);
+    }
     el.counterBadge.classList.toggle("is-limit", state.maxCalls > 0 && state.sentCount >= state.maxCalls);
     syncBrandLiveState();
-    renderOnboarding();
-
     el.btnStart.disabled = state.running;
     el.btnStop.disabled = !state.running;
+    renderOnboarding();
     el.btnCaptureNow.disabled = state.busy;
     el.btnCaptureNow.setAttribute("aria-busy", data.busy_screen ? "true" : "false"); // 화면을 읽는 동안 눈동자가 훑어요
     updatePauseButton();
@@ -2601,6 +2811,8 @@
       if (!silent) showToast(`창 목록 불러오기 실패: ${formatError(err)}`, "err");
     } finally {
       el.btnRefreshWindows.setAttribute("aria-busy", "false");
+      // 갱신 결과가 비었을 때도 보낼 창의 실제 선택 상태를 따라가요.
+      renderOnboarding();
     }
   }
 
@@ -2628,7 +2840,10 @@
 
   // 키 보관함에서 받은 키가 있는 칸. 이름표와 고르기는 features/keyvault.js 가 그려요.
   function noteKeyVault(info) {
-    if (!info || typeof info.slots !== "object" || JSON.stringify(info.slots) === JSON.stringify(state.vaultSlots)) return;
+    if (!info || !info.slots || typeof info.slots !== "object") return;
+    const ready = info.chat_ready === true;
+    if (ready === state.chatReady && JSON.stringify(info.slots) === JSON.stringify(state.vaultSlots)) return;
+    state.chatReady = ready;
     state.vaultSlots = info.slots;
     updateSecretHints();
     updateTtsSecretHints();
@@ -2636,7 +2851,6 @@
   }
 
   const fromVault = (slot) => Boolean(state.vaultSlots[slot] && state.vaultSlots[slot].used);
-  const anyFromVault = () => ["openai", "gemini", "vertex"].some(fromVault);
 
   function secretPlaceholder(slot, has, hint, empty) {
     if (fromVault(slot)) return "직접 넣을 때만 입력";
@@ -2928,14 +3142,8 @@
     }
     if (!onlyPatched && !didAutoCollapseApi) {
       didAutoCollapseApi = true;
-      const hasSavedAuth =
-        state.hasOpenaiKey ||
-        state.hasGeminiKey ||
-        state.hasVertexSa ||
-        anyFromVault() ||
-        (Array.isArray(state.apiProfiles) && state.apiProfiles.length > 0);
       // 연결 탭은 패널이 하나라 늘 펼쳐 둬요. 키가 없을 때만 첫 탭을 연결로 맞춰요.
-      if (!hasSavedAuth && !readStorage(LS_KEYS.settingsTab)) {
+      if (!state.chatReady && !readStorage(LS_KEYS.settingsTab)) {
         setSettingsTab("link", { persist: false });
       }
     }
@@ -7096,6 +7304,7 @@
     syncPreviewPointModeUi();
     renderPilotTargetDot();
     syncBrandLiveState();
+    syncStudioControls();
     syncTopStatusPill();
     syncComposerStackHeight();
   }
@@ -7342,6 +7551,7 @@
     if (!el.pilotLogModal) return;
     state.pilotLogPrevFocus = document.activeElement;
     el.pilotLogModal.hidden = false;
+    syncNoticeSlot();
     if (el.btnPilotLogClose && typeof el.btnPilotLogClose.focus === "function") {
       el.btnPilotLogClose.focus();
     }
@@ -7351,6 +7561,7 @@
   function closePilotLogModal() {
     if (!el.pilotLogModal || el.pilotLogModal.hidden) return;
     el.pilotLogModal.hidden = true;
+    syncNoticeSlot();
     const prev = state.pilotLogPrevFocus;
     state.pilotLogPrevFocus = null;
     if (prev && typeof prev.focus === "function") prev.focus();
@@ -7360,6 +7571,7 @@
     if (!el.shortcutsModal) return;
     state.shortcutsPrevFocus = document.activeElement;
     el.shortcutsModal.hidden = false;
+    syncNoticeSlot();
     if (el.btnShortcutsClose && typeof el.btnShortcutsClose.focus === "function") {
       el.btnShortcutsClose.focus();
     }
@@ -7368,6 +7580,7 @@
   function closeShortcutsModal() {
     if (!el.shortcutsModal || el.shortcutsModal.hidden) return;
     el.shortcutsModal.hidden = true;
+    syncNoticeSlot();
     const prev = state.shortcutsPrevFocus;
     state.shortcutsPrevFocus = null;
     if (prev && typeof prev.focus === "function") prev.focus();
@@ -7753,8 +7966,10 @@
   }
 
   function closeSessionRename() {
+    const inside = el.sessionRenameRow?.contains?.(document.activeElement);
     if (el.sessionRenameRow) el.sessionRenameRow.hidden = true;
     if (el.sessionRenameInput) el.sessionRenameInput.value = "";
+    if (inside) el.btnSessionRename?.focus?.();
   }
 
   function setSessionBusy(busy) {
@@ -7808,6 +8023,10 @@
         state.activeSessionId = String(list[0].id);
         el.sessionSelect.value = state.activeSessionId;
       }
+    }
+    if (el.channelName) {
+      const room = findActiveSession();
+      el.channelName.textContent = String(room?.title || room?.game_title || "기본 대화방").trim() || "대화방";
     }
     const activeId = el.sessionSelect.value;
     if (!activeId || state.sessionDeleteConfirmId !== activeId) {
@@ -8168,6 +8387,7 @@
       if (okMsg) showToast(okMsg, "ok");
       showAdjusted(updated);
       noteHeldKeys(updated && updated.held_keys);
+      noteKeyVault(updated && updated.key_vault_info);
       return true;
     } catch (err) {
       if (signal?.aborted) return false;
@@ -8638,6 +8858,21 @@
   /* ---------- Watcher Actions ---------- */
 
   async function startWatcher() {
+    const fromSetup = el.app.dataset.sourceAtHome === "true";
+    const capture = document.querySelector("input[name=captureMethod]:checked");
+    if (capture?.disabled) {
+      showToast("찍는 방식을 확인하고 있어요. 잠시 뒤에 보기 시작을 눌러 주세요.", "warn");
+      return;
+    }
+    if ($("scopeFallback") && !$("scopeFallback").hidden) {
+      const confirm = $("confirmScreenArea");
+      if (confirm) {
+        confirm.scrollIntoView({ block: "nearest" });
+        confirm.focus({ preventScroll: true });
+      }
+      showToast("창만 찍기로 바꾸지 못했어요. 찍는 범위를 먼저 확인해 주세요.", "warn");
+      return;
+    }
     const raw = el.windowSelect.value;
     if (!raw) {
       showToast("먼저 볼 게임 창을 선택하세요.", "warn");
@@ -8651,6 +8886,12 @@
       const res = await apiFetch("/api/watcher/start", { method: "POST", body: { hwnd, title } });
       if (res && res.state) applyState(res.state);
       showToast("화면 보기를 시작했어요.", "ok");
+      if (fromSetup && isDesktop() && state.running && el.app.dataset.sidebar === "closed") {
+        setSidebarOpen(true, { skipFocus: true });
+        setSettingsTab("watch");
+        el.panelWindow.open = true;
+        el.studioStop?.focus({ preventScroll: true });
+      }
       if (state.layoutMode === "theater" && Number.isInteger(hwnd) && hwnd > 0) {
         enableDockWithRetry(hwnd, { maximizeApp: false });
       }
@@ -8662,12 +8903,14 @@
 
   async function stopWatcher() {
     el.btnStop.disabled = true;
+    syncStudioControls();
     try {
       const res = await apiFetch("/api/watcher/stop", { method: "POST" });
       if (res && res.state) applyState(res.state);
       showToast("화면 보기를 멈췄어요.");
     } catch (err) {
       el.btnStop.disabled = !state.running;
+      syncStudioControls();
       showToast(`보기 멈춤 실패: ${formatError(err)}`, "err");
     }
   }
@@ -8704,6 +8947,13 @@
 
   async function captureNow() {
     if (state.busy) return;
+    if (!isTargetLocked()) {
+      // 시작 전에는 고른 창이 이 화면에만 있어요.
+      showToast(el.windowSelect.value
+        ? "보기가 꺼져 있어 화면을 보내지 않아요. 「보기 시작」을 누른 뒤 다시 해 주세요."
+        : "볼 게임 창을 먼저 선택해 주세요.", "warn");
+      return;
+    }
     try {
       const res = await apiFetch("/api/watcher/capture-now", { method: "POST" });
       if (res && res.ok === false) {
@@ -8729,6 +8979,44 @@
   function isNearBottom() {
     const s = el.chatScroll;
     return s.scrollHeight - s.scrollTop - s.clientHeight <= NEAR_BOTTOM_PX;
+  }
+
+  function rememberReadingPosition() {
+    const scroller = el.chatScroll;
+    if (!scroller?.clientHeight || !el.chatList?.children.length) return null;
+    if (state.autoFollow && isNearBottom()) {
+      return () => {
+        syncComposerStackHeight();
+        scrollToBottom(false);
+        nextFrame(() => {
+          if (state.autoFollow) scrollToBottom(false);
+        });
+      };
+    }
+    // 위를 읽던 중이면 대화 모양이 바뀌어도 보이던 첫 글을 그 자리에 둬요.
+    const top = scroller.getBoundingClientRect().top;
+    for (const row of el.chatList.children) {
+      const rect = row.getBoundingClientRect();
+      if (!rect.height || rect.bottom <= top + 1) continue;
+      const offset = rect.top - top;
+      const body = row.querySelector(".msg-bubble");
+      const visible = body && body.getBoundingClientRect().bottom > top;
+      return () => {
+        const next = row.getBoundingClientRect();
+        if (!next.height) return;
+        // 글을 바꾸지 않고, 제목과 본문 높이가 달라진 만큼만 따라가요.
+        let keep = offset < 0 ? offset * next.height / rect.height : offset;
+        if (body) {
+          const bodyBottom = body.getBoundingClientRect().bottom - next.top;
+          keep = visible ? Math.max(keep, 3 - bodyBottom) : Math.min(keep, -bodyBottom);
+        }
+        const prev = row.previousElementSibling;
+        if (prev) keep = Math.min(keep, next.top - prev.getBoundingClientRect().bottom);
+        keep = Math.max(2 - next.height, keep);
+        scroller.scrollTop += next.top - scroller.getBoundingClientRect().top - keep;
+      };
+    }
+    return null;
   }
 
   function scrollToBottom(smooth = false) {
@@ -9214,6 +9502,7 @@
   function cancelInlineMessageEdit(row, opts = {}) {
     if (!row) return;
     const body = typeof row.querySelector === "function" ? row.querySelector(".msg-body") : null;
+    const inside = !opts.skipRender && body?.contains?.(document.activeElement);
     if (body) {
       for (const child of Array.from(body.children || [])) {
         if (child && child.classList && child.classList.contains("msg-edit-wrap")) {
@@ -9232,6 +9521,7 @@
     }
     if (row.classList) row.classList.remove("is-editing");
     if (state.activeEditRow === row) state.activeEditRow = null;
+    if (inside) row.querySelector(".btn-msg-edit")?.focus?.();
   }
 
   function startInlineMessageEdit(row, rawId) {
@@ -10443,11 +10733,13 @@
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           stepChatSearchMatch(ev.shiftKey ? -1 : 1);
         } else if (ev.key === "Escape") {
+          ev.preventDefault();
           state.chatSearchQuery = "";
           state.chatSearchOpen = false;
           el.chatSearchInput.value = "";
           applySpeakerFilter();
           renderSpeakerBar();
+          el.btnChatSearchToggle?.focus?.();
         }
       });
     }
@@ -10740,8 +11032,25 @@
       });
     }
 
+    // 시작은 반드시 화면과 전송 방식을 확인하는 기존 단추에서만 해요. 멈추기는 어느 탭에서도 할 수 있어요.
+    el.studioGuide?.addEventListener("click", () => {
+      if (!state.running) openOnboardingSettings();
+    });
+    el.studioStop?.addEventListener("click", stopStudio);
+    el.chkAttachScreen?.addEventListener("change", syncStudioControls);
+    el.viewPick?.addEventListener("click", (event) => {
+      const choice = event.target.closest("button[data-view]")?.dataset.view;
+      if (["bubble", "stream", "vn"].includes(choice) && state.chatStyle !== choice) {
+        updateDisplayPref({ chat_style: choice });
+      }
+    });
     el.btnToggleSidebar.addEventListener("click", toggleSidebar);
     el.btnCloseSidebar.addEventListener("click", () => setSidebarOpen(false));
+    $("btnStudioRoom")?.addEventListener("click", openStudioRoom);
+    document.querySelectorAll(".scope-route").forEach((button) => button.addEventListener("click", () => {
+      const field = document.querySelector('input[name="captureMethod"]:checked');
+      revealPanel(el.panelWindow, field || el.windowSelect);
+    }));
     el.drawerBackdrop.addEventListener("click", () => setSidebarOpen(false));
     el.btnOpenOnboardingSettings.addEventListener("click", openOnboardingSettings);
     if (el.onboardingSteps) {
@@ -10752,10 +11061,14 @@
     if (el.settingsTabs) {
       el.settingsTabs.addEventListener("click", (ev) => {
         const btn = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".settings-tab") : null;
-        if (btn) setSettingsTab(btn.dataset.settingsTab);
+        if (btn) {
+          if (el.app.dataset.sidebar === "closed") setSidebarOpen(true, { skipFocus: true });
+          setSettingsTab(btn.dataset.settingsTab);
+        }
       });
       el.settingsTabs.addEventListener("keydown", (ev) => {
-        const idx = SETTINGS_TABS.indexOf(state.settingsTab);
+        const focusedTab = ev.target.closest?.(".settings-tab")?.dataset.settingsTab;
+        const idx = SETTINGS_TABS.indexOf(focusedTab || state.settingsTab);
         let next = -1;
         if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = (idx + 1) % SETTINGS_TABS.length;
         else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") next = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
@@ -10763,15 +11076,25 @@
         else if (ev.key === "End") next = SETTINGS_TABS.length - 1;
         if (next < 0) return;
         ev.preventDefault();
+        if (el.app.dataset.sidebar === "closed") setSidebarOpen(true, { skipFocus: true });
         setSettingsTab(SETTINGS_TABS[next], { focus: true });
       });
     }
     if (el.windowSelect) el.windowSelect.addEventListener("change", renderOnboarding);
     window.addEventListener("resize", () => {
+      // 마지막 글을 보던 창은 폭을 줄여 줄 수가 늘어나도 입력칸 위에서 읽을 수 있어야 해요.
+      const atEnd = state.autoFollow && el.chatList?.children.length;
       // 폭이 넓어져 서랍이 옆자리로 바뀌면 가림막 상태가 남지 않게 맞춰요.
       if (state.wasDesktop !== isDesktop()) {
         state.wasDesktop = isDesktop();
-        if (!state.wasDesktop && el.app.dataset.sidebar === "open") setSidebarOpen(false, { skipFocus: true });
+        syncStudioNavigation();
+        if (!state.wasDesktop && el.app.dataset.sidebar === "open") setSidebarOpen(false);
+        else syncNoticeSlot();
+      }
+      revealLatestNotice();
+      if (atEnd) {
+        syncComposerStackHeight();
+        scrollToBottom(false);
       }
     });
     if (el.btnTheater) el.btnTheater.addEventListener("click", toggleTheaterMode);
@@ -11308,6 +11631,8 @@
     document.addEventListener("keydown", (ev) => {
       if (trapModalTab(ev)) return;
       if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+      // Esc를 길게 눌러도 맨 위 창 하나만 닫아요.
+      if (ev.key === "Escape" && ev.repeat) return;
       if (ev.key === "Escape" && el.shortcutsModal && !el.shortcutsModal.hidden) {
         closeShortcutsModal();
         return;
@@ -11333,7 +11658,8 @@
         renderSpeakerBar();
         return;
       }
-      if (ev.key === "Escape" && !isDesktop() && el.app.dataset.sidebar === "open") {
+      if (ev.key === "Escape" && el.app.dataset.sidebar === "open" &&
+          (!isDesktop() || (el.sidebar?.contains(ev.target) && !isEditableTarget(ev.target)))) {
         setSidebarOpen(false);
         return;
       }
@@ -11517,4 +11843,107 @@
   }
 
   init();
+})();
+
+/* 투위치 · 첫 수신과 보기 시작에만 짧게 동조해요. 실제 게임 그림은 읽지 않아요. */
+;(() => {
+  if (typeof HTMLCanvasElement === "undefined" || typeof IntersectionObserver === "undefined" ||
+      typeof MutationObserver === "undefined" || typeof matchMedia !== "function") return;
+  const app = document.getElementById("app");
+  const screen = app?.querySelector(".reception-display");
+  const echo = screen?.querySelector(".air-offset");
+  if (!app || !screen || !echo) return;
+  const strip = app.querySelector(".reception-trace .air-trace");
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  const root = document.documentElement;
+  let visible = false, began = 0, timeout = 0, frame = 0, seed = 377, stripMotion, noise;
+  let mode, firstView = true;
+  function haltScreen() {
+    clearTimeout(timeout);
+    cancelAnimationFrame(frame);
+    timeout = 0; frame = 0;
+    noise?.remove();
+    echo.removeAttribute("style");
+    screen.removeAttribute("data-burst");
+  }
+  function interrupt() {
+    haltScreen();
+    stripMotion?.cancel();
+    stripMotion = null;
+  }
+  const muted = () => document.hidden || root.dataset.iconMotion === "off" || motion.matches;
+  const random = () => {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    return (seed >>> 0) / 4294967296;
+  };
+  function draw(t) {
+    const soft = root.dataset.iconMotion === "soft";
+    const span = soft ? 260 : mode === "standby" ? 1060 : 520;
+    const f = (t - began) / span;
+    if (muted() || !visible || !screen.isConnected || f >= 1) { haltScreen(); return; }
+    const power = (1 - f) ** 1.5 * (soft ? .32 : 1);
+    if (!noise) {
+      noise = document.createElement("canvas");
+      noise.width = 274; noise.height = 126;
+      noise.setAttribute("aria-hidden","true");
+    }
+    const g = noise.getContext("2d");
+    if (!g) { haltScreen(); return; }
+    if (!noise.isConnected) screen.append(noise);
+    const img = g.createImageData(noise.width,noise.height);
+    const y0 = (f * 1.32 + .17) % 1;
+    for (let y = 0; y < img.height; y++) {
+      const line = Math.abs((y / img.height) - y0) < .035;
+      const strength = power * (line ? 103 : 56) * (.55+.45*random());
+      for (let x = 0; x < img.width; x++) {
+        const q = (img.width*y+x)*4;
+        const level = random()*240;
+        img.data[q] = level + (line?-40:8);
+        img.data[q+1] = level + (line?50:0);
+        img.data[q+2] = level+24;
+        img.data[q+3] = strength;
+      }
+    }
+    g.putImageData(img,0,0);
+    if (!screen.hasAttribute("data-burst")) screen.dataset.burst = "";
+    echo.style.opacity = String(power*.76);
+    echo.style.transform = soft ? "none" : "translateX(" + Math.round((random()-.5)*172*power) + "px)";
+    timeout = setTimeout(() => {
+      timeout = 0;
+      frame = requestAnimationFrame(draw);
+    },soft ? 80 : 47);
+  }
+  const sync = () => {
+    const next = app.dataset.reception || "standby";
+    if (mode === next) return;
+    const previous = mode;
+    mode = next;
+    interrupt();
+    // 확인 대기나 잠시 멈춤 뒤에는 파형만 이어 붙여요.
+    const start = next === "watch" && ["ready", "standby", "stop"].includes(previous);
+    const tuned = next === "ready" && previous === "standby";
+    if (muted() || !(start || tuned)) return;
+    if (strip && strip.getClientRects().length && strip.animate) {
+      stripMotion = strip.animate(
+        root.dataset.iconMotion === "soft" ? [{opacity:.75},{opacity:1}] :
+          [{transform:"translateX(-4px)", opacity:.45},{transform:"translateX(0)",opacity:1}],
+        {duration:root.dataset.iconMotion === "soft" ? 120 : 280, easing:"ease-out"}
+      );
+    }
+    if (visible) { began = performance.now(); draw(began); }
+  };
+  const eye = new IntersectionObserver(items => {
+    visible = items[items.length-1].isIntersecting;
+    if (!visible) { haltScreen(); return; }
+    if (firstView && !muted() && (mode === "standby" || mode === "ready")) {
+      began = performance.now(); draw(began);
+    }
+    firstView = false;
+  });
+  sync();
+  eye.observe(screen);
+  new MutationObserver(sync).observe(app,{attributes:true,attributeFilter:["data-reception"]});
+  new MutationObserver(() => { if (muted()) interrupt(); }).observe(root,{attributes:true,attributeFilter:["data-icon-motion"]});
+  document.addEventListener("visibilitychange", () => { if (document.hidden) interrupt(); });
+  motion.addEventListener("change", () => { if (motion.matches) interrupt(); });
 })();
