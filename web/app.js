@@ -7572,6 +7572,8 @@
     state.shortcutsPrevFocus = document.activeElement;
     el.shortcutsModal.hidden = false;
     syncNoticeSlot();
+    const list = el.shortcutsModal.querySelector(".shortcuts-list");
+    if (list) list.scrollTop = 0;
     if (el.btnShortcutsClose && typeof el.btnShortcutsClose.focus === "function") {
       el.btnShortcutsClose.focus();
     }
@@ -7982,6 +7984,14 @@
     return state.sessions.find((s) => s && String(s.id) === String(id)) || null;
   }
 
+  function renderChannelName() {
+    if (!el.channelName) return;
+    const room = findActiveSession();
+    const title = String(room?.title || room?.game_title || "기본 대화방").trim() || "대화방";
+    if (el.channelName.textContent !== title) el.channelName.textContent = title;
+    el.channelName.title = title;
+  }
+
   function renderSessions(opts = {}) {
     if (!el.sessionSelect) return;
     const list = Array.isArray(state.sessions) ? state.sessions : [];
@@ -7995,6 +8005,8 @@
       return;
     }
     if (!opts.force && isFocusInside(el.sessionSelect)) {
+      // 펼친 선택지는 그대로 두고, 현재 대화방 제목은 먼저 맞춰요.
+      renderChannelName();
       state.pendingSessionsRender = true;
       return;
     }
@@ -8024,10 +8036,7 @@
         el.sessionSelect.value = state.activeSessionId;
       }
     }
-    if (el.channelName) {
-      const room = findActiveSession();
-      el.channelName.textContent = String(room?.title || room?.game_title || "기본 대화방").trim() || "대화방";
-    }
+    renderChannelName();
     const activeId = el.sessionSelect.value;
     if (!activeId || state.sessionDeleteConfirmId !== activeId) {
       resetSessionDeleteConfirm();
@@ -8116,6 +8125,12 @@
       renderSessions();
       showToast(`대화방 전환 실패: ${formatError(err)}`, "err");
     } finally {
+      // 거절되거나 응답 전 한 번 더 선택한 경우에도 실제로 열린 방을 가리켜요.
+      const selected = el.sessionSelect;
+      const active = String(state.activeSessionId || "");
+      if (selected && selected.value !== active && Array.from(selected.options).some(o => o.value === active)) {
+        selected.value = active;
+      }
       setSessionBusy(false);
     }
   }
@@ -8976,6 +8991,12 @@
 
   /* ---------- Chat Messages (XSS-safe: textContent only) ---------- */
 
+  function setLatestHidden(hidden) {
+    // 휠이나 키보드로 맨 아래에 닿아도 사라지는 단추가 초점을 잃지 않게 해요.
+    if (hidden && document.activeElement === el.btnScrollBottom) el.chatScroll.focus({ preventScroll: true });
+    el.btnScrollBottom.hidden = hidden;
+  }
+
   function isNearBottom() {
     const s = el.chatScroll;
     return s.scrollHeight - s.scrollTop - s.clientHeight <= NEAR_BOTTOM_PX;
@@ -9027,7 +9048,7 @@
     state.autoFollow = true;
     state.unreadBelow = 0;
     el.scrollBottomFace.dataset.unread = "0";
-    el.btnScrollBottom.hidden = true;
+    setLatestHidden(true);
   }
 
   function updateEmptyBanner() {
@@ -10160,7 +10181,7 @@
       } else {
         state.unreadBelow += 1;
         el.scrollBottomFace.dataset.unread = String(Math.min(99, state.unreadBelow));
-        el.btnScrollBottom.hidden = false;
+        setLatestHidden(false);
       }
     }
     return node.dataset.msgKey || true;
@@ -10175,10 +10196,10 @@
     state.activeSpeaker = "";
     state.chatSearchMatches = [];
     state.chatSearchIdx = -1;
+    setLatestHidden(true);
     renderSpeakerBar();
     renderAvatarPanel();
     updateEmptyBanner();
-    el.btnScrollBottom.hidden = true;
   }
 
   function renderMessagesBulk(list, opts = {}) {
@@ -10227,7 +10248,7 @@
     } else if (el.chatScroll) {
       el.chatScroll.scrollTop = prevScrollTop;
       state.autoFollow = false;
-      el.btnScrollBottom.hidden = isNearBottom();
+      setLatestHidden(isNearBottom());
     }
   }
 
@@ -11081,7 +11102,31 @@
       });
     }
     if (el.windowSelect) el.windowSelect.addEventListener("change", renderOnboarding);
+    // 새 폭에서 행 높이가 바뀌기 전에, 읽고 있는 글과 그 안의 위치를 기억해요.
+    let lastWidth = window.innerWidth, lastHeight = window.innerHeight;
+    let restoreReading = null, readingFrame = false;
+    const sizeChanged = () => lastWidth !== window.innerWidth || lastHeight !== window.innerHeight;
+    const saveReading = () => {
+      if (state.autoFollow) { restoreReading = null; return; }
+      if (readingFrame) return;
+      readingFrame = true;
+      nextFrame(() => {
+        readingFrame = false;
+        if (!sizeChanged()) restoreReading = state.autoFollow ? null : rememberReadingPosition();
+      });
+    };
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(saveReading);
+      observer.observe(el.chatList);
+    }
+    // 같은 높이의 목록으로 다시 그리면 크기 알림이 오지 않아요.
+    if (typeof MutationObserver === "function") {
+      new MutationObserver(saveReading).observe(el.chatList, { childList: true });
+    }
     window.addEventListener("resize", () => {
+      const restore = sizeChanged() ? restoreReading : null;
+      lastWidth = window.innerWidth;
+      lastHeight = window.innerHeight;
       // 마지막 글을 보던 창은 폭을 줄여 줄 수가 늘어나도 입력칸 위에서 읽을 수 있어야 해요.
       const atEnd = state.autoFollow && el.chatList?.children.length;
       // 폭이 넓어져 서랍이 옆자리로 바뀌면 가림막 상태가 남지 않게 맞춰요.
@@ -11095,7 +11140,11 @@
       if (atEnd) {
         syncComposerStackHeight();
         scrollToBottom(false);
+        nextFrame(() => { if (state.autoFollow) scrollToBottom(false); });
+      } else {
+        restore?.();
       }
+      saveReading();
     });
     if (el.btnTheater) el.btnTheater.addEventListener("click", toggleTheaterMode);
     if (el.btnDockFit) el.btnDockFit.addEventListener("click", fitDockNow);
@@ -11584,14 +11633,17 @@
     }
 
     el.chatScroll.addEventListener("scroll", () => {
+      // 창 전환으로 먼저 발생한 스크롤은 손으로 읽는 위치를 바꾼 것이 아니에요.
+      if (sizeChanged()) return;
       const near = isNearBottom();
       state.autoFollow = near;
+      saveReading();
       if (near) {
         state.unreadBelow = 0;
         el.scrollBottomFace.dataset.unread = "0";
-        el.btnScrollBottom.hidden = true;
+        setLatestHidden(true);
       } else if (el.chatList.children.length > 0) {
-        el.btnScrollBottom.hidden = false;
+        setLatestHidden(false);
       }
     });
     el.btnScrollBottom.addEventListener("click", () => scrollToBottom(true));
@@ -11633,6 +11685,17 @@
       if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
       // Esc를 길게 눌러도 맨 위 창 하나만 닫아요.
       if (ev.key === "Escape" && ev.repeat) return;
+      // 닫기 단추에서 목록만 넘겨요. Enter로 닫거나 Tab으로 알림을 읽을 수 있어요.
+      if (ev.target === el.btnShortcutsClose && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey &&
+          ["Home", "End", "PageUp", "PageDown"].includes(ev.key)) {
+        const list = el.shortcutsModal?.querySelector(".shortcuts-list");
+        if (!list || el.shortcutsModal.hidden) return;
+        ev.preventDefault();
+        if (ev.key === "Home") list.scrollTop = 0;
+        else if (ev.key === "End") list.scrollTop = list.scrollHeight;
+        else list.scrollTop += list.clientHeight * (ev.key === "PageUp" ? -0.9 : 0.9);
+        return;
+      }
       if (ev.key === "Escape" && el.shortcutsModal && !el.shortcutsModal.hidden) {
         closeShortcutsModal();
         return;
@@ -11673,9 +11736,11 @@
         toggleSidebar();
         return;
       }
-      if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.isComposing && !isEditableTarget(ev.target)) {
+      if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.isComposing &&
+          (!isEditableTarget(ev.target) || ev.target?.matches?.('.sidebar input[type="radio"]'))) {
         if (getOpenModal() && (!el.shortcutsModal || el.shortcutsModal.hidden)) return;
         if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (ev.repeat) return;
         if (el.shortcutsModal && !el.shortcutsModal.hidden) closeShortcutsModal();
         else openShortcutsModal();
         return;

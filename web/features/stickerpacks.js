@@ -88,7 +88,8 @@
       type: "text",
       maxLength: 120, // app/config.py 의 MAX_PACK_MEMO
       autocomplete: "off",
-      placeholder: "말투 메모 (예: 할로윈 인사를 가끔 섞어요)",
+      placeholder: "말투 메모",
+      title: "말투 메모 (예: 할로윈 인사를 가끔 섞어요)",
     });
     const row = make("div", "pack-row", {}, make("label", "check-row", {}, toggle, name, count), make("div", "pack-tools", {}, exportBtn, removeBtn), memo);
     removeBtn.hidden = id === BASE;

@@ -5,15 +5,83 @@
   const RETRY_MS = 3000;
   const FADE_MS = 400;
   const box = document.getElementById("lines");
-  const lines = new Map(); // 대사 번호 → { node, text, timer }
+  const lines = new Map(); // 대사 번호별 자막과 표시 시간
   let holdMs = 8000;
+
+  // 자막이 잘리는 경우에만 크기를 낮춰요. 원래 크기는 새 줄과 다음 화면에도 그대로 쓰여요.
+  function fit(line, room) {
+    const { node, copy } = line;
+    clearTimeout(line.pageTimer);
+    node.style.removeProperty("--size");
+    node.classList.remove("is-paged");
+    copy.style.removeProperty("height");
+    if (node.offsetHeight <= room) return;
+    const max = parseInt(getComputedStyle(node).fontSize, 10);
+    let low = Math.min(16, max), high = max;
+    while (low < high) {
+      const size = Math.ceil((low + high) / 2);
+      node.style.setProperty("--size", size + "px");
+      if (node.offsetHeight <= room) low = size;
+      else high = size - 1;
+    }
+    node.style.setProperty("--size", low + "px");
+    if (node.offsetHeight <= room) return;
+
+    // 작은 방송 창에 한 대사조차 들어가지 않을 때만 원래 표시 시간 안에서 나눠 보여요.
+    const padding = node.offsetHeight - copy.offsetHeight;
+    node.classList.add("is-paged");
+    copy.style.height = Math.max(1, room - padding - 1) + "px";
+    const step = copy.getBoundingClientRect().width + low;
+    const pages = Math.round((copy.scrollWidth + low) / step);
+    // 창 크기나 옛 대사가 바뀌어도 지금 읽는 자막을 처음부터 반복하거나 연장하지 않아요.
+    function pageAtTime() {
+      const now = performance.now();
+      const stepMs = line.duration / pages;
+      const page = Math.min(pages - 1, Math.floor((now - line.start) / stepMs));
+      copy.scrollLeft = page * step;
+      if (page + 1 < pages) {
+        const wait = line.start + (page + 1) * stepMs - now;
+        line.pageTimer = setTimeout(pageAtTime, Math.max(16, Math.ceil(wait)));
+      }
+    }
+    pageAtTime();
+  }
+
+  let scheduled = 0;
+  function layout() {
+    if (scheduled) return;
+    scheduled = requestAnimationFrame(() => {
+      scheduled = 0;
+      const style = getComputedStyle(box);
+      const top = parseFloat(style.paddingTop);
+      const room = Math.floor(box.clientHeight - top - parseFloat(style.paddingBottom));
+      if (room < 1) {
+        for (const line of lines.values()) clearTimeout(line.pageTimer);
+        return;
+      }
+      for (const line of lines.values()) fit(line, room);
+      // 한 칸에 뜨는 최신 자막은 온전히 보여 주고, 위쪽이 걸친 옛 대사는 통째로 가려요.
+      for (const line of lines.values()) {
+        const hidden = line.node.offsetTop < Math.floor(top);
+        line.node.style.visibility = hidden ? "hidden" : "";
+        if (hidden) clearTimeout(line.pageTimer);
+      }
+    });
+  }
+
+  window.addEventListener("resize", layout);
+  document.addEventListener("visibilitychange", layout);
+  document.fonts?.ready.then(layout);
+  document.fonts?.addEventListener("loadingdone", layout);
 
   function drop(id) {
     const line = lines.get(id);
     if (!line) return;
     clearTimeout(line.timer);
+    clearTimeout(line.pageTimer);
     lines.delete(id);
     line.node.remove();
+    layout();
   }
 
   function fade(id) {
@@ -26,17 +94,21 @@
     drop(id);
     const node = document.createElement("div");
     node.className = "line";
+    const copy = document.createElement("div");
+    copy.className = "caption-copy";
+    node.append(copy);
     if (name) {
       const who = document.createElement("span");
       who.className = "name";
       who.textContent = name;
-      node.append(who);
+      copy.append(who);
     }
     const body = document.createElement("span");
     body.textContent = text;
-    node.append(body);
+    copy.append(body);
     box.append(node);
-    lines.set(id, { node, body, timer: setTimeout(() => fade(id), holdMs) });
+    lines.set(id, { node, copy, body, start: performance.now(), duration: holdMs, timer: setTimeout(() => fade(id), holdMs) });
+    layout();
     while (lines.size > MAX_LINES) drop(lines.keys().next().value);
   }
 
@@ -50,11 +122,15 @@
     on("look", ({ size, hold }) => {
       document.documentElement.style.setProperty("--size", `${size}px`);
       holdMs = hold * 1000;
+      layout();
     });
     on("line", show);
     on("edit", ({ id, text }) => {
       if (!text) drop(id);
-      else if (lines.has(id)) lines.get(id).body.textContent = text;
+      else if (lines.has(id)) {
+        lines.get(id).body.textContent = text;
+        layout();
+      }
     });
     on("remove", ({ id }) => drop(id));
     on("clear", clear);

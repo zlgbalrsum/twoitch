@@ -258,7 +258,10 @@
       const visibleTop = Math.max(0, top);
       put(frame, visibleLeft, visibleTop, Math.min(1, left + wide) - visibleLeft, Math.min(1, top + tall) - visibleTop);
       // 번호표는 네모 아래에, 자리가 없으면 위에, 거기도 없으면 안에 붙여요.
-      const room = frame.firstChild.offsetHeight * 1.5;
+      const tag = frame.firstChild;
+      // 오른쪽 끝의 작은 영역은 번호 폭만큼 왼쪽으로 당겨요. 실제 감지 영역의 좌표는 그대로예요.
+      tag.style.left = Math.min(0, (1 - visibleLeft) * img.naturalWidth * scale - tag.offsetWidth) + "px";
+      const room = tag.offsetHeight * 1.5;
       const full = img.naturalHeight * scale;
       frame.dataset.tag = (1 - top - tall) * full >= room ? "below" : top * full >= room ? "above" : "inside";
     }

@@ -279,7 +279,7 @@
                 <select id="profileSelect" class="control profile-select" aria-label="저장된 연결 프로필">
                   <option value="">프로필 선택 (새로 만들기)</option>
                 </select>
-                <input type="text" id="profileName" class="control" maxlength="40" autocomplete="off" placeholder="프로필 이름 (예: OpenAI, 중계서버)" aria-label="프로필 이름">
+                <input type="text" id="profileName" class="control" maxlength="40" autocomplete="off" placeholder="프로필 이름" title="프로필 이름 (예: OpenAI, 중계서버)" aria-label="프로필 이름">
                 <div class="btn-row profile-actions">
                   <button type="button" class="btn btn-sm flex-1" id="btnSaveProfile">저장</button>
                   <button type="button" class="btn btn-sm flex-1" id="btnSaveProfileAs">새 이름으로</button>
@@ -402,7 +402,7 @@
                 </div>
                 <div class="field">
                   <label class="field-label" for="vertexProjectId">프로젝트 ID</label>
-                  <input type="text" id="vertexProjectId" class="control mono" autocomplete="off" spellcheck="false" placeholder="JSON을 올리면 자동으로 채워집니다">
+                  <input type="text" id="vertexProjectId" class="control mono" autocomplete="off" spellcheck="false" placeholder="JSON을 올리면 자동 입력">
                 </div>
                 <div class="field">
                   <label class="field-label" for="vertexRegion">지역 (Region)</label>
@@ -434,7 +434,8 @@
                 </div>
                 <div class="field">
                   <label class="field-label" for="vertexBaseUrl">중계 Base URL (선택)</label>
-                  <input type="text" id="vertexBaseUrl" class="control mono" autocomplete="off" spellcheck="false" placeholder="비워 두면 공식 Vertex 주소 · Cloudflare Worker 등 입력 가능">
+                  <input type="text" id="vertexBaseUrl" class="control mono" autocomplete="off" spellcheck="false" placeholder="비우면 공식 Vertex 주소" aria-describedby="vertexAddressHint">
+                  <span class="hint" id="vertexAddressHint">Cloudflare Worker 같은 중계 주소를 입력할 수 있어요.</span>
                 </div>
                 <div class="field">
                   <div class="field-head">
@@ -577,7 +578,7 @@
             <div class="panel-body">
               <div class="field">
                 <label class="field-label" for="personaName">내 이름 / 닉네임</label>
-                <input type="text" id="personaName" class="control" maxlength="32" autocomplete="off" placeholder="내 이름 / 닉네임 (비우면 '나')">
+                <input type="text" id="personaName" class="control" maxlength="32" autocomplete="off" placeholder="내 이름 / 닉네임" title="비우면 '나'로 표시해요.">
               </div>
               <div class="field">
                 <div class="field-head">
@@ -1497,6 +1498,7 @@
             <span class="channel-name"><span class="mode-label" id="viewLabel" aria-hidden="true">CHAT</span></span>
             <span class="meta-badge" id="speakerCount">화자 0명</span>
             <div class="speaker-chips" id="speakerChips" role="group" aria-label="화자 필터"></div>
+            <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" title="최신 글로 이동" hidden><span class="scroll-bottom-face" id="scrollBottomFace" data-icon="toLatest">최신 글로 이동</span></button>
             <div class="chat-search-wrap" id="chatSearchWrap">
               <div class="chat-search-box" id="chatSearchBox" hidden>
                 <input type="search" id="chatSearchInput" class="control control-compact chat-search-input" autocomplete="off" spellcheck="false" placeholder="대화 검색" aria-label="대화 검색">
@@ -1723,8 +1725,6 @@
             </div>
           </div>
 
-          <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden><span class="scroll-bottom-face" id="scrollBottomFace" data-icon="toLatest">최신 글로 이동</span></button>
-
           <div class="pilot-confirm-wrap banner" id="pilotConfirmBanner" role="region" aria-label="대리 플레이 확인 요청" hidden>
             <div class="pilot-confirm-inner">
               <p class="pilot-confirm-text" id="pilotConfirmText"></p>
@@ -1784,7 +1784,7 @@
   <div class="modal-backdrop pilot-log-modal" id="pilotLogModal" role="dialog" aria-modal="true" aria-labelledby="pilotLogModalTitle" hidden>
     <div class="modal-card pilot-log-card">
       <div class="modal-head">
-        <h2 class="modal-title" id="pilotLogModalTitle">대리 플레이 로그</h2>
+        <h2 class="modal-title" id="pilotLogModalTitle" data-icon="quick">대리 플레이 로그</h2>
         <div class="modal-actions">
           <button type="button" class="btn btn-xs" id="btnPilotLogRefresh" data-icon="refresh">새로고침</button>
           <button type="button" class="btn btn-xs" id="btnPilotLogCopy" data-icon="copy">복사</button>
@@ -1799,12 +1799,13 @@
   <div class="modal-backdrop shortcuts-modal" id="shortcutsModal" role="dialog" aria-modal="true" aria-labelledby="shortcutsModalTitle" hidden>
     <div class="modal-card shortcuts-card">
       <div class="modal-head">
-        <h2 class="modal-title" id="shortcutsModalTitle">키보드 단축키</h2>
+        <h2 class="modal-title" id="shortcutsModalTitle" data-icon="keyboard">키보드 단축키</h2>
         <div class="modal-actions">
+          <span class="shortcut-code" aria-hidden="true">KEY MAP</span>
           <button type="button" class="btn btn-ghost btn-xs btn-icon" id="btnShortcutsClose" data-icon="close" title="닫기 (Esc)" aria-label="닫기">닫기</button>
         </div>
       </div>
-      <dl class="shortcuts-list">
+      <dl class="shortcuts-list" tabindex="0" aria-labelledby="shortcutsModalTitle">
         <div class="shortcuts-row"><dt><kbd data-hotkey="capture">F8</kbd></dt><dd>지금 보기</dd></div>
         <div class="shortcuts-row"><dt><kbd data-hotkey="pause">F9</kbd></dt><dd>일시정지 / 대리 플레이 중지</dd></div>
         <div class="shortcuts-row"><dt><kbd>Enter</kbd></dt><dd>전송</dd></div>
@@ -1813,7 +1814,7 @@
         <div class="shortcuts-row"><dt><kbd>Ctrl</kbd>+<kbd>,</kbd></dt><dd>설정 열기 / 접기</dd></div>
         <div class="shortcuts-row"><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>메시지 편집 저장</dd></div>
         <div class="shortcuts-row"><dt><kbd>Ctrl</kbd>+<kbd>F</kbd></dt><dd>대화 검색 열기</dd></div>
-        <div class="shortcuts-row"><dt><kbd>Shift</kbd>+미리보기 클릭</dt><dd>여기 눌러줘 지시</dd></div>
+        <div class="shortcuts-row"><dt><kbd>Shift</kbd>+<span>미리보기 클릭</span></dt><dd>여기 눌러줘 지시</dd></div>
         <div class="shortcuts-row"><dt><kbd>Esc</kbd></dt><dd>모달·검색·편집 닫기</dd></div>
         <div class="shortcuts-row"><dt><kbd>?</kbd></dt><dd>단축키 안내</dd></div>
       </dl>

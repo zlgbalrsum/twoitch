@@ -307,9 +307,9 @@
 }
 
 .composer-input::placeholder {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
 }
 
 select.control {
@@ -874,7 +874,6 @@ input[type="checkbox"]:disabled {
 /* ---------- 창 틀 ----------
    진한 테두리와 딱딱한 그림자. 떠 있는 것과 창이 모두 같은 꼴이에요. */
 .sidebar,
-.modal-card,
 .composer-box,
 .sticker-popover {
   border: var(--tw-win-line);
@@ -883,55 +882,79 @@ input[type="checkbox"]:disabled {
   box-shadow: var(--tw-win-drop);
 }
 
+/* 단축키 · 로그 · 연동 확인이 같은 방송 조정대의 제목줄과 초점 표시를 써요. */
 .modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--tw-page);
+  display: grid;
+  place-items: center;
+  grid-template-columns: minmax(0,1fr);
+  grid-template-rows: minmax(0,1fr);
+  padding: clamp(8px,2.5vmin,22px);
   background: var(--scrim);
+  overscroll-behavior: contain;
 }
 
 .modal-card {
+  --modal-pad: clamp(14px,3.6vw,24px);
   display: flex;
   flex-direction: column;
   gap: var(--tw-gap-out);
-  width: min(440px, 100%);
-  max-height: min(640px, 100%);
-  padding: 0 var(--tw-card) var(--tw-card);
+  width: min(496px,100%);
+  max-height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 var(--modal-pad) var(--tw-card);
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: var(--tw-sidebar-face);
+  box-shadow: 0 18px 54px var(--tw-base-shadow);
+  color: var(--text);
+  line-height: 1.5;
+  letter-spacing: var(--ui-tracking,.05em);
+  word-spacing: .045em;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
-/* 제목줄: 이름 뒤에 가로줄 셋 */
 .modal-head {
   flex: none;
   display: flex;
   align-items: center;
   gap: var(--ds-space-md);
-  min-height: var(--tw-head);
-  margin-inline: calc(-1 * var(--tw-card));
-  padding: 0 var(--ds-space-xs) 0 var(--tw-card);
-  border-bottom: var(--tw-win-line);
+  min-height: 64px;
+  margin-inline: calc(-1 * var(--modal-pad));
+  padding: 8px 12px 8px var(--modal-pad);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--tw-strip-text);
+  background:
+    linear-gradient(90deg,var(--tw-strip-live) 0 10%,var(--accent) 10% 34%,transparent 34%) top/100% 3px no-repeat,
+    linear-gradient(105deg,color-mix(in srgb,var(--accent) 22%,var(--head)),var(--head) 74%);
+  --tw-icon: var(--tw-strip-text);
+  --tw-focus: var(--tw-strip-live);
 }
 
 .modal-title {
-  flex: 1 1 auto;
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
-  gap: var(--ds-space-md);
+  gap: 10px;
   min-width: 0;
-  font-size: var(--ds-text-window-title);
-  line-height: var(--ds-leading-tight);
-  white-space: nowrap;
+  font: 700 max(18px,var(--ds-text-window-title))/1.36 var(--air-headline);
+  font-synthesis: none;
+  letter-spacing: .01em;
+  color: inherit;
+  text-wrap: balance;
 }
 
-.modal-title::after {
-  content: "";
-  flex: 1 1 12px;
-  height: 13px;
-  background: var(--tw-stripes);
-  opacity: 0.85;
+.modal-title > .tw-icon {
+  --tw-icon-size: 27px;
+  --icon-light: var(--tw-strip-live);
+  --icon-depth: var(--tw-strip-icon);
+  flex: none;
+  color: var(--tw-strip-live);
 }
 
 .modal-actions {
@@ -939,6 +962,58 @@ input[type="checkbox"]:disabled {
   display: flex;
   align-items: center;
   gap: var(--ds-space-xs);
+}
+
+.modal-actions .btn {
+  min-height: var(--tw-hit);
+  height: auto;
+  margin: 0;
+  border-radius: 5px;
+  color: var(--tw-strip-text);
+  background: transparent;
+}
+
+.modal-actions .btn:hover:not(:disabled) {
+  background: color-mix(in srgb,var(--tw-strip-text) 14%,transparent);
+}
+
+.modal-actions .btn-icon { width: var(--tw-hit); }
+.modal-actions .btn::after { inset: 0; }
+.modal-actions .btn:focus-visible { outline-offset: -2px; }
+
+.modal-card > .btn-row {
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.modal-card > .btn-row > button {
+  height: auto;
+  min-height: var(--ds-size-control);
+  line-height: 1.4;
+  white-space: normal;
+  padding-block: 5px;
+}
+
+.modal-card > p.hint { line-height: 1.65; }
+.modal-card:not(.shortcuts-card,.pilot-log-card) > :is(p,ul) { flex: none; }
+.modal-card > .keyvault-names { max-height: 30dvh; }
+.modal-card:not(.shortcuts-card,.pilot-log-card) .modal-title {
+  padding-block: 5px;
+  font-family: var(--font);
+  font-weight: var(--ds-weight-bold);
+  letter-spacing: var(--ui-tracking,.05em);
+}
+
+@media (max-width: 450px), (max-height: 460px) {
+  .modal-head { min-height: 54px; padding-block: 5px; padding-inline-end: 6px; }
+  .modal-title { gap: 7px; font-size: 18px; }
+  .modal-title > .tw-icon { --tw-icon-size: 22px; }
+}
+
+@media (forced-colors:active) {
+  .modal-card, .modal-head { border-color: CanvasText; }
+  .modal-actions .btn:focus-visible { outline-color: Highlight; }
 }
 
 /* ---------- 방송 띠 ---------- */
@@ -1107,7 +1182,7 @@ input[type="checkbox"]:disabled {
   color: var(--tw-strip-muted);
   font-family: var(--font);
   font-size: var(--ds-text-small);
-  letter-spacing: var(--tracking);
+  letter-spacing: var(--ui-tracking);
   white-space: nowrap;
 }
 
@@ -1358,6 +1433,7 @@ input[type="checkbox"]:disabled {
 }
 
 .msg-meta {
+  max-width: 100%;
   display: flex;
   align-items: baseline;
   gap: var(--ds-space-sm);
@@ -1366,13 +1442,14 @@ input[type="checkbox"]:disabled {
 
 .msg-speaker {
   min-width: 0;
-  overflow: hidden;
+  padding-inline: .065em;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
   color: var(--spk-color, var(--title));
   font-size: var(--ds-text-body);
   font-weight: var(--ds-weight-bold);
   line-height: var(--ds-leading-tight);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .msg-user .msg-speaker {
@@ -1537,6 +1614,7 @@ html[data-chat-style="bubble"] .msg-body > :not(.msg-head) {
   font-size: var(--msg-font);
   line-height: var(--msg-line);
   letter-spacing: var(--tracking);
+  word-spacing: normal;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: keep-all;

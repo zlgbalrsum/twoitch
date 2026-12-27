@@ -16,7 +16,7 @@ body {
   align-items: flex-start;
   gap: calc(var(--size) * 0.35);
   height: 100%;
-  padding: calc(var(--size) * 0.5);
+  padding: min(calc(var(--size) * .5), 3vh, 3vw);
   overflow: hidden;
 }
 
@@ -28,7 +28,9 @@ body {
   padding: calc(var(--size) * 0.3) calc(var(--size) * 0.55) calc(var(--size) * 0.38);
   color: var(--tw-strip-text);
   font-size: var(--size);
-  line-height: 1.35;
+  line-height: 1.44;
+  letter-spacing: .045em;
+  word-spacing: .04em;
   overflow-wrap: anywhere;
   word-break: keep-all;
   white-space: pre-line;
@@ -49,6 +51,20 @@ body {
   opacity: 0.91;
 }
 
+/* 저동작 환경의 공통 효과가 자막 안의 글꼴과 줄높이 측정을 한 프레임 늦추지 않게 해요. */
+html, body, #lines, .caption-copy, .caption-copy > span, .name::before, .line::before { transition-property: none; }
+
+/* 긴 대사는 펼친 한 벌의 원문을 보존하고, 줄을 통째로 다음 단으로 넘겨요. */
+.line.is-paged { width: 100%; }
+.line.is-paged .caption-copy {
+  column-count: 1;
+  column-gap: 1em;
+  column-fill: auto;
+  overflow: hidden;
+  orphans: 1;
+  widows: 1;
+}
+
 .line.is-gone {
   opacity: 0;
 }
@@ -56,14 +72,14 @@ body {
 .name {
   display: block;
   color: var(--tw-strip-live);
-  font-size: 0.72em;
+  font-size: max(13px, .72em);
   font-weight: var(--ds-weight-bold);
 }
 
 @keyframes line-in {
   from {
     opacity: 0;
-    transform: translateY(calc(var(--size) * 0.3));
+    transform: translateY(min(calc(var(--size) * .3), 2vh, 2vw));
   }
 }
 

@@ -194,7 +194,9 @@
 
   --font: var(--ds-font-ui);
   --font-mono: var(--ds-font-mono);
-  --tracking: -0.008em;
+  /* 화면 글자는 대화 자간을 바꿔도 획이 겹치지 않게 유지해요. */
+  --ui-tracking: .055em;
+  --tracking: var(--chat-normal, -.008em);
   --chat-font: var(--font);
   --msg-font: var(--ds-text-body);
   --msg-line: var(--ds-leading-body);
@@ -217,8 +219,14 @@ html[data-font-family="mono"] { --chat-font: "D2Coding", Consolas, "GulimChe", m
 html[data-font-family="custom"] { --chat-font: var(--font-custom, var(--font)); }
 html[data-line-height="tight"] { --msg-line: 1.35; }
 html[data-line-height="relaxed"] { --msg-line: var(--ds-leading-reading); }
-html[data-tracking="tight"] { --tracking: calc(var(--ds-font-tracking-em) - 0.015em); }
-html[data-tracking="wide"] { --tracking: 0em; }
+/* 내장 한글 글꼴에서만 좁은 좌우 여백을 보정해요. 다른 글꼴의 자간과 사용자 설정은 유지해요. */
+html[data-font-family="system"] {
+  --chat-tight: .03em;
+  --chat-normal: var(--ui-tracking);
+  --chat-wide: .085em;
+}
+html[data-tracking="tight"] { --tracking: var(--chat-tight, calc(var(--ds-font-tracking-em) - .015em)); }
+html[data-tracking="wide"] { --tracking: var(--chat-wide, 0em); }
 html[data-bubble-radius="sharp"] { --r-msg: var(--tw-r-point); }
 html[data-bubble-radius="round"] { --r-msg: var(--ds-radius-sheet); }
 html[data-density="compact"] { --chat-gap: var(--ds-space-row); --bubble-py: var(--ds-space-xs); --bubble-px: var(--ds-space-md); --avatar-size: 28px; }

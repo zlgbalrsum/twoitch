@@ -3,9 +3,9 @@
 <p align="center">PC 게임을 하며 AI 캐릭터와 같은 장면을 보고 다음 수를 의논할 수 있습니다.</p>
 
 <p align="center">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-chat-dark.webp"><img src="docs/readme/screen-chat-light.webp" alt="투위치 v3.9.4에서 노을과 단풍이 저녁 등대를 함께 보는 모습. 왼쪽은 대화, 오른쪽은 게임 창 미리보기와 전송 설정입니다." width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-chat-dark.webp"><img src="docs/readme/screen-chat-light.webp" alt="투위치 v3.9.5에서 노을과 단풍이 저녁 등대를 함께 보는 모습. 왼쪽은 대화, 오른쪽은 게임 창 미리보기와 전송 설정입니다." width="100%"></picture>
 </p>
-<p align="center"><sub>투위치 v3.9.4 · 게임 화면과 대화는 소개를 위해 만든 예시입니다. 그림 속 <b>화면 자리</b>는 게임 위에 뜬 알림도 함께 보냅니다.</sub></p>
+<p align="center"><sub>투위치 v3.9.5 · 게임 화면과 대화는 소개를 위해 만든 예시입니다. 그림 속 <b>화면 자리</b>는 게임 위에 뜬 알림도 함께 보냅니다.</sub></p>
 
 <p align="center">
 <a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-download-dark.png"><img src="docs/readme/button-download-light.png" alt="최신 다운로드" width="158"></picture></a>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.4-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.5-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
 <img src="https://img.shields.io/badge/Python-3.11%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.11+">
 </p>
@@ -385,19 +385,25 @@ AI 서비스에 이미 보낸 화면과 대화는 이 PC에서 지울 수 없습
 
 ## 04 바뀐 점
 
-### v3.9.4 변경 사항
+### v3.9.5 변경 사항
 
 업데이트하려면 투위치를 종료한 뒤 새 ZIP을 풀어 기존 프로그램 폴더에 덮어씁니다. v3.8.4 이하에서 올릴 때는 `install-deps.bat`을 한 번 더 실행합니다.
+
+- **큰 글자와 좁은 창**에서도 대화와 입력칸이 겹치지 않도록 다듬었습니다. 단축키 조합이 길면 설명 아래에 이어 표시합니다.
+- **대화방을 바꿀 때** 실제로 열린 방의 이름이 표시됩니다. 이전 대화를 읽다가 마지막 글로 내려와도 키보드로 계속 조작할 수 있습니다.
+- **극장 모드**에서 조작 단추가 대화를 가리지 않도록 자리를 조정했습니다. 작은 방송 창에 한 번에 들어가지 않는 긴 자막은 같은 표시 시간 안에 나누어 보여 줍니다.
+
+<details>
+<summary><b>이전 판 — v3.9.4부터 v3.1.2까지</b></summary>
+<br>
+
+### v3.9.4 변경 사항
 
 - **게임 창 이름과 전송 횟수**를 위쪽에 표시합니다. `보기 멈춤`을 누르면 화면 전송을 중단합니다. 처음 화면을 열거나 보기를 시작하면 옛 TV의 신호가 잡히는 듯한 효과가 잠깐 나타납니다.
 - 창이 넓을 때는 대화방 옆에서 **말풍선 · 실황 · 노벨**을 바로 바꿀 수 있습니다. 대화 모양이나 글자 크기를 바꿔도 읽던 글이 화면에 남고, 맨 아래에서는 마지막 답이 입력칸 위에 보입니다.
 - **수신탑의 전파와 말풍선**을 합친 아이콘을 적용했습니다. 설정 패널의 제목에는 도트 글꼴을, 전송 횟수와 대화 시각에는 숫자를 구분하기 쉬운 글꼴을 썼습니다. 대화 글꼴은 `꾸미기`에서 고른 설정을 따릅니다.
 - **제목 표시줄**은 Edge 전용 창에서 앱 상단과 같은 색으로 이어집니다. 테마를 바꾼 뒤에는 전용 창을 다시 열어 주세요. 작업 표시줄과 탭에는 배율에 맞춰 그린 새 아이콘이 표시됩니다.
 - **첫 연결 안내**는 선택한 AI와 저장된 설정에 맞춰 표시됩니다. 키를 쓰지 않는 로컬 서버도 연결할 수 있습니다. 게임 창만 고른 상태에서 `지금 보기`를 누르면 먼저 `보기 시작`을 누르도록 안내합니다.
-
-<details>
-<summary><b>이전 판 — v3.9.3부터 v3.1.2까지</b></summary>
-<br>
 
 ### v3.9.3 변경 사항
 

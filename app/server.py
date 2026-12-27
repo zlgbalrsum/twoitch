@@ -126,7 +126,14 @@ _KEYLESS_PATHS = frozenset({*_STATIC_FILES, "/favicon.svg", "/favicon.png", "/fa
 _NO_KEY_PAGE = """<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>투위치</title>
 <link rel="stylesheet" href="/design-shared.css"><link rel="stylesheet" href="/theme.css">
-<style>body{display:grid;place-content:center;min-height:100vh;margin:0;padding:var(--tw-page);box-sizing:border-box;background:var(--bg);color:var(--text);font:var(--ds-text-body)/var(--ds-leading-body) var(--font);letter-spacing:var(--tracking);word-break:keep-all}h1{margin:0 0 var(--ds-space-md);color:var(--title);font-size:var(--ds-text-window-title)}p{margin:0}</style>
+<link rel="stylesheet" href="/style.css">
+<style>
+body{display:grid;place-items:center;min-height:100vh;height:auto;padding:var(--tw-page);overflow:auto;word-break:keep-all;overflow-wrap:anywhere}
+main{max-width:34em;border:1px solid var(--line2);border-top:3px solid var(--accent);background:var(--panel);padding:clamp(18px,4vw,36px);border-radius:6px;letter-spacing:.05em}
+h1{display:flex;align-items:center;gap:12px;margin-bottom:var(--ds-space-md);font:700 var(--ds-text-heading)/1.5 var(--air-headline);color:var(--title)}
+h1::before{content:"";flex:none;width:16px;height:16px;border-left:5px solid var(--accent-icon);border-right:5px solid var(--green)}
+p{margin:0;line-height:1.7}
+</style>
 </head><body><main><h1>이 창으로는 열 수 없어요</h1><p>대화를 지키려고 투위치가 직접 연 창에서만 보여요.<br>투위치를 한 번 더 켜 주세요. 이미 켜져 있으면 창만 새로 열려요.</p></main></body></html>
 """.encode()
 
