@@ -727,7 +727,7 @@
     pendingAvatarListRender: false,
     sessionsSig: "",
     pendingSessionsRender: false,
-    displaySaving: false,
+    pendingDisplay: null,
     pcFontsLoaded: false,
     pcFontsLoading: false,
     dockActive: false,
@@ -1866,20 +1866,46 @@
     };
   }
 
+  // Keep display writes in input order, including drags of the theater divider.
+  let displayWork = Promise.resolve();
+  function postDisplayPrefs(body) {
+    state.pendingDisplay = { ...state.pendingDisplay, ...body };
+    const save = displayWork.then(async () => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        await apiFetch("/api/config", { method: "POST", body, signal: controller.signal });
+      } catch (err) {
+        if (controller.signal.aborted) throw new Error("응답이 늦어요. 다시 시도해 주세요.");
+        throw err;
+      } finally {
+        window.clearTimeout(timer);
+      }
+    });
+    const tail = save.catch(() => {});
+    displayWork = tail;
+    return save.finally(() => {
+      if (displayWork === tail) state.pendingDisplay = null;
+    });
+  }
+
+  // A closing tab cannot drain its queue. Only send pending display fields.
+  window.addEventListener("pagehide", () => {
+    if (!state.pendingDisplay) return;
+    fetch("/api/config", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(state.pendingDisplay), keepalive: true,
+    }).catch(() => {});
+  });
+
   async function updateDisplayPref(patch, opts = {}) {
     applyDisplayPrefs(patch, { persistLocal: true, ...opts });
-    state.displaySaving = true;
     try {
-      await apiFetch("/api/config", {
-        method: "POST",
-        body: buildDisplayPrefBody(),
-      });
+      await postDisplayPrefs(buildDisplayPrefBody());
       return true;
     } catch (err) {
       showToast(`화면 설정 저장 실패: ${formatError(err)}`, "err");
       return false;
-    } finally {
-      state.displaySaving = false;
     }
   }
 
@@ -2288,10 +2314,7 @@
       if (el.app) el.app.classList.remove("is-resizing-stage");
       writeStorage(LS_KEYS.theaterRatio, String(state.theaterRatio));
       try {
-        await apiFetch("/api/config", {
-          method: "POST",
-          body: { theater_ratio: state.theaterRatio },
-        });
+        await postDisplayPrefs({ theater_ratio: state.theaterRatio });
       } catch {
         // 다음 저장 시 반영
       }
@@ -2598,7 +2621,7 @@
     }
 
     if (
-      !state.displaySaving &&
+      !state.pendingDisplay &&
       (data.theme !== undefined ||
         data.font_size !== undefined ||
         data.chat_density !== undefined ||
@@ -3121,7 +3144,7 @@
       setControlValueIfIdle(el.cardsDirInput, state.cardsDir, force);
     }
     if (
-      !state.displaySaving &&
+      !state.pendingDisplay &&
       (cfg.theme !== undefined ||
         cfg.font_size !== undefined ||
         cfg.chat_density !== undefined ||
@@ -10788,6 +10811,10 @@
         if (ev.key === "Enter" && !ev.isComposing) {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           stepChatSearchMatch(ev.shiftKey ? -1 : 1);
+        } else if ((ev.key === "ArrowUp" || ev.key === "ArrowDown") && state.chatSearchMatches.length &&
+                   !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+          ev.preventDefault();
+          stepChatSearchMatch(ev.key === "ArrowUp" ? -1 : 1);
         } else if (ev.key === "Escape") {
           ev.preventDefault();
           state.chatSearchQuery = "";
@@ -11204,7 +11231,8 @@
       el.dockAspectSelect.addEventListener("change", async () => {
         const val = el.dockAspectSelect.value;
         if (!VALID_DOCK_ASPECTS.has(val)) return;
-        await updateDisplayPref({ dock_aspect: val });
+        // Queue the resize now so a later exit always runs after it, even during a slow save.
+        updateDisplayPref({ dock_aspect: val });
         if (state.layoutMode === "theater") {
           const hwnd = getValidTargetHwnd();
           if (hwnd > 0) await enableDockWithRetry(hwnd, { maximizeApp: false });
@@ -11744,6 +11772,11 @@
         closeStickerPopover();
         return;
       }
+      // A narrow settings drawer temporarily makes the chat and search box inert.
+      if (ev.key === "Escape" && !isDesktop() && el.app.dataset.sidebar === "open") {
+        setSidebarOpen(false);
+        return;
+      }
       if (ev.key === "Escape" && state.activeEditRow) {
         cancelInlineMessageEdit(state.activeEditRow);
         return;
@@ -11759,7 +11792,7 @@
         return;
       }
       if (ev.key === "Escape" && el.app.dataset.sidebar === "open" &&
-          (!isDesktop() || (el.sidebar?.contains(ev.target) && !isEditableTarget(ev.target)))) {
+          el.sidebar?.contains(ev.target) && !isEditableTarget(ev.target)) {
         setSidebarOpen(false);
         return;
       }
@@ -11787,6 +11820,7 @@
         const hasChat = Boolean(el.chatList && el.chatList.children.length > 0);
         if (!modalOpen && (hasChat || state.chatSearchOpen || state.chatSearchQuery)) {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
+          if (!isDesktop() && el.app.dataset.sidebar === "open") setSidebarOpen(false, { skipFocus: true });
           state.chatSearchOpen = true;
           renderSpeakerBar();
           if (el.chatSearchInput) {
