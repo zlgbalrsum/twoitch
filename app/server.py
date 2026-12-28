@@ -61,6 +61,7 @@ from .config import (
 )
 from .diagnostics import run_diagnostics
 from .dock import WindowDocker
+from .window_size import WindowSize
 from .engine import WatcherEngine
 from .instance import key_cookie
 from .pilot import PilotError
@@ -408,6 +409,7 @@ _POST_ROUTES: dict[str, str] = {
     "/api/dock/update": "_post_dock_update",
     "/api/dock/disable": "_post_dock_disable",
     "/api/window/theme": "_post_window_theme",
+    "/api/window/size": "_post_window_size",
     "/api/pilot/step": "_post_pilot_step",
     "/api/pilot/start": "_post_pilot_start",
     "/api/pilot/stop": "_post_pilot_stop",
@@ -543,6 +545,7 @@ class GameBuddyHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.access_key = access_key  # 로컬 열쇠. 빈 글자면 묻지 않아요(시험). start.py 는 늘 새로 만들어 넣어요.
         self.config_store = config_store
+        self.window_size: WindowSize | None = None
         self.engine = engine
         self.docker = docker if docker is not None else _make_default_docker(config_store)
         self.web_dir = web_dir if web_dir is not None else (PROJECT_ROOT / "web")
@@ -1587,6 +1590,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             maximize_app=maximize_app,
             app_title=app_title,
             client_id=client_id,
+            manage_app=self.server.window_size is None,
         )
         self._send_json(res)
 
@@ -1596,7 +1600,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         dpr = _dpr_field(body.get("dpr"))
         default_aspect = str(self.server.config_store.get_config().get("dock_aspect") or "native")
         aspect = str(body.get("aspect") or default_aspect)
-        res = self.server.docker.update(rect_css=rect_css, dpr=dpr, aspect=aspect)
+        res = self.server.docker.update(rect_css=rect_css, dpr=dpr, aspect=aspect, client_id=str(body.get("client_id") or ""))
         self._send_json(res)
 
     def _post_dock_disable(self) -> None:
@@ -1610,6 +1614,17 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             client_id=client_id,
         )
         self._send_json(res)
+
+    def _post_window_size(self) -> None:
+        body = self._read_json()
+        control = self.server.window_size
+        if control is None or (not body and not control.in_front()):
+            self._send_json({"available": False})
+            return
+        try:
+            self._send_json(control.handle(body))
+        except OSError as exc:
+            raise RuntimeError("전용 창을 확인할 수 없어요. 창을 열고 다시 시도해 주세요.") from exc
 
     def _post_window_theme(self) -> None:
         body = self._read_json()

@@ -100,9 +100,39 @@ p {
   background: color-mix(in srgb, var(--accent) 34%, transparent);
 }
 
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--line2) transparent;
+/* 터치와 다른 엔진에서는 기본 손잡이 폭과 스크롤 동작을 그대로 써요.
+   고대비 화면에서는 색과 크기를 모두 운영체제에 맡겨요. */
+@media (forced-colors: none) and (prefers-contrast: no-preference) {
+  :root { scrollbar-color: var(--tw-scroll-thumb) var(--tw-scroll-track); }
+  @supports selector(::-webkit-scrollbar) {
+    @media (hover: hover) and (pointer: fine) {
+      :root { scrollbar-color: auto; }
+      ::-webkit-scrollbar {
+        width: var(--tw-scroll-size);
+        height: var(--tw-scroll-size);
+      }
+      ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner {
+        background: var(--tw-scroll-track);
+      }
+      ::-webkit-scrollbar-thumb {
+        min-height: 30px;
+        min-width: 30px;
+        border: 2px solid transparent;
+        border-radius: 5px;
+        background-color: var(--tw-scroll-thumb);
+        background-image: linear-gradient(var(--tw-scroll-track) 0 1px, transparent 1px 4px, var(--tw-scroll-track) 4px);
+        background-size: 5px 5px;
+        background-position: center;
+        background-repeat: no-repeat;
+        background-clip: padding-box;
+      }
+      ::-webkit-scrollbar-thumb:horizontal {
+        background-image: linear-gradient(90deg, var(--tw-scroll-track) 0 1px, transparent 1px 4px, var(--tw-scroll-track) 4px);
+      }
+      ::-webkit-scrollbar-thumb:hover { border-width: 1px; background-color: var(--tw-scroll-hover); }
+      ::-webkit-scrollbar-thumb:active { border-width: 1px; background-color: var(--tw-scroll-held); }
+    }
+  }
 }
 
 kbd {
@@ -1078,7 +1108,6 @@ details[open] > .sub-summary::after {
   min-width: 0;
   max-height: calc(2 * var(--speaker-row) + var(--ds-space-sm));
   overflow: auto;
-  scrollbar-width: none;
 }
 
 @media (max-height: 555px) {
@@ -1101,12 +1130,6 @@ details[open] > .sub-summary::after {
 
 .speaker-chip:focus-visible {
   outline-offset: calc(-1 * var(--ds-size-focus));
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .speaker-chips {
-    scrollbar-width: thin;
-  }
 }
 
 .chat-search-wrap {
@@ -2608,8 +2631,6 @@ html[data-chat-style="bubble"] .msg-user .msg-bubble {
   margin: 0 calc(-1 * var(--modal-pad));
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line2) transparent;
 }
 .shortcuts-list:focus-visible { outline-offset: -3px; }
 .shortcuts-row {
@@ -2740,6 +2761,11 @@ html[data-chat-style="bubble"] .msg-user .msg-bubble {
   background: var(--deep);
 }
 
+/* 작은 창에서도 원본 비율을 잴 수 있게 조작줄 아래에 게임 자리를 남겨요. */
+@media (min-height: 480px) {
+  html[data-dock-aspect="contain"] .game-stage { min-height: 168px; }
+}
+
 .stage-toolbar {
   flex: none;
   display: flex;
@@ -2845,6 +2871,7 @@ select.control.stage-select {
   background: var(--deep);
 }
 
+html[data-dock-aspect="contain"] .stage-frame,
 html[data-dock-aspect="fill"] .stage-frame {
   width: 100%;
   height: 100%;

@@ -5,7 +5,7 @@
 <p align="center">
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/screen-chat-dark.webp"><img src="docs/readme/screen-chat-light.webp" alt="투위치 v3.9.5에서 노을과 단풍이 저녁 등대를 함께 보는 모습. 왼쪽은 대화, 오른쪽은 게임 창 미리보기와 전송 설정입니다." width="100%"></picture>
 </p>
-<p align="center"><sub>투위치 v3.9.5 · 게임 화면과 대화는 소개를 위해 만든 예시입니다. 그림 속 <b>화면 자리</b>는 게임 위에 뜬 알림도 함께 보냅니다.</sub></p>
+<p align="center"><sub>화면 예시 · 게임 화면과 대화는 소개를 위해 만들었습니다. 그림 속 <b>화면 자리</b>는 게임 위에 뜬 알림도 함께 보냅니다.</sub></p>
 
 <p align="center">
 <a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/button-download-dark.png"><img src="docs/readme/button-download-light.png" alt="최신 다운로드" width="158"></picture></a>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.5-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.6-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
 <img src="https://img.shields.io/badge/Python-3.11%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.11+">
 </p>
@@ -41,7 +41,7 @@
 
 <table>
 <tr>
-<td width="50%" valign="top"><sub>화면 배치</sub><br><b>극장(도킹) 모드</b><br><br>설정 · 게임 · 대화창을 한 화면에 배치합니다. 원래 크기(기본) · 16:9 · 채우기를 전환합니다.</td>
+<td width="50%" valign="top"><sub>화면 배치</sub><br><b>극장(도킹) 모드</b><br><br>설정 · 게임 · 대화창을 한 화면에 배치합니다. 게임의 가로세로 비율을 유지하며 키울 수 있습니다.</td>
 <td width="50%" valign="top"><sub>대화 모양</sub><br><b>말풍선 · 실황 · 노벨</b><br><br>꾸미기에서 밝은 판과 어두운 판, 글꼴과 글자 크기를 고릅니다.</td>
 </tr>
 <tr>
@@ -73,7 +73,8 @@
 - 반반 모니터 사용을 권장합니다. 게임 창을 `Win+←`로 왼쪽에, 투위치 브라우저 창을 `Win+→`로 오른쪽에 배치하면 함께 보기 편합니다.
 - 듀얼 모니터에서는 한쪽에 게임, 다른 쪽에 브라우저 창을 배치합니다.
 - 게임은 **창 모드** 또는 **테두리 없는 창 모드**로 실행해야 화면을 정상적으로 캡처할 수 있습니다. 창이 최소화되어 있으면 캡처를 건너뜁니다(독점 전체화면은 `미확인`).
-- **극장(도킹) 모드**에서는 위쪽에 게임 창을 놓고 아래에서 대화합니다. `원래 크기`·`16:9 확대`·`프레임 채움` 중에서 고른 뒤 `다시 맞추기`를 누릅니다. `나가기`로 극장 모드를 끄거나 프로그램을 종료하면 게임 창이 원래 위치와 크기로 돌아갑니다.
+- **투위치 창**은 Windows 전용 창의 `꾸미기 → 창 크기`에서 조절합니다. 28가지 크기 중 하나를 고르거나 가로·세로를 직접 입력한 뒤 `적용`을 누릅니다. 창을 닫아도 마지막 위치와 크기, 최대화와 고정 상태를 기억합니다. 너무 작게 고정했다면 글을 쓰는 칸 밖에서 `Ctrl + Alt + 0`을 눌러 고정을 풀고 처음 크기로 돌립니다.
+- **게임 창**은 극장 모드 위쪽에서 맞춥니다. `원래 크기`는 창을 그대로 옮깁니다. `원본 비율 맞춤`은 처음 올린 게임 화면의 가로세로 비율을 유지하면서 빈자리에 맞춰 키우거나 줄입니다. `16:9 확대`와 `프레임 채움`도 고를 수 있습니다. 크기 조절을 지원하지 않는 게임은 가운데에 놓습니다. `나가기`를 누르거나 투위치를 종료하면 게임 창이 원래 자리와 크기로 돌아갑니다.
 
 </details>
 
@@ -385,17 +386,23 @@ AI 서비스에 이미 보낸 화면과 대화는 이 PC에서 지울 수 없습
 
 ## 04 바뀐 점
 
-### v3.9.5 변경 사항
+### v3.9.6 변경 사항
 
 업데이트하려면 투위치를 종료한 뒤 새 ZIP을 풀어 기존 프로그램 폴더에 덮어씁니다. v3.8.4 이하에서 올릴 때는 `install-deps.bat`을 한 번 더 실행합니다.
+
+- **꾸미기 → 창 크기**에서 전용 창을 조절하고 고정할 수 있습니다. 화면이 좁아지면 작업 표시줄을 피해 창을 줄이고, 넓은 화면으로 돌아가면 고른 크기를 다시 적용합니다.
+- **극장 → 원본 비율 맞춤**을 고르면 세로 게임과 와이드 게임도 비율을 유지합니다. 게임을 놓을 공간이 부족할 때는 창을 키운 뒤 `다시 맞추기`를 누릅니다.
+- **스크롤 막대**는 전용 창에서 보라색 손잡이를 마우스로 잡으면 민트색으로 바뀝니다. 터치 화면은 기본 폭을 사용하고 고대비 모드에서는 시스템 색과 크기를 따릅니다.
+
+<details>
+<summary><b>이전 판 — v3.9.5부터 v3.1.2까지</b></summary>
+<br>
+
+### v3.9.5 변경 사항
 
 - **큰 글자와 좁은 창**에서도 대화와 입력칸이 겹치지 않도록 다듬었습니다. 단축키 조합이 길면 설명 아래에 이어 표시합니다.
 - **대화방을 바꿀 때** 실제로 열린 방의 이름이 표시됩니다. 이전 대화를 읽다가 마지막 글로 내려와도 키보드로 계속 조작할 수 있습니다.
 - **극장 모드**에서 조작 단추가 대화를 가리지 않도록 자리를 조정했습니다. 작은 방송 창에 한 번에 들어가지 않는 긴 자막은 같은 표시 시간 안에 나누어 보여 줍니다.
-
-<details>
-<summary><b>이전 판 — v3.9.4부터 v3.1.2까지</b></summary>
-<br>
 
 ### v3.9.4 변경 사항
 

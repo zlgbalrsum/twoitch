@@ -61,7 +61,7 @@
   const VALID_STICKER_MODES = new Set(["off", "auto", "on"]);
   const VALID_BUBBLE_RADII = new Set(["sharp", "normal", "round"]);
   const VALID_LAYOUT_MODES = new Set(["split", "theater"]);
-  const VALID_DOCK_ASPECTS = new Set(["native", "16:9", "fill"]);
+  const VALID_DOCK_ASPECTS = new Set(["native", "contain", "16:9", "fill"]);
   const VALID_WATCH_MODES = new Set(["auto", "game", "video", "general"]);
   const VALID_DETECTED_WATCH_MODES = new Set(["", "game", "video", "general"]);
   const WATCH_MODE_SHORT = { game: "게임", video: "영상·뮤비", general: "일반 화면" };
@@ -122,6 +122,7 @@
   const STAGE_GUIDE_DEFAULT = "선택한 게임 창이 여기에 쏙 올라와요 · Alt+Tab으로 다른 창 가면 함께 내려가요";
   const STAGE_GUIDE_NO_WINDOW = "게임을 켜고 설정의 보기 탭에서 대상 창을 고르면 자동으로 가운데에 들어가요";
   const STAGE_GUIDE_FAILED = "자동 배치에 실패했어요. 오른쪽 위 '다시 맞추기'를 눌러 주세요";
+  const STAGE_GUIDE_SMALL = "창을 키우고 ‘다시 맞추기’를 눌러 주세요.";
   const DOCK_RETRY_MAX = 4;
   const DOCK_RETRY_MS = 150;
   const PAGE_CLIENT_ID = `p_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
@@ -1641,6 +1642,7 @@
   }
 
   function formatDockAspectLabel(aspect) {
+    if (aspect === "contain") return "극장 프레임 · 원본 비율 맞춤";
     if (aspect === "16:9") return "극장 프레임 · 16:9";
     if (aspect === "fill") return "극장 프레임 · 채움";
     return "극장 프레임 · 원래 크기";
@@ -1945,11 +1947,21 @@
     if (el.stageGuide) el.stageGuide.textContent = String(text || STAGE_GUIDE_DEFAULT);
   }
 
+  // 같은 탭의 창 요청을 순서대로 처리해요. 느린 도킹이 나가기보다 늦게 도착하지 않게 해요.
+  let dockWork = Promise.resolve();
+  function postDock(url, body) {
+    const work = dockWork.then(() => apiFetch(url, { method: "POST", body }));
+    dockWork = work.catch(() => {});
+    return work;
+  }
+
   function cancelDockRetry() {
     state.dockRetrySeq += 1;
     if (state.dockRetryTimer) {
       window.clearTimeout(state.dockRetryTimer);
       state.dockRetryTimer = null;
+      state.dockRetryCancel?.();
+      state.dockRetryCancel = null;
     }
   }
 
@@ -2047,21 +2059,22 @@
   async function enableDock(hwnd, opts = {}) {
     if (!hwnd) return false;
     const rect = getStageRect();
-    if (!rect) return false;
+    if (!rect || rect.width < 64 || rect.height < 64) {
+      await releaseSmallStage();
+      return false;
+    }
     state.dockUnloadSent = false;
+    const seq = state.dockRetrySeq;
     try {
-      const res = await apiFetch("/api/dock/enable", {
-        method: "POST",
-        body: {
-          hwnd,
-          rect,
-          dpr: getCurrentDpr(),
-          aspect: state.dockAspect || "native",
-          maximize_app: opts.maximizeApp !== false,
-          app_title: (document.title || BRAND.short).trim() || BRAND.short,
-          client_id: PAGE_CLIENT_ID,
-        },
+      const res = await postDock("/api/dock/enable", {
+        hwnd, rect,
+        dpr: getCurrentDpr(),
+        aspect: state.dockAspect || "native",
+        maximize_app: opts.maximizeApp !== false,
+        app_title: (document.title || BRAND.short).trim() || BRAND.short,
+        client_id: PAGE_CLIENT_ID,
       });
+      if (seq !== state.dockRetrySeq) return false;
       if (res && res.ok === false) {
         throw new Error(res.error || "게임 창을 프레임에 올리지 못했어요.");
       }
@@ -2076,6 +2089,7 @@
       }
       return true;
     } catch (err) {
+      if (seq !== state.dockRetrySeq) return false;
       state.dockActive = false;
       setStageGuide(STAGE_GUIDE_FAILED);
       if (!opts.silent) showToast(`극장 도킹 실패: ${formatError(err)}`, "err");
@@ -2093,20 +2107,21 @@
     let attempt = 0;
     return new Promise((resolve) => {
       const step = async () => {
+        state.dockRetryTimer = null;
+        state.dockRetryCancel = null;
         if (seq !== state.dockRetrySeq || state.layoutMode !== "theater") {
           resolve(false);
           return;
         }
         const rect = getStageRect();
-        if (!rect || rect.width < 100 || rect.height < 100) {
+        if (!rect || rect.width < 64 || rect.height < 64) {
           if (attempt < DOCK_RETRY_MAX) {
             attempt += 1;
+            state.dockRetryCancel = () => resolve(false);
             state.dockRetryTimer = window.setTimeout(step, DOCK_RETRY_MS);
             return;
           }
-          state.dockActive = false;
-          setStageGuide(STAGE_GUIDE_FAILED);
-          if (!opts.silent) showToast("극장 프레임 크기를 준비하지 못했어요. '다시 맞추기'를 눌러 주세요.", "warn");
+          await releaseSmallStage();
           resolve(false);
           return;
         }
@@ -2120,16 +2135,24 @@
   async function updateDockNow() {
     if (state.layoutMode !== "theater" || !state.dockActive) return;
     const rect = getStageRect();
-    if (!rect) return;
+    if (!rect || rect.width < 64 || rect.height < 64) {
+      await releaseSmallStage();
+      return;
+    }
     try {
-      const res = await apiFetch("/api/dock/update", {
-        method: "POST",
-        body: {
-          rect,
-          dpr: getCurrentDpr(),
-          aspect: state.dockAspect || "native",
-        },
+      const seq = state.dockRetrySeq;
+      const res = await postDock("/api/dock/update", {
+        rect,
+        dpr: getCurrentDpr(),
+        aspect: state.dockAspect || "native",
+        client_id: PAGE_CLIENT_ID,
       });
+      if (seq !== state.dockRetrySeq) return;
+      if (res?.ignored) {
+        state.dockActive = false;
+        setStageGuide("다른 탭에서 게임 창을 보고 있어요.");
+        return;
+      }
       if (res && (res.ok === false || res.active === false)) {
         state.dockActive = false;
         setStageGuide(STAGE_GUIDE_NO_WINDOW);
@@ -2139,19 +2162,31 @@
     }
   }
 
+  // 서버가 받지 못할 정도로 작아지면 게임이 예전 자리에 남아 조작줄을 가리지 않게 해요.
+  // 앱은 사용자가 방금 고른 크기로 두고 게임 창만 원래 자리에 돌려놔요.
+  async function releaseSmallStage() {
+    setStageGuide(STAGE_GUIDE_SMALL);
+    if (state.dockActive) await disableDock({ keepApp: true });
+  }
+
   async function disableDock(opts = {}) {
     cancelDockRetry();
     cancelScheduledDockUpdate();
-    state.dockActive = false;
+    const seq = state.dockRetrySeq;
     try {
-      const res = await apiFetch("/api/dock/disable", {
-        method: "POST",
-        body: { client_id: PAGE_CLIENT_ID },
-      });
-      return !(res && res.ignored);
-    } catch (err) {
-      if (!opts.silent) showToast(`창 원복 실패: ${formatError(err)}`, "err");
+      const res = await postDock("/api/dock/disable", { client_id: PAGE_CLIENT_ID, restore_app: !opts.keepApp });
+      if (seq !== state.dockRetrySeq) return false;
+      if (res?.ok === false) throw new Error(res.error || "게임 창을 원래 자리로 돌리지 못했어요.");
+      state.dockActive = false;
+      if (res?.ignored) {
+        setStageGuide("다른 탭에서 게임 창을 보고 있어요.");
+        if (!opts.silent && !opts.keepApp) showToast("극장 모드를 켠 다른 탭에서 꺼 주세요.", "info");
+        return false;
+      }
       return true;
+    } catch (err) {
+      if (!opts.silent) showToast(`창을 되돌리지 못했어요. 다시 시도해 주세요. ${formatError(err)}`, "err");
+      return false;
     }
   }
 
@@ -2179,9 +2214,8 @@
   }
 
   async function exitTheaterMode() {
-    const released = await disableDock({ silent: true });
+    if (!await disableDock()) return;
     await updateDisplayPref({ layout_mode: "split" });
-    if (!released) showToast("게임 창은 극장 모드를 켠 다른 탭에 올라가 있어요. 그 탭에서 꺼 주세요.", "info");
   }
 
   function toggleTheaterMode() {

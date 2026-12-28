@@ -95,7 +95,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "sticker_packs": [{"id": "base", "name": "기본", "on": True, "memo": ""}],  # 스티커 묶음. 스티커의 pack 칸이 이 id 를 가리켜요
     "layout_mode": "split",  # "split" | "theater"
     "theater_ratio": 64,
-    "dock_aspect": "native",  # "native" | "16:9" | "fill"
+    "dock_aspect": "native",  # "native" | "contain" | "16:9" | "fill"
     "pilot_enabled": False,
     "pilot_speaker": "",
     "pilot_cohost_mode": "auto",  # "auto" | "selected" | "solo"
@@ -151,7 +151,7 @@ VALID_ICON_MOTIONS = {"off", "soft", "rich"}
 VALID_EMOJI_MODES = {"off", "auto", "on"}
 VALID_STICKER_MODES = {"off", "auto", "on"}
 VALID_LAYOUT_MODES = {"split", "theater"}
-VALID_DOCK_ASPECTS = {"native", "16:9", "fill"}
+VALID_DOCK_ASPECTS = {"native", "contain", "16:9", "fill"}
 VALID_PREVIEW_SHIELDS = {"none", "dim", "blur", "hide"}
 VALID_PILOT_READ_MODES = {"summary", "detailed", "off"}
 VALID_PILOT_COHOST_MODES = {"auto", "selected", "solo"}

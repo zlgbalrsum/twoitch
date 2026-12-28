@@ -35,6 +35,13 @@
   /* --green: #62d6a9; */
   /* --red: #f2958d; */
 
+  /* 스크롤 막대. 고대비 모드에서는 시스템 표시를 따라요. */
+  /* --tw-scroll-track: var(--panel); */
+  /* --tw-scroll-thumb: #c6a2ff; */
+  /* --tw-scroll-hover: #ded9ee; */
+  /* --tw-scroll-held: var(--green); */
+  /* --tw-scroll-size: 14px; */
+
   /* 설정 창 폭 */
   /* --sidebar-w: 440px; */
 

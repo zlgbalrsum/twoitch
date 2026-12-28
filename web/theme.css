@@ -175,6 +175,12 @@
   --red-soft: var(--tw-bad-face);
   --green: var(--tw-pair);
   --green-soft: var(--tw-sel);
+  /* 방송 조절 막대처럼 평소엔 보라색, 잡고 있는 동안은 민트색이에요. */
+  --tw-scroll-track: var(--panel);
+  --tw-scroll-thumb: color-mix(in srgb, var(--accent2) 72%, var(--muted));
+  --tw-scroll-hover: var(--accent2);
+  --tw-scroll-held: var(--green);
+  --tw-scroll-size: 12px;
   --scrim: var(--tw-veil);
   --me-face: var(--tw-sel);
 

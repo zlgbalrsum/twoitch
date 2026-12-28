@@ -1,0 +1,21 @@
+/* 전용 창 · 설정을 좁혀도 현재 크기와 해제 칸을 온전히 남겨요. */
+#panelWindowSize > summary { flex-wrap: wrap; row-gap: 0; }
+#windowCurrent { overflow-wrap: anywhere; word-break: keep-all; color: var(--green); font-weight: 600; font-variant-numeric: tabular-nums; }
+#windowOptions, #windowManual { display: grid; gap: var(--ds-space-gap); min-width: 0; }
+#windowOptions { grid-template-columns: minmax(0, 1fr); }
+#windowManual { grid-template-columns: repeat(auto-fit, minmax(min(100%, 7em), 1fr)); }
+#panelWindowSize .window-actions { display: flex; flex-wrap: wrap; gap: var(--ds-space-gap); }
+#windowOptions > label { overflow-wrap: anywhere; }
+#windowManual > label { min-width: 0; color: var(--muted); }
+#windowManual input { width: 100%; margin-top: var(--ds-space-xs); font-variant-numeric: tabular-nums; }
+#panelWindowSize .window-actions > .btn { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+#panelWindowSize :is(.control,.btn,.hint) { overflow-wrap: anywhere; word-break: keep-all; }
+#panelWindowSize .control { min-width: 0; width: 100%; height: auto; min-height: calc(max(var(--ds-size-control), 1.6em) + 2 * var(--ds-lining)); line-height: 1.4; font-variant-numeric: tabular-nums; }
+#panelWindowSize[data-touch] :is(.check-row, .btn) { min-height: var(--ds-size-tap); }
+#panelWindowSize[data-touch] .control { min-height: max(var(--ds-size-tap), 1.6em + 2 * var(--ds-lining)); }
+#windowHint { margin: 0; }
+#windowHint[data-error] { color: var(--red); }
+#panelWindowSize [hidden] { display: none; }
+@media (forced-colors: active) {
+  #windowCurrent, #windowHint[data-error] { color: CanvasText; }
+}

@@ -44,7 +44,7 @@ ICON_SMALL = 0
 ICON_BIG = 1
 
 _BROWSER_CLASSES = ("Chrome_WidgetWin", "MozillaWindowClass")
-_VALID_ASPECTS = ("native", "16:9", "fill")
+_VALID_ASPECTS = ("native", "contain", "16:9", "fill")
 _ZORDER_INTERVAL_SEC = 0.1
 _FIXED_SIZE_TOLERANCE_PX = 16
 _MOVE_SETTLE_STEPS = 10
@@ -622,10 +622,12 @@ class WindowDocker:
             items = []
             for h in hwnds:
                 orig = (self._orig_game if self._active and h == self._game_hwnd else self._pending_release.get(h)) or {}
+                normal = orig.get("normal_rect")
                 items.append({
                     "hwnd": int(h),
                     "exe": self._safe_process_name(h),
-                    "rect": list(orig["rect"]) if orig.get("rect") else None,
+                    "rect": list(normal or orig["rect"]) if normal or orig.get("rect") else None,
+                    "has_normal_rect": bool(normal),
                     "zoomed": bool(orig.get("zoomed")),
                 })
             data: dict[str, Any] = dict(items[0])
@@ -644,7 +646,13 @@ class WindowDocker:
         elif rect[2] - rect[0] < 50 or rect[3] - rect[1] < 50:
             rect = None
         zoomed = item.get("zoomed") is True
-        return {"hwnd": hwnd, "rect": tuple(rect) if rect else None, "zoomed": zoomed} if rect or zoomed else None
+        if not rect and not zoomed:
+            return None
+        saved = {"hwnd": hwnd, "rect": tuple(rect) if rect else None, "zoomed": zoomed}
+        # 옛 복구 기록의 최대화 좌표를 보통 창 좌표로 잘못 쓰지 않아요.
+        if zoomed and rect and item.get("has_normal_rect") is True:
+            saved["normal_rect"] = tuple(rect)
+        return saved
 
     def _clear_state_file_locked(self) -> None:
         sf = self._state_file
@@ -916,13 +924,42 @@ class WindowDocker:
         saved = self._orig_game
         if not saved or int(saved.get("hwnd") or 0) != int(game_hwnd):
             return None
-        if saved.get("zoomed"):
-            return None
-        rect = saved.get("rect")
+        rect = saved.get("normal_rect" if saved.get("zoomed") else "rect")
         if rect is None:
             return None
         l, t, r, b = rect
         return max(100, int(r - l)), max(80, int(b - t))
+
+    def _restore_for_fit_locked(
+        self, hwnd: int, was_iconic: bool, first: bool = False, saved: dict[str, Any] | None = None
+    ) -> bool:
+        """비동기 복원이 끝난 뒤에만 게임 안쪽 너비와 높이를 재요."""
+        self._safe_show_window(hwnd, SW_RESTORE)
+        again = was_iconic
+        remaining = 20
+        while True:
+            if not self._api.is_iconic(hwnd):
+                if not self._api.is_zoomed(hwnd):
+                    normal = self._capture_orig_rect_locked(hwnd)
+                    if saved and normal:
+                        if saved.get("zoomed"):
+                            saved.setdefault("normal_rect", normal)
+                        elif saved.get("rect") is None:
+                            saved["rect"] = normal
+                    return True
+                # 최대화했다가 최소화한 창은 첫 복원에서 최대화로 돌아올 수 있어요.
+                if again:
+                    again = False
+                    if first and saved:
+                        saved["zoomed"] = True
+                    self._safe_show_window(hwnd, SW_RESTORE)
+                    # 첫 복원이 늦어도 일반 창으로 돌아오는 두 번째 복원에 0.2초를 온전히 줘요.
+                    remaining = 20
+            if not remaining or self._is_hung(hwnd):
+                break
+            remaining -= 1
+            time.sleep(0.01)
+        return False
 
     def _compute_placement(
         self,
@@ -957,13 +994,30 @@ class WindowDocker:
             win_w, win_h = 0, 0
         pad_l, pad_t, pad_r, pad_b = pads
 
-        if cli_size is not None and win_w > 0 and win_h > 0:
+        measured = (cli_size is not None and 0 < cli_size[0] <= win_w and 0 < cli_size[1] <= win_h)
+        if measured:
             chrome_w = max(0, win_w - cli_size[0])
             chrome_h = max(0, win_h - cli_size[1])
         else:
             chrome_w, chrome_h = 0, 0
         vis_chrome_w = max(0, chrome_w - pad_l - pad_r)
         vis_chrome_h = max(0, chrome_h - pad_t - pad_b)
+
+        # 첫 도킹에서만 창 안쪽 크기를 기억해요. 다른 맞춤을 거친 뒤에도
+        # 이전에 요청한 크기나 반올림 오차가 원래 화면 비율을 바꾸지 않아요.
+        saved = self._orig_game
+        source = None
+        if saved and saved.get("hwnd") == game_hwnd:
+            if measured and not saved.get("client"):
+                original = self._orig_game_size_locked(game_hwnd)
+                if original and original[0] > chrome_w and original[1] > chrome_h:
+                    saved["client"] = (original[0] - chrome_w, original[1] - chrome_h)
+                else:
+                    saved["client"] = cli_size
+            source = saved.get("client")
+        if aspect == "contain" and (not measured or not source):
+            # 안쪽을 잴 수 없는 창은 임의의 비율로 늘리지 않아요.
+            aspect = "native"
 
         if aspect == "native":
             if size_override is not None:
@@ -986,14 +1040,16 @@ class WindowDocker:
             w = tw + pad_l + pad_r
             h = th + pad_t + pad_b
         else:
-            avail_cw = max(160, tw - vis_chrome_w)
-            avail_ch = max(90, th - vis_chrome_h)
-            if avail_cw * 9 <= avail_ch * 16:
+            rw, rh = source if aspect == "contain" else (16, 9)
+            avail_cw = max(1, tw - vis_chrome_w)
+            # 윗줄을 가리지 않도록 보이지 않는 위 테두리도 자리를 잡아 둬요.
+            avail_ch = max(1, th - vis_chrome_h - pad_t)
+            if avail_cw * rh <= avail_ch * rw:
                 fit_cw = avail_cw
-                fit_ch = max(1, round(avail_cw * 9.0 / 16.0))
+                fit_ch = max(1, round(avail_cw * rh / rw))
             else:
                 fit_ch = avail_ch
-                fit_cw = max(1, round(avail_ch * 16.0 / 9.0))
+                fit_cw = max(1, round(avail_ch * rw / rh))
             vis_w = fit_cw + vis_chrome_w
             vis_h = fit_ch + vis_chrome_h
             vis_x = tx + (tw - vis_w) // 2
@@ -1002,6 +1058,7 @@ class WindowDocker:
             y = vis_y - pad_t
             w = vis_w + pad_l + pad_r
             h = vis_h + pad_t + pad_b
+            y = max(ty, y)
 
         if y < ty:
             dy = ty - y
@@ -1219,6 +1276,7 @@ class WindowDocker:
         maximize_app: bool = True,
         app_title: str = brand.SHORT,
         client_id: str = "",
+        manage_app: bool = True,
     ) -> dict[str, Any]:
         """극장(도킹) 모드를 활성화합니다."""
         if not self._is_windows():
@@ -1254,7 +1312,9 @@ class WindowDocker:
                 gr = self._capture_orig_rect_locked(g_hwnd)
                 ar = self._capture_orig_rect_locked(a_hwnd)
                 self._orig_game = {"hwnd": g_hwnd, "rect": gr, "zoomed": self._api.is_zoomed(g_hwnd)}
-                self._orig_app = {"hwnd": a_hwnd, "rect": ar, "zoomed": self._api.is_zoomed(a_hwnd)}
+                # 전용 창 크기와 위치는 사용자가 직접 조절해요. 극장을 나갈 때도 그 선택을 지켜요.
+                self._orig_app = ({"hwnd": a_hwnd, "rect": ar, "zoomed": self._api.is_zoomed(a_hwnd)}
+                                  if manage_app else None)
             elif self._game_hwnd and self._game_hwnd != g_hwnd:
                 # 다른 게임 창으로 교체 시 이전 게임 창은 최상위 해제 후 복원
                 switched_game = True
@@ -1264,20 +1324,22 @@ class WindowDocker:
                 self._orig_game = {"hwnd": g_hwnd, "rect": gr, "zoomed": self._api.is_zoomed(g_hwnd)}
             if g_hwnd in self._pending_release:
                 # 아직 못 돌려놓은 창을 다시 도킹해요. 지금 자리가 아니라 그때 적어 둔 원래 자리를 이어받아요.
-                self._orig_game = self._pending_release.pop(g_hwnd) or self._orig_game
+                # 계산에 실패할 수 있어 복구 목록에서는 도킹이 확정될 때 빼요.
+                self._orig_game = self._pending_release[g_hwnd] or self._orig_game
             if not same_active_game:
                 self._asked_sizes.clear()
             self._fixed_fit = None
 
-            if maximize_app and not self._api.is_zoomed(a_hwnd):
+            grow_app = manage_app and maximize_app and not self._api.is_zoomed(a_hwnd)
+            if grow_app:
                 self._safe_show_window(a_hwnd, SW_MAXIMIZE)
                 time.sleep(0.08)
 
-            if g_was_iconic or self._api.is_zoomed(g_hwnd):
-                self._safe_show_window(g_hwnd, SW_RESTORE)
-                if g_was_iconic and self._orig_game is not None and self._orig_game.get("rect") is None:
-                    time.sleep(0.05)
-                    self._orig_game["rect"] = self._capture_orig_rect_locked(g_hwnd)
+            restore_game = g_was_iconic or self._api.is_zoomed(g_hwnd)
+            ready = not restore_game or self._restore_for_fit_locked(
+                g_hwnd, g_was_iconic, not same_active_game and g_hwnd not in self._pending_release,
+                self._orig_game,
+            )
 
             size_override: tuple[int, int] | None = None
             keep_size = norm_aspect == "native"
@@ -1292,15 +1354,27 @@ class WindowDocker:
             origin = self._api.client_to_screen(a_hwnd)
             calc = self._compute_placement(
                 a_hwnd, g_hwnd, parsed_rect, dpr, norm_aspect, size_override=size_override, origin=origin
-            )
+            ) if ready else None
             if calc is None:
-                if switched_game:
+                if not same_active_game:
+                    # 대기 직후 첫 요청이 도착할 수도 있어요. 창을 다시 읽어 추측하지 않고
+                    # 복원이 끝났거나 원래 최대화를 확인한 때에만 되돌려요.
+                    known_zoom = bool(self._orig_game and self._orig_game.get("zoomed"))
+                    if restore_game and g_hwnd not in self._pending_release and (ready or known_zoom):
+                        self._restore_saved_locked(self._orig_game)
+                    if grow_app or switched_game:
+                        self._restore_saved_locked(self._orig_app)
                     self._active = False
                     self._game_hwnd = 0
+                    self._app_hwnd = 0
                     self._orig_game = None
+                    self._orig_app = None
                     self._last_rect = None
+                    self._last_frame = None
+                    self._fit_watch = None
                     self._sync_state_file_locked()
-                self._last_error = "앱 창 좌표를 계산하지 못했어요."
+                self._last_error = ("앱 창 좌표를 계산하지 못했어요." if ready
+                                    else "게임 창이 원래 크기로 돌아온 뒤 다시 맞춰 주세요.")
                 self._last_reason = "enable_failed"
                 return {"ok": False, "error": self._last_error}
             place, target, pads = calc
@@ -1316,6 +1390,7 @@ class WindowDocker:
             )
 
             self._active = True
+            self._pending_release.pop(g_hwnd, None)
             self._game_hwnd = g_hwnd
             self._app_hwnd = a_hwnd
             self._aspect = norm_aspect
@@ -1331,7 +1406,9 @@ class WindowDocker:
             self._ensure_z_thread_locked(force_restart=True)
             return {"ok": True, **self.status()}
 
-    def update(self, rect_css: dict[str, Any], dpr: float = 1.0, aspect: str = "native") -> dict[str, Any]:
+    def update(
+        self, rect_css: dict[str, Any], dpr: float = 1.0, aspect: str = "native", client_id: str = ""
+    ) -> dict[str, Any]:
         """활성 상태일 때 프레임 좌표에 맞춰 게임 창 위치를 갱신합니다."""
         if not self._is_windows():
             return dict(_NON_WIN_ERR)
@@ -1341,7 +1418,10 @@ class WindowDocker:
         norm_aspect = _normalize_aspect(aspect)
 
         disable_req: tuple[bool, bool, str, str] | None = None
+        cid = str(client_id or "").strip()[:80]
         with self._lock:
+            if cid and self._owner_client_id and cid != self._owner_client_id:
+                return {"ok": True, "ignored": True, "reason": "stale_client"}
             if not self._active:
                 return {"ok": True, "skipped": True, **self.status()}
             g_hwnd = self._game_hwnd
@@ -1356,12 +1436,14 @@ class WindowDocker:
                 return {"ok": True, "skipped": True, **self.status()}
         if disable_req is not None:
             rg, ra, rsn, err_msg = disable_req
-            res_dis = self.disable(restore_game=rg, restore_app=ra, reason=rsn, expected_game_hwnd=g_hwnd)
+            res_dis = self.disable(restore_game=rg, restore_app=ra, reason=rsn, expected_game_hwnd=g_hwnd, client_id=cid)
             if res_dis.get("ignored"):
-                return {"ok": True, "skipped": True, **self.status()}
+                return res_dis
             return {"ok": False, "error": err_msg}
 
         with self._lock:
+            if cid and self._owner_client_id and cid != self._owner_client_id:
+                return {"ok": True, "ignored": True, "reason": "stale_client"}
             if not self._active:
                 return {"ok": True, "skipped": True, **self.status()}
             g_hwnd = self._game_hwnd
@@ -1435,17 +1517,18 @@ class WindowDocker:
         if not self._api.is_window(hwnd):
             return
         try:
-            if saved.get("zoomed"):
-                self._safe_show_window(hwnd, SW_MAXIMIZE)
-            else:
-                if self._api.is_zoomed(hwnd) or self._api.is_iconic(hwnd):
-                    self._safe_show_window(hwnd, SW_RESTORE)
-                rect = saved.get("rect")
-                if rect is not None:
+            zoomed = saved.get("zoomed")
+            rect = saved.get("normal_rect" if zoomed else "rect")
+            if rect is not None:
+                # 최대화를 나중에 풀어도 도킹 전 위치와 크기로 돌아가게 해요.
+                iconic = self._api.is_iconic(hwnd)
+                if not (iconic or self._api.is_zoomed(hwnd)) or self._restore_for_fit_locked(hwnd, iconic):
                     l, t, r, b = rect
                     w = max(100, r - l)
                     h = max(80, b - t)
                     self._move_with_lock(hwnd, 0, l, t, w, h, SWP_NOACTIVATE | SWP_NOZORDER)
+            if zoomed:
+                self._safe_show_window(hwnd, SW_MAXIMIZE)
         except Exception:
             pass
 

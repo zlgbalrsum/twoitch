@@ -29,6 +29,7 @@ from app.appearance import shown_theme, write_window_theme
 from app.capture import list_windows
 from app.config import ConfigStore, get_data_dir
 from app.dock import WindowDocker
+from app.window_size import NativeWindow, WindowSize, read_size
 from app.engine import WatcherEngine
 from app.hotkeys import HotkeyManager, key_names
 from app.instance import InstanceLock, entry_url
@@ -196,118 +197,21 @@ def _ensure_app_window_onscreen(
     title: str = brand.SHORT,
     timeout_sec: float = 6.0,
     stop_event: threading.Event | None = None,
+    window: WindowSize | None = None,
 ) -> bool:
-    """전용 앱 창이 화면 밖에 열렸을 때만 기본 작업영역 오른쪽 절반 안쪽으로 1회 이동합니다."""
-    if os.name != "nt":
+    """같은 제목의 다른 브라우저는 옮기지 않고, 새로 연 전용 창만 찾아요."""
+    if os.name != "nt" or title != brand.SHORT or window is None:
         return False
-    target_title = str(title or "").strip()
-    if not target_title:
-        return False
-    try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        enum_cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        user32.EnumWindows.argtypes = [enum_cb_type, wintypes.LPARAM]
-        user32.EnumWindows.restype = wintypes.BOOL
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        user32.IsIconic.argtypes = [wintypes.HWND]
-        user32.IsIconic.restype = wintypes.BOOL
-        user32.IsZoomed.argtypes = [wintypes.HWND]
-        user32.IsZoomed.restype = wintypes.BOOL
-        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        user32.GetClassNameW.restype = ctypes.c_int
-        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-        user32.GetWindowTextLengthW.restype = ctypes.c_int
-        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        user32.GetWindowTextW.restype = ctypes.c_int
-        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
-        user32.GetWindowRect.restype = wintypes.BOOL
-        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-        user32.GetSystemMetrics.restype = ctypes.c_int
-        user32.SetWindowPos.argtypes = [
-            wintypes.HWND,
-            wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.UINT,
-        ]
-        user32.SetWindowPos.restype = wintypes.BOOL
-    except Exception:
-        return False
-
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            return False
+    stop = stop_event or threading.Event()
+    deadline = time.monotonic() + timeout_sec
+    while not stop.is_set() and time.monotonic() < deadline:
         try:
-            work = _get_work_area()
-            if work is not None:
-                vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
-                vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
-                vw = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
-                vh = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
-                virtual = (vx, vy, vx + vw, vy + vh) if (vw > 0 and vh > 0) else work
-                scale = _get_primary_dpi_scale()
-
-                matches: list[tuple[int, tuple[int, int, int, int]]] = []
-
-                def _cb(hwnd: int, _lparam: int) -> bool:
-                    if not user32.IsWindowVisible(hwnd):
-                        return True
-                    if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
-                        return True
-                    cls_buf = ctypes.create_unicode_buffer(128)
-                    cls_len = user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
-                    if cls_len <= 0 or cls_buf.value != "Chrome_WidgetWin_1":
-                        return True
-                    t_len = user32.GetWindowTextLengthW(hwnd)
-                    if t_len <= 0 or t_len > 256:
-                        return True
-                    t_buf = ctypes.create_unicode_buffer(t_len + 1)
-                    user32.GetWindowTextW(hwnd, t_buf, len(t_buf))
-                    win_title = t_buf.value.strip()
-                    if win_title != target_title:
-                        return True
-                    rc = _RECT()
-                    if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
-                        rect = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
-                        if rect[2] - rect[0] >= 50 and rect[3] - rect[1] >= 50:
-                            matches.append((int(hwnd), rect))
-                    return True
-
-                cb = enum_cb_type(_cb)
-                user32.EnumWindows(cb, 0)
-                if matches:
-                    moved = False
-                    for hwnd, rect in matches:
-                        target = _compute_clamp_rect(rect, work, virtual, scale=scale, monitors=_get_monitor_rects())
-                        if target is not None:
-                            nx, ny, nw, nh = target
-                            if user32.SetWindowPos(
-                                hwnd,
-                                0,
-                                nx,
-                                ny,
-                                nw,
-                                nh,
-                                _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
-                            ):
-                                moved = True
-                    return moved
-        except Exception:
-            return False
-
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return False
-        wait_s = min(0.25, rem)
-        if stop_event is not None:
-            if stop_event.wait(wait_s):
-                return False
-        else:
-            time.sleep(wait_s)
+            if window.tick():
+                return True
+        except OSError:
+            pass
+        stop.wait(.12)
+    return False
 
 
 def find_app_browser() -> str | None:
@@ -483,7 +387,7 @@ def _read_saved_theme_readonly(data_dir: Path) -> str:
 
 
 def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False, theme: str | None = None) -> str:
-    """주소창 없는 전용 앱 창(오른쪽 절반)으로 열거나 기본 브라우저 탭으로 엽니다."""
+    """전용 창은 첫 실행에 오른쪽을 쓰고 다음부터 마지막 크기를 복원해요."""
     if prefer_tab:
         webbrowser.open(url)
         return "tab"
@@ -507,8 +411,15 @@ def open_app_window(url: str, data_dir: Path, prefer_tab: bool = False, theme: s
             avail_h = max(480, b_dip - t_dip)
             width = min(avail_w, max(560, min(960, avail_w // 2)))
             height = min(avail_h, max(680, avail_h - 40))
-            x = max(l_dip, r_dip - width)
-            y = t_dip + 20
+            saved = read_size(Path(data_dir))
+            if saved:
+                # 첫 프레임부터 직전 크기. 다른 모니터에서 쓰던 위치는 창이 뜨면 그 화면 배율로 맞춰요.
+                width, height = min(avail_w, saved.width), min(avail_h, saved.height)
+                x = max(l_dip, min(r_dip - width, round(saved.x / scale)))
+                y = max(t_dip, min(b_dip - height, round(saved.y / scale)))
+            else:
+                x = max(l_dip, r_dip - width)
+                y = t_dip + 20
             if y + height > b_dip:
                 y = t_dip
                 height = avail_h
@@ -769,14 +680,22 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
                     return
                 cur_theme = str(store.get_config().get("theme") or "folklore")
                 mode = open_app_window(entry, store.path.parent, prefer_tab=args.tab, theme=cur_theme)
-                if mode == "app" and not stop_clamp.is_set():
-                    clamp_thread = threading.Thread(
-                        target=_ensure_app_window_onscreen,
-                        kwargs={"title": brand.SHORT, "timeout_sec": 6.0, "stop_event": stop_clamp},
-                        name="app-window-clamp",
-                        daemon=True,
-                    )
-                    clamp_thread.start()
+                if mode != "app" or os.name != "nt" or stop_clamp.is_set():
+                    return
+                browser = find_app_browser()
+                if not browser:
+                    return
+                try:
+                    native = NativeWindow(store.path.parent / "app-profile", browser)
+                    control = WindowSize(store.path.parent, native)
+                except (OSError, AttributeError):
+                    return
+                server.window_size = control
+                try:
+                    _ensure_app_window_onscreen(stop_event=stop_clamp, window=control)
+                    control.watch(stop_clamp)
+                finally:
+                    control.close()
 
             timer = threading.Timer(0.4, _launch_browser)
             timer.daemon = True
@@ -788,7 +707,9 @@ def _run(args: argparse.Namespace, lock: InstanceLock) -> int:
         stop_clamp.set()
         if timer is not None:
             timer.cancel()
+        control = getattr(server, "window_size", None)
         cleanup = [
+            control.close if control is not None else None,
             unwatch, docker.shutdown if docker is not None else None, lambda: engine.attach_hotkeys(None),
             hotkeys.stop if hotkeys is not None else None, engine.stop, engine.shutdown,
             server.server_close if server is not None else None,
