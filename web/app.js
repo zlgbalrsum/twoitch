@@ -9174,7 +9174,8 @@
     if (el.btnChatSearchPrev) el.btnChatSearchPrev.hidden = !showNav;
     if (el.btnChatSearchNext) el.btnChatSearchNext.hidden = !showNav;
     if (el.btnChatSearchClear) {
-      el.btnChatSearchClear.hidden = !q;
+      // 앞뒤 공백은 검색에서 빼지만, 공백만 입력했을 때도 전부 지울 수 있어요.
+      el.btnChatSearchClear.hidden = !state.chatSearchQuery;
     }
   }
 
@@ -11748,11 +11749,13 @@
         return;
       }
       if (ev.key === "Escape" && (state.chatSearchOpen || state.chatSearchQuery)) {
+        const fromSearch = el.chatSearchBox?.contains?.(ev.target);
         state.chatSearchQuery = "";
         state.chatSearchOpen = false;
         if (el.chatSearchInput) el.chatSearchInput.value = "";
         applySpeakerFilter();
         renderSpeakerBar();
+        if (fromSearch) el.btnChatSearchToggle?.focus?.();
         return;
       }
       if (ev.key === "Escape" && el.app.dataset.sidebar === "open" &&

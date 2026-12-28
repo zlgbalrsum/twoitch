@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.6-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/%EC%B5%9C%EC%8B%A0%20%ED%8C%90-v3.9.7-9146FF?style=flat-square&labelColor=281A43" alt="최신 판"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Windows 10 / 11">
 <img src="https://img.shields.io/badge/Python-3.11%2B-9146FF?style=flat-square&labelColor=281A43&color=9146FF" alt="Python 3.11+">
 </p>
@@ -386,17 +386,21 @@ AI 서비스에 이미 보낸 화면과 대화는 이 PC에서 지울 수 없습
 
 ## 04 바뀐 점
 
-### v3.9.6 변경 사항
+### v3.9.7 변경 사항
 
 업데이트하려면 투위치를 종료한 뒤 새 ZIP을 풀어 기존 프로그램 폴더에 덮어씁니다. v3.8.4 이하에서 올릴 때는 `install-deps.bat`을 한 번 더 실행합니다.
+
+- **대화 검색**에서 검색어를 지우는 버튼은 둥근 × 하나만 표시합니다. 누르면 입력칸으로 돌아가 곧바로 다시 검색할 수 있습니다. 검색 결과 이동 버튼이나 ×에 초점이 있을 때 `Esc`를 누르면 검색을 닫고 돋보기로 돌아갑니다.
+
+<details>
+<summary><b>이전 판 — v3.9.6부터 v3.1.2까지</b></summary>
+<br>
+
+### v3.9.6 변경 사항
 
 - **꾸미기 → 창 크기**에서 전용 창을 조절하고 고정할 수 있습니다. 화면이 좁아지면 작업 표시줄을 피해 창을 줄이고, 넓은 화면으로 돌아가면 고른 크기를 다시 적용합니다.
 - **극장 → 원본 비율 맞춤**을 고르면 세로 게임과 와이드 게임도 비율을 유지합니다. 게임을 놓을 공간이 부족할 때는 창을 키운 뒤 `다시 맞추기`를 누릅니다.
 - **스크롤 막대**는 전용 창에서 보라색 손잡이를 마우스로 잡으면 민트색으로 바뀝니다. 터치 화면은 기본 폭을 사용하고 고대비 모드에서는 시스템 색과 크기를 따릅니다.
-
-<details>
-<summary><b>이전 판 — v3.9.5부터 v3.1.2까지</b></summary>
-<br>
 
 ### v3.9.5 변경 사항
 
