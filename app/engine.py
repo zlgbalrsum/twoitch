@@ -1848,10 +1848,11 @@ class WatcherEngine:
         self.emit_notice("보던 게임 창이 닫혀 보기를 멈췄어요. 창을 다시 골라 주세요.", "warn")
         self.broadcast_state()
 
-    def _selected_frame(self, hwnd: int, width: int, *, pilot: bool = False) -> Any:
+    def _selected_frame(self, hwnd: int, width: int, *, pilot: bool = False, epoch: int | None = None) -> Any:
         # 선택 뒤나 촬영 도중에 창 주인이 바뀌면 그 장을 미리보기나 AI 요청에 넣지 않아요.
-        with self._lock:
-            epoch = self._watch_epoch
+        if epoch is None:
+            with self._lock:
+                epoch = self._watch_epoch
         if not self._selected_window(hwnd, epoch):
             return None
         if pilot and callable(getattr(self._capture, "capture_window_pil", None)):
@@ -3442,7 +3443,7 @@ class WatcherEngine:
         if integrate_candidate:
             try:
                 self._pilot.validate_target_window(pilot_hwnd)
-                p_img, p_sig, p_prev_jpeg, p_send_jpeg = self._capture_pilot_frame(pilot_hwnd, cfg)
+                p_img, p_sig, p_prev_jpeg, p_send_jpeg = self._capture_pilot_frame(pilot_hwnd, cfg, epoch=watch_epoch)
                 if p_img is not None and p_send_jpeg:
                     integrate_pilot = True
                     pilot_send_jpeg = p_send_jpeg
@@ -3454,7 +3455,8 @@ class WatcherEngine:
 
         if attach_screen and not integrate_pilot:
             if hwnd:
-                img = self._selected_frame(hwnd, cfg["max_width"])
+                # 대리 촬영 중 멈췄다면 같은 창을 다시 켜도 이 글에 쓸 사진은 더 찍지 않아요.
+                img = self._selected_frame(hwnd, cfg["max_width"], epoch=watch_epoch)
                 if img is not None:
                     sig = self._capture.frame_signature(img)
                     jpeg = self._capture.encode_jpeg(img, cfg["jpeg_quality"])
@@ -3904,10 +3906,12 @@ class WatcherEngine:
         except TypeError:
             return bool(self._pilot.check_mouse_interrupt())
 
-    def _capture_pilot_frame(self, hwnd: int, cfg: dict[str, Any]) -> tuple[Any, Any, bytes, bytes]:
+    def _capture_pilot_frame(
+        self, hwnd: int, cfg: dict[str, Any], *, epoch: int | None = None,
+    ) -> tuple[Any, Any, bytes, bytes]:
         """대리 플레이 전용 1280px 이상 단일 JPEG 인코딩 캡처를 수행합니다."""
         target_w = max(int(cfg.get("max_width", 960)), _PILOT_CAPTURE_MIN_WIDTH)
-        img = self._selected_frame(hwnd, target_w, pilot=True)
+        img = self._selected_frame(hwnd, target_w, pilot=True, epoch=epoch)
         if img is None:
             return None, None, b"", b""
         sig = self._capture.frame_signature(img)
