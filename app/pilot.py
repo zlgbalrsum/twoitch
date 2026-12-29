@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -21,6 +21,10 @@ from . import brand
 
 class PilotError(RuntimeError):
     """대리 플레이 창 검증 또는 입력 실행 오류."""
+
+
+class PilotStopped(PilotError):
+    """입력을 보내기 전에 사용자가 멈췄어요."""
 
 
 PILOT_ACTION_TYPES = ("click", "double_click", "right_click", "scroll", "key", "wait", "ask_user")
@@ -1019,6 +1023,7 @@ class GamePilot:
 
     def execute_action(
         self, hwnd: int, action: dict[str, Any], *, expected_owner: tuple[int, int] | None = None,
+        can_continue: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """검증된 단일 입력 동작을 대상 게임 창에 실행합니다."""
         clean = validate_action(action)
@@ -1033,6 +1038,8 @@ class GamePilot:
         if h <= 0 or h.bit_length() > ctypes.sizeof(ctypes.c_void_p) * 8:
             raise PilotError("대상 창 번호를 확인하지 못했어요.")
         with self._lock:
+            if can_continue is not None and not can_continue():
+                raise PilotStopped("입력 전에 대리 플레이를 멈췄어요.")
             get_owner = getattr(api, "get_window_owner", None)
 
             def owner() -> tuple[int, int]:
@@ -1050,9 +1057,17 @@ class GamePilot:
             if expected_owner is not None and selected != expected_owner:
                 raise PilotError("창을 고른 뒤 대상이 바뀌어 입력을 멈췄어요.")
 
-            def check_owner() -> None:
-                if owner() != selected:
+            def check_owner(*, repeated: bool = False) -> bool:
+                # 창을 앞으로 가져오거나 커서를 옮기는 사이에도 멈출 수 있어요.
+                # 이미 누른 건 떼고, 더블클릭과 스크롤에서 남은 입력만 건너뛰어요.
+                same_owner = owner() == selected
+                if can_continue is not None and not can_continue():
+                    if repeated:
+                        return False
+                    raise PilotStopped("입력 전에 대리 플레이를 멈췄어요.")
+                if not same_owner:
                     raise PilotError("대상 창이 바뀌어서 입력을 멈췄어요. 창을 다시 골라 주세요.")
+                return True
 
             left, top, right, bottom = self.validate_target_window(h)
             target_root = int(api.get_root_window(h) or h)
@@ -1151,7 +1166,8 @@ class GamePilot:
                             for s_idx in range(amt):
                                 if s_idx > 0:
                                     self._sleep(0.01)
-                                check_owner()
+                                if not check_owner(repeated=s_idx > 0):
+                                    break
                                 sent_input = True
                                 sent = int(api.send_mouse(MOUSEEVENTF_WHEEL, mouse_data))
                                 if sent <= 0:
@@ -1173,7 +1189,8 @@ class GamePilot:
                             for c_idx in range(clicks):
                                 if c_idx > 0:
                                     self._sleep(0.06)
-                                check_owner()
+                                if not check_owner(repeated=c_idx > 0):
+                                    break
                                 sent_input = True
                                 sent_down = int(api.send_mouse(down_flag))
                                 if sent_down <= 0:
@@ -1239,6 +1256,7 @@ class GamePilot:
 
     def advance_dialogue(
         self, hwnd: int, method: str = "click", *, expected_owner: tuple[int, int] | None = None,
+        can_continue: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """API 호출 없이 대사 넘기기 입력을 1회 실행합니다."""
         mode = str(method or "").strip().lower()
@@ -1248,9 +1266,12 @@ class GamePilot:
             act = {"type": "key", "key": "space", "reason": "대사 넘기기 (Space)", "needs_confirm": False}
         else:
             act = {"type": "click", "x": 0.5, "y": 0.78, "reason": "대사 넘기기 (클릭)", "needs_confirm": False}
-        if expected_owner is None:
-            return self.execute_action(hwnd, act)
-        return self.execute_action(hwnd, act, expected_owner=expected_owner)
+        opts: dict[str, Any] = {}
+        if expected_owner is not None:
+            opts["expected_owner"] = expected_owner
+        if can_continue is not None:
+            opts["can_continue"] = can_continue
+        return self.execute_action(hwnd, act, **opts)
 
     def reset_mouse_anchor(self) -> None:
         """현재 마우스 커서 위치를 인터럽트 감지 기준점으로 저장합니다."""

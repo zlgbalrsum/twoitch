@@ -41,6 +41,7 @@ from .hotkeys import HOTKEY_IDS, key_names
 from .pilot import (
     GamePilot,
     PilotError,
+    PilotStopped,
     has_destructive_keyword,
     overlay_coord_grid,
     validate_action,
@@ -646,6 +647,7 @@ class WatcherEngine:
         self._paused_flag = False
         self._pause_held = False  # 일시정지한 채 시작한 대리 플레이 — 끝나면 일시정지로 돌아가요.
         self._watch_epoch = 0  # 감시를 켜고 끄거나 대상 창이 바뀔 때마다 늘어요. 앞서 찍은 화면을 가려내는 데 써요.
+        self._start_ticket = 0  # 창 확인이 늦어져도 마지막으로 고른 창과 멈춤이 우선이에요.
         self._busy = False
         self._pending = False
         self._status = "idle"
@@ -681,6 +683,7 @@ class WatcherEngine:
         self._blank_text: str = ""  # 비어 있지 않으면 상태 글에 「보는 중」 대신 보여 줘요.
         self._blank_told = False
         self._latest_preview: bytes | None = None
+        self._preview_allowed = True  # 찍기 시작할 때의 설정과 끝날 때의 설정을 모두 확인해요.
         self._latest_send_jpeg: bytes | None = None
         self._warned_no_key = False
         self._warned_limit = False
@@ -722,6 +725,7 @@ class WatcherEngine:
 
         self._pilot_auto_running: bool = False
         self._pilot_action_count: int = 0
+        self._pilot_count_epoch = 0
         self._pilot_pending_action: dict[str, Any] | None = None
         self._pilot_last_action: dict[str, Any] | None = None
         self._pilot_last_error: str = ""
@@ -821,6 +825,14 @@ class WatcherEngine:
 
     @_paused.setter
     def _paused(self, val: bool) -> None:
+        if val:
+            self._start_ticket += 1
+        if val and not self._paused_flag:
+            # 바로 재개해도 일시정지 전에 찍던 화면과 대기 중이던 요청은 이어 쓰지 않아요.
+            # 보냈던 화면은 남겨서 다시 말하기와 같은 장면 거르기에 써요.
+            self._watch_epoch += 1
+            self._prev_sig = self._stable_sig = None
+            self._stable_since = self._pending_since = self._hurry_until = None
         self._paused_flag = bool(val)
         self._pause_held = False
 
@@ -1206,7 +1218,8 @@ class WatcherEngine:
             self._hotkey_names = key_names(cfg)
             if self._sent_count < cfg["max_calls"]:
                 self._warned_limit = False
-            if not cfg.get("preview_enabled", True):
+            self._preview_allowed = bool(cfg.get("preview_enabled", True))
+            if not self._preview_allowed:
                 self._latest_preview = None
             if not cfg.get("pilot_enabled", False):
                 self._pilot_epoch += 1
@@ -1763,14 +1776,37 @@ class WatcherEngine:
         with self._lock:
             return epoch == self._watch_epoch and owner == self._target_owner and hwnd == self._target_hwnd
 
-    def _checked_pilot_owner(self, hwnd: int, epoch: int | None = None) -> dict[str, tuple[int, int]]:
-        """처음 고른 창의 주인을 실제 입력 직전까지 이어서 확인해요."""
+    def _pilot_input_current(self, watch_epoch: int, pilot_epoch: int) -> bool:
+        # 입력 쪽에서도 부르니 창 이동 잠금과 엔진 잠금을 함께 잡지 않아요.
+        return (not self._shutdown_event.is_set() and self._watch_epoch == watch_epoch
+                and self._pilot_epoch == pilot_epoch)
+
+    def _checked_pilot_owner(
+        self, hwnd: int, watch_epoch: int, pilot_epoch: int, *, advance: bool = False,
+    ) -> dict[str, Any]:
+        """처음 고른 창과 멈춤 여부를 실제 입력 직전까지 이어서 확인해요."""
+        def current() -> bool:
+            return self._pilot_input_current(watch_epoch, pilot_epoch)
+
         with self._lock:
             owner = self._target_owner
-            expected = self._watch_epoch if epoch is None else epoch
-        if not self._selected_window(hwnd, expected):
+        if not current():
+            raise PilotStopped("입력 전에 대리 플레이를 멈췄어요.")
+        if not self._selected_window(hwnd, watch_epoch):
             raise PilotError("대상 창이 바뀌어서 입력을 멈췄어요. 창을 다시 골라 주세요.")
-        return {"expected_owner": owner} if owner is not None else {}
+        opts: dict[str, Any] = {"expected_owner": owner} if owner is not None else {}
+        fn = self._pilot.advance_dialogue if advance else self._pilot.execute_action
+        if _accepts_param(fn, "can_continue"):
+            opts["can_continue"] = current
+        if not current():
+            raise PilotStopped("입력 전에 대리 플레이를 멈췄어요.")
+        return opts
+
+    def _cancel_pilot_input(self, count_epoch: int, reserved: bool = True) -> None:
+        with self._lock:
+            if reserved and count_epoch == self._pilot_count_epoch:
+                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+        self.broadcast_state()
 
     def _lost_window(self, hwnd: int, epoch: int) -> None:
         cfg = self._store.get_config()
@@ -1879,6 +1915,9 @@ class WatcherEngine:
         h_int = int(hwnd)
         if not h_int:
             raise ValueError("대상 창 핸들(hwnd)이 필요합니다.")
+        with self._lock:
+            self._start_ticket += 1
+            ticket = self._start_ticket
         owner = self._window_owner(h_int)
         if owner == (0, 0) or not self._capture.is_window_valid(h_int):
             raise ValueError("선택한 창을 찾을 수 없습니다. 창 목록을 새로고침해 주세요.")
@@ -1887,13 +1926,15 @@ class WatcherEngine:
         except Exception:
             fetched_title = ""
         resolved_title = fetched_title or (title or "").strip()
-        proc_name = self._get_process_name_cached(h_int, force=True)
+        proc_name = self._read_process_name(h_int)
         if self._window_owner(h_int) != owner:
             raise ValueError("고르는 사이에 대상 창이 바뀌었어요. 창을 다시 골라 주세요.")
-        self._remember_process(proc_name)
         cfg = self._store.get_config()
         with self._lock:
             moved = self._target_hwnd != h_int or self._target_owner != owner
+            if ticket != self._start_ticket or self._shutdown_event.is_set():
+                return self.get_state()  # 창을 확인하는 사이 멈추거나 다른 창을 골랐어요.
+            self._proc_name_cache_hwnd, self._proc_name_cache_val = h_int, proc_name
             if (self._target_hwnd and moved) or (self._pilot_hwnd and (moved or self._pilot_hwnd != h_int)):
                 self._pilot_epoch += 1
                 self._pilot_auto_running = False
@@ -1905,6 +1946,8 @@ class WatcherEngine:
                 self._forget_screens_locked()
             if moved or not self._running:
                 self._watch_epoch += 1
+                # 같은 창으로 다시 시작하면 제목은 갱신하되 이미 보낸 장면은 기억해요.
+                self._last_sent_sig = None
             self._target_hwnd = h_int
             self._target_owner = owner
             self._target_title = resolved_title or f"창 #{h_int}"
@@ -1914,7 +1957,6 @@ class WatcherEngine:
             self._consec_failures = 0
             self._pending = False
             self._prev_sig = None
-            self._last_sent_sig = None
             self._stable_since = None
             self._last_diff = 0.0
             self._pending_since = None
@@ -1929,6 +1971,7 @@ class WatcherEngine:
             at_limit = self._limit_reached_locked(cfg)
             if at_limit:
                 self._warned_limit = True
+        self._remember_process(proc_name)
         if at_limit:
             self.emit_notice(self._limit_words(), "warn")
         self.broadcast_state()
@@ -1937,6 +1980,7 @@ class WatcherEngine:
     def stop(self) -> dict[str, Any]:
         cfg = self._store.get_config()
         with self._lock:
+            self._start_ticket += 1
             self._running = False
             self._paused = False
             self._watch_epoch += 1
@@ -1959,6 +2003,8 @@ class WatcherEngine:
         """앞서 찍은 화면을 버리고, 찍는 중이거나 줄 서 있던 것도 못 쓰게 합니다."""
         with self._lock:
             self._watch_epoch += 1
+            self._pilot_epoch += 1
+            self._clear_pilot_pending_and_deferred_locked()
             self._forget_screens_locked()
 
     def _forget_screens_locked(self) -> None:
@@ -1966,6 +2012,7 @@ class WatcherEngine:
         self._latest_preview = None
         self._latest_send_jpeg = None
         self._last_sent_sig = self._last_commented_sig = self._prev_sig = None
+        self._stable_sig = self._pilot_last_after_sig = self._hurry_until = None
         self._recent_sent_sigs.clear()
         self._pending, self._stable_since, self._pending_since = False, None, None
         close = getattr(self._capture, "close_window_shots", None)
@@ -2538,6 +2585,9 @@ class WatcherEngine:
                     "session_id": self._active_session_id,
                     "session_epoch": self._session_epoch,
                 }
+            # 대기열에 넣기 전 창이나 방이 바뀌어도, 옛 그림에는 처음 고른 때의 번호를 붙여요.
+            job["watch_epoch"] = self._watch_epoch
+            job["cancel_epoch"] = self._gen_cancel_epoch
             job["image_resent"] = resent
             job["restore_msgs"] = removed_msgs
             job["restore_from_id"] = self._next_msg_id
@@ -3211,7 +3261,7 @@ class WatcherEngine:
             refused = self._screen_off_reason_locked()
             if refused:
                 return {"ok": True, "accepted": False, "reason": refused, "state": self.get_state()}
-            if cfg.get("preview_enabled", True):
+            if self._preview_allowed and cfg.get("preview_enabled", True):
                 self._latest_preview = jpeg
             prev_last_sent_sig = self._last_sent_sig
             self._last_sent_sig = sig
@@ -3354,7 +3404,7 @@ class WatcherEngine:
                 self._pilot_epoch += 1
                 self._pilot_pipeline_active = False
             if voice_sig is not None and jpeg is not None:
-                if cfg.get("preview_enabled", True):
+                if self._preview_allowed and cfg.get("preview_enabled", True):
                     self._latest_preview = jpeg
                 self._last_sent_sig = voice_sig
             self._pending = False
@@ -3791,16 +3841,18 @@ class WatcherEngine:
         except Exception:
             return None
 
-    def _measure_after_action_diff(self, hwnd: int, before_sig: Any, action: dict[str, Any]) -> float | None:
+    def _measure_after_action_diff(
+        self, hwnd: int, before_sig: Any, action: dict[str, Any], watch_epoch: int, pilot_epoch: int,
+    ) -> float | None:
         if before_sig is None or hwnd <= 0 or self._shutdown_event.is_set():
             return None
-        if str(action.get("type") or "") == "wait":
+        if str(action.get("type") or "") == "wait" or not self._pilot_input_current(watch_epoch, pilot_epoch):
             return None
         try:
             sleep_fn = getattr(self._pilot, "_sleep", None)
             if callable(sleep_fn):
                 sleep_fn(0.30)
-            if self._shutdown_event.is_set():
+            if not self._pilot_input_current(watch_epoch, pilot_epoch):
                 return None
             img = self._selected_frame(hwnd, 640, pilot=True)
             if img is None:
@@ -3808,6 +3860,8 @@ class WatcherEngine:
             after_sig = self._capture.frame_signature(img)
             diff = float(self._capture.mean_diff(after_sig, before_sig))
             with self._lock:
+                if not self._pilot_input_current(watch_epoch, pilot_epoch):
+                    return None
                 self._last_diff = round(diff, 2)
                 self._last_sent_sig = after_sig
                 self._pilot_last_after_sig = after_sig
@@ -3855,6 +3909,7 @@ class WatcherEngine:
 
     def _call_llm(
         self, *, _before_send: Callable[[], bool] | None = None, _on_refused: Callable[[], None] | None = None,
+        _before_screen: Callable[[dict[str, Any]], bool] | None = None,
         _retry_credentials: dict[str, Any] | None = None, **kwargs: Any,
     ) -> str:
         """AI 를 부릅니다. 키 보관함에서 온 키가 거절되면 보관함의 다음 키로 이어 보내요(거절된 요청에는 값이 안 나가요).
@@ -3876,6 +3931,8 @@ class WatcherEngine:
                 self.broadcast_state()
                 raise default_llm.LLMError(stop_msg, code=vault_text.STOP_CODE)
             if _before_send is not None and not _before_send():
+                return ""
+            if _before_screen is not None and not _before_screen(kwargs):
                 return ""
             try:
                 reply = self._llm.call_llm(**kwargs)
@@ -4183,6 +4240,11 @@ class WatcherEngine:
             if not (math.isfinite(hx) and math.isfinite(hy) and 0.0 <= hx <= 1.0 and 0.0 <= hy <= 1.0):
                 raise ValueError("hint_x/hint_y는 0..1 범위의 유한한 숫자여야 합니다.")
             norm_hint = (hx, hy)
+        with self._lock:
+            self._check_chat_room_locked(expected_sid)
+            start_epoch = self._pilot_epoch
+            start_sid = self._active_session_id
+            start_session_epoch = self._session_epoch
         cfg = self._store.get_config()
         self._require_pilot_enabled(cfg)
         h = self._resolve_pilot_hwnd(hwnd)
@@ -4196,11 +4258,10 @@ class WatcherEngine:
         max_calls = int(cfg.get("max_calls", 60))
         manual_cancelled_deferred: dict[str, Any] | None = None
         with self._lock:
-            self._check_chat_room_locked(expected_sid)
-            start_epoch = self._pilot_epoch
-            start_sid = self._active_session_id
-            start_session_epoch = self._session_epoch
-            if self._paused:
+            if (self._pilot_epoch, self._active_session_id, self._session_epoch) != (start_epoch, start_sid, start_session_epoch):
+                notice = ""
+                return_early = "요청 처리 중 상태가 바뀌어 취소했어요."
+            elif self._paused:
                 msg = "일시정지 상태에서는 대리 플레이를 실행할 수 없어요."
                 notice = "" if _from_auto else msg
                 return_early = msg
@@ -4317,7 +4378,7 @@ class WatcherEngine:
                         trigger="pilot",
                     )
                     self._save_or_undo_locked(lambda: self._drop_message_locked(user_msg), "보내지 않았어요")
-                if cur_cfg.get("preview_enabled", True) and preview_jpeg and self._target_hwnd == h:
+                if self._preview_allowed and cur_cfg.get("preview_enabled", True) and preview_jpeg and self._target_hwnd == h:
                     self._latest_preview = preview_jpeg
                 self._last_sent_sig = sig
                 self._pending = False
@@ -4414,6 +4475,8 @@ class WatcherEngine:
 
     def pilot_start_auto(self, hwnd: int | None = None) -> dict[str, Any]:
         """AI 대리 플레이 자동 반복 모드를 시작합니다."""
+        with self._lock:
+            start_epoch = self._pilot_epoch
         cfg = self._store.get_config()
         self._require_pilot_enabled(cfg)
         h = self._resolve_pilot_hwnd(hwnd)
@@ -4432,6 +4495,8 @@ class WatcherEngine:
         self._pilot.reset_mouse_anchor()
         self._adopt_pilot_window(h)
         with self._lock:
+            if self._pilot_epoch != start_epoch or self._shutdown_event.is_set():
+                return {"ok": True, "state": self.get_state()}
             self._check_pilot_target(h)
             if self._pilot_auto_running and int(self._pilot_hwnd or 0) == h and not self._paused:
                 already_running = True
@@ -4543,6 +4608,8 @@ class WatcherEngine:
                 fallback_hwnd = int(self._pilot_hwnd or self._target_hwnd or 0)
                 spk = str(pend.get("speaker") or self._default_speaker_locked(pilot_mode=True))
                 pend_epoch_cur = self._pilot_epoch
+                watch_epoch = self._watch_epoch
+                count_epoch = self._pilot_count_epoch
                 before_sig = self._last_sent_sig
                 if approve and cur_count >= max_actions:
                     over_limit = True
@@ -4599,8 +4666,11 @@ class WatcherEngine:
 
         h = int(pend.get("hwnd") or fallback_hwnd or 0)
         try:
-            exec_res = self._pilot.execute_action(h, pend, **self._checked_pilot_owner(h))
+            exec_res = self._pilot.execute_action(h, pend, **self._checked_pilot_owner(h, watch_epoch, pend_epoch_cur))
         except PilotError as exc:
+            if isinstance(exc, PilotStopped) or not self._pilot_input_current(watch_epoch, pend_epoch_cur):
+                self._cancel_pilot_input(count_epoch, reserved)
+                return {"ok": True, "approved": True, "executed": False, "resumed": False, "state": self.get_state()}
             err = str(exc)
             blocked_act = {**pend, "speaker": spk, "status": "blocked", "error": err, "ts": ts, "ts_ms": ts_ms}
             with self._lock:
@@ -4621,19 +4691,22 @@ class WatcherEngine:
             raise
 
         executed = bool(exec_res.get("executed"))
-        mean_diff = self._measure_after_action_diff(h, before_sig, exec_res["action"]) if executed else None
+        mean_diff = self._measure_after_action_diff(h, before_sig, exec_res["action"], watch_epoch, pend_epoch_cur) if executed else None
         done = {**exec_res["action"], "speaker": spk, "status": "done" if executed else "wait", "ts": ts, "ts_ms": ts_ms}
         cur_cfg = self._store.get_config()
         with self._lock:
-            if executed and not reserved:
-                self._pilot_action_count += 1
-            elif (not executed) and reserved:
-                self._pilot_action_count = max(0, self._pilot_action_count - 1)
-            self._pilot_consec_errors = 0
-            self._pilot_last_action = done
-            self._pilot_last_error = ""
-            self._record_pilot_history_locked(exec_res["action"], done["status"], mean_diff=mean_diff)
-            resumed = _try_resume_locked(cur_cfg)
+            if count_epoch == self._pilot_count_epoch:
+                if executed and not reserved:
+                    self._pilot_action_count += 1
+                elif not executed and reserved:
+                    self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            resumed = False
+            if self._pilot_input_current(watch_epoch, pend_epoch_cur):
+                self._pilot_consec_errors = 0
+                self._pilot_last_action = done
+                self._pilot_last_error = ""
+                self._record_pilot_history_locked(exec_res["action"], done["status"], mean_diff=mean_diff)
+                resumed = _try_resume_locked(cur_cfg)
         self._write_pilot_log(exec_res["action"], done["status"], mean_diff=mean_diff)
         if resumed:
             self._wake_pilot()
@@ -4649,6 +4722,7 @@ class WatcherEngine:
             h = self._resolve_pilot_hwnd(hwnd)
             previously_selected = self._target_hwnd
             watch_epoch = self._watch_epoch
+            pilot_epoch = self._pilot_epoch
         if h <= 0:
             raise ValueError("대상 게임 창을 먼저 선택해 주세요.")
         if not previously_selected:
@@ -4660,12 +4734,17 @@ class WatcherEngine:
             if self._pilot_action_count >= max_actions:
                 raise ValueError("설정한 대리 플레이 최대 행동 횟수에 도달했어요. 횟수를 초기화해 주세요.")
             self._pilot_action_count += 1
+            count_epoch = self._pilot_count_epoch
             spk = self._default_speaker_locked(pilot_mode=True)
         ts = datetime.now().strftime("%H:%M:%S")
         ts_ms = int(time.time() * 1000)
         try:
-            exec_res = self._pilot.advance_dialogue(h, method=method, **self._checked_pilot_owner(h, watch_epoch))
+            opts = self._checked_pilot_owner(h, watch_epoch, pilot_epoch, advance=True)
+            exec_res = self._pilot.advance_dialogue(h, method=method, **opts)
         except PilotError as exc:
+            if isinstance(exc, PilotStopped) or not self._pilot_input_current(watch_epoch, pilot_epoch):
+                self._cancel_pilot_input(count_epoch)
+                return {"ok": True, "executed": False, "state": self.get_state()}
             err = str(exc)
             with self._lock:
                 self._pilot_action_count = max(0, self._pilot_action_count - 1)
@@ -4687,11 +4766,12 @@ class WatcherEngine:
         executed = bool(exec_res.get("executed", True))
         done = {**exec_res["action"], "speaker": spk, "status": "done" if executed else "wait", "ts": ts, "ts_ms": ts_ms}
         with self._lock:
-            if not executed:
+            if not executed and count_epoch == self._pilot_count_epoch:
                 self._pilot_action_count = max(0, self._pilot_action_count - 1)
-            self._pilot_consec_errors = 0
-            self._pilot_last_action = done
-            self._pilot_last_error = ""
+            if self._pilot_input_current(watch_epoch, pilot_epoch):
+                self._pilot_consec_errors = 0
+                self._pilot_last_action = done
+                self._pilot_last_error = ""
         self._write_pilot_log(exec_res["action"], done["status"])
         self.broadcast_state()
         return {"ok": True, "executed": executed, "action": done, "state": self.get_state()}
@@ -4703,6 +4783,7 @@ class WatcherEngine:
             cleared_deferred = self._pilot_deferred_action
             self._pilot_epoch += 1
             self._pilot_action_count = 0
+            self._pilot_count_epoch += 1
             self._pilot_last_error = ""
             self._pilot_pending_action = None
             self._reset_pilot_session_state_locked()
@@ -5032,7 +5113,7 @@ class WatcherEngine:
     def _is_pilot_job_stale_locked(self, job: dict[str, Any], cur_cfg: dict[str, Any]) -> bool:
         if self._shutdown_event.is_set() or self._paused or not cur_cfg.get("pilot_enabled", False):
             return True
-        if job.get("pilot_epoch") != self._pilot_epoch:
+        if job.get("pilot_epoch") != self._pilot_epoch or job.get("watch_epoch", self._watch_epoch) != self._watch_epoch:
             return True
         if job.get("cancel_epoch") is not None and job["cancel_epoch"] != self._gen_cancel_epoch:
             return True
@@ -5074,6 +5155,7 @@ class WatcherEngine:
         over_limit_exec = False
         auto_now = False
         with self._lock:
+            watch_epoch = pseudo_job["watch_epoch"] = self._watch_epoch
             if self._is_pilot_job_stale_locked(pseudo_job, cur_cfg_exec):
                 self._pilot_last_action = {**action, "speaker": speaker, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
                 return
@@ -5102,6 +5184,7 @@ class WatcherEngine:
                 over_limit_exec = True
             else:
                 self._pilot_action_count += 1
+                count_epoch = self._pilot_count_epoch
         if over_limit_exec:
             self._write_pilot_log(action, "limit", latency_ms=latency_ms, secrets=secrets)
             self.emit_notice("설정한 대리 플레이 최대 행동 횟수에 도달해 정지했어요.", "warn")
@@ -5113,8 +5196,12 @@ class WatcherEngine:
         eff_before_sig = fresh_before if fresh_before is not None else before_sig
 
         try:
-            exec_res = self._pilot.execute_action(hwnd, action, **self._checked_pilot_owner(hwnd))
+            opts = self._checked_pilot_owner(hwnd, watch_epoch, expected_epoch)
+            exec_res = self._pilot.execute_action(hwnd, action, **opts)
         except PilotError as exc:
+            if isinstance(exc, PilotStopped) or not self._pilot_input_current(watch_epoch, expected_epoch):
+                self._cancel_pilot_input(count_epoch)
+                return
             pmsg = default_llm.redact(str(exc), secrets)
             stopped = False
             with self._lock:
@@ -5149,13 +5236,29 @@ class WatcherEngine:
 
         executed = bool(exec_res.get("executed"))
         final_act = exec_res["action"]
-        mean_diff = self._measure_after_action_diff(hwnd, eff_before_sig, final_act) if executed else None
+        mean_diff = self._measure_after_action_diff(hwnd, eff_before_sig, final_act, watch_epoch, expected_epoch) if executed else None
         status_str = "done" if executed else "wait"
         stall_stopped = False
+        # 이미 보낸 입력은 멈춤 뒤에도 기록하고, 다음 창의 동작 목록에는 섞지 않아요.
+        self._write_pilot_log(
+            final_act,
+            status_str,
+            mean_diff=mean_diff,
+            latency_ms=latency_ms,
+            secrets=secrets,
+            llm_ms=llm_ms,
+            tts_repair_ms=tts_repair_ms,
+            tts_wait_ms=tts_wait_ms,
+            settle_ms=settle_ms,
+            ttft_ms=ttft_ms,
+            deferred_ts=deferred_ts,
+        )
         cur_after = self._store.get_config()
         with self._lock:
-            if not executed:
+            if not executed and count_epoch == self._pilot_count_epoch:
                 self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            if not self._pilot_input_current(watch_epoch, expected_epoch):
+                return
             self._pilot_consec_errors = 0
             self._pilot_last_action = {**final_act, "speaker": speaker, "status": status_str, "ts": ts, "ts_ms": ts_ms}
             self._pilot_last_error = ""
@@ -5196,19 +5299,6 @@ class WatcherEngine:
                         self._pilot_settle_stable_since = None
                         self._pilot_settle_saw_motion = False
                         self._pilot_settle_prev_sig = self._pilot_last_after_sig
-        self._write_pilot_log(
-            final_act,
-            status_str,
-            mean_diff=mean_diff,
-            latency_ms=latency_ms,
-            secrets=secrets,
-            llm_ms=llm_ms,
-            tts_repair_ms=tts_repair_ms,
-            tts_wait_ms=tts_wait_ms,
-            settle_ms=settle_ms,
-            ttft_ms=ttft_ms,
-            deferred_ts=deferred_ts,
-        )
         if stall_stopped:
             self.emit_notice(self._pilot_last_error, "warn")
 
@@ -5566,7 +5656,7 @@ class WatcherEngine:
         proc_name = self._get_process_name_cached(hwnd)
         if skip_pilot_cap or paused:
             with self._lock:
-                if not self._running or self._target_hwnd != hwnd:
+                if not self._running or self._watch_epoch != watch_epoch or self._paused != paused:
                     return
                 if new_title:
                     self._target_title = new_title
@@ -5578,7 +5668,7 @@ class WatcherEngine:
         img = self._selected_frame(hwnd, cfg["max_width"])
         if img is None:
             with self._lock:
-                if not self._running or self._target_hwnd != hwnd:
+                if not self._running or self._watch_epoch != watch_epoch or self._paused:
                     return
                 title_changed = bool(new_title and new_title != self._target_title)
                 if new_title:
@@ -5611,7 +5701,7 @@ class WatcherEngine:
             if new_title:
                 self._target_title = new_title
             self._sync_watch_mode_locked(cfg, proc=proc_name)
-            if preview_jpeg is not None:
+            if self._preview_allowed and preview_jpeg is not None:
                 self._latest_preview = preview_jpeg
             notice_to_emit = self._note_blank_locked(sig, is_blank, now)
 
@@ -5622,7 +5712,14 @@ class WatcherEngine:
                 default_capture.keep_unseen_spots(self._last_sent_sig, self._recent_sent_sigs)
                 self._recent_sent_sigs.append(self._last_sent_sig)
             # 방금 본 화면으로 되돌아온 것(메뉴를 열었다 닫기 등)은 새 장면으로 치지 않습니다.
-            diff_vs_last_sent = min((self._capture.scene_change(sig, old) for old in self._recent_sent_sigs), default=100.0)
+            # 그대로인 장면은 보통 마지막 한 장만 견주면 돼요.
+            diff_vs_last_sent = 100.0
+            for i, old in enumerate(reversed(self._recent_sent_sigs)):
+                change = self._capture.scene_change(sig, old)
+                if not i or change < diff_vs_last_sent:
+                    diff_vs_last_sent = change
+                if diff_vs_last_sent == 0.0:
+                    break
             self._last_diff = round(diff_vs_last_sent, 2)
 
             pilot_auto = bool(
@@ -5632,9 +5729,10 @@ class WatcherEngine:
             )
             if not self._pending:
                 self._pending_since = None  # 앞 장면을 기다리던 때가 새 장면에 이어지지 않게 해요.
+            changed_scene = diff_vs_last_sent >= float(cfg["threshold"])
             if pilot_auto:
                 self._pending = False
-            elif not paused and diff_vs_last_sent >= float(cfg["threshold"]):
+            elif changed_scene:
                 self._pending = True
 
             if self._stable_since is not None and diff_vs_prev < _STABILITY_DIFF_LIMIT:
@@ -5667,7 +5765,11 @@ class WatcherEngine:
                 and now - self._pending_since >= max(moving_sec, float(cfg["cooldown_sec"]), _MOVING_MIN_SEC) + float(cfg["stability_sec"])
             )
 
-            if self._pending and (settled or keeps_moving) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
+            # 같은 장면으로 돌아오면 기다리던 전송도 거둬요. 달리는 동안 잠깐 스친 건 간격을 다시 세지 않아요.
+            if not changed_scene and (settled or not moving_sec):
+                self._pending = False
+                self._pending_since = None
+            if self._pending and changed_scene and (settled or keeps_moving) and cooldown_left == 0.0 and not self._busy and not paused and not pilot_auto:
                 if self._sent_count >= int(cfg["max_calls"]):
                     self._pending = False
                     if not self._warned_limit:
@@ -5902,8 +6004,6 @@ class WatcherEngine:
                 job_img = job.get("image_jpeg")
                 self._job_screen = bool(job_img)
                 self._job_pilot = is_pilot
-                if isinstance(job_img, (bytes, bytearray)) and job_img:
-                    self._latest_send_jpeg = bytes(job_img)
                 job_session_author_note = self._session_author_note
                 self._refresh_status_locked(cfg)
                 system_prompt = self._build_prompt_locked(pilot_mode=is_pilot)
@@ -6253,7 +6353,38 @@ class WatcherEngine:
             # 늦게 와도 되는 것은 사용자가 말을 건 답뿐이에요. 화면 반응 · 대리 플레이는 늘 보통 값으로 바로 받아요.
             is_chat = not is_pilot and exclude_id is not None and job.get("trigger") in ("user", "regenerate")
             chat_way = str(job.get("way") or cfg.get("speed_chat") or "") if is_chat else ""
+            skipped = False
+
+            def _before_screen(request: dict[str, Any]) -> bool:
+                """연결을 기다리는 사이 멈추거나 다른 창으로 바꾼 경우에도 옛 화면은 보내지 않아요."""
+                nonlocal skipped
+                same_target = not job.get("image_jpeg") or self._selected_window(self._target_hwnd, job.get("watch_epoch"))
+                with self._lock:
+                    if _should_cancel_stream() or (not same_target and not is_chat):
+                        skipped = True
+                        return False
+                    if is_chat and job.get("image_jpeg") and (
+                        not same_target or job.get("watch_epoch") != self._watch_epoch
+                        or (self._screen_off_reason_locked() and not (self._running and job.get("image_resent")))
+                    ):
+                        self._detach_screen_locked(job)
+                        self._job_screen = False
+                        call_kwargs["image_jpeg"] = None
+                        for attached, none in _SCREEN_NOTES:
+                            call_kwargs["user_text"] = call_kwargs["user_text"].replace(attached, none)
+                    if not job.get("image_jpeg"):
+                        request["image_jpeg"] = None
+                        request["user_text"] = call_kwargs["user_text"]
+                    else:
+                        self._latest_send_jpeg = bytes(job["image_jpeg"])
+                return True
+
+            if job_img:
+                call_kwargs["_before_screen"] = _before_screen
             raw = self._call_at_speed("chat", chat_way, call_kwargs)
+            if skipped:
+                job["uncount"]()
+                return
             latency_ms = int(round((time.monotonic() - t_llm_start) * 1000))
             if stream_cancelled or _should_cancel_stream():
                 need_cancel_broadcast = False
