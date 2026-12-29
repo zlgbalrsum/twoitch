@@ -3470,11 +3470,13 @@ class WatcherEngine:
             if integrate_pilot and (
                 not cur_cfg.get("pilot_enabled", False)
                 or self._paused
+                # 함께 보기를 켠 채 대리만 껐다 켜도 이전 지시는 이어받지 않아요.
+                or self._pilot_epoch != start_pilot_epoch
                 or not (
                     self._pilot_auto_running
                     or self._pilot_resume_auto_after_pending
                     or self._pilot_pending_action is not None
-                    or (had_deferred and is_override and self._pilot_epoch == start_pilot_epoch)
+                    or (had_deferred and is_override)
                 )
             ):
                 integrate_pilot = False
