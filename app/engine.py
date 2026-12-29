@@ -4549,6 +4549,10 @@ class WatcherEngine:
             cleared_pending = self._pilot_pending_action
             cleared_deferred = self._pilot_deferred_action
             self._clear_pilot_pending_and_deferred_locked()
+            if was_running and (not self._running or self._paused):
+                # 함께 보기도 끝난 상태라면 곧바로 대리를 다시 켜도 지난 화면은 쓰지 않아요.
+                self._watch_epoch += 1
+                self._forget_screens_locked()
             if cleared_deferred is not None or cleared_pending is not None:
                 act_src = (
                     dict(cleared_deferred.get("action") or {})
@@ -5630,17 +5634,18 @@ class WatcherEngine:
         return f"게임 화면이 {look} 찍혀서 AI에게 보내지 않고 있어요. 게임 설정에서 「테두리 없는 창 모드」로 바꿔 보세요.{default_capture.blank_tip()}", "warn"
 
     def _poll_once(self) -> None:
-        cfg = self._store.get_config()
         with self._lock:
             if not self._running:
                 return
+            cfg = self._store.get_config()
             hwnd = self._target_hwnd
             watch_epoch = self._watch_epoch
             paused = self._paused
             prev_status = (self._status, self._status_text)
-            skip_pilot_cap = bool(
+            capped = self._sent_count >= int(cfg["max_calls"])
+            skip_capture = bool(
                 not cfg.get("preview_enabled", True)
-                and (self._pilot_auto_running or self._pilot_deferred_action is not None or self._pilot_resume_auto_after_pending)
+                and (capped or self._pilot_auto_running or self._pilot_deferred_action is not None or self._pilot_resume_auto_after_pending)
             )
 
         if not self._capture.is_window_valid(hwnd):
@@ -5654,15 +5659,20 @@ class WatcherEngine:
         except Exception:
             new_title = ""
         proc_name = self._get_process_name_cached(hwnd)
-        if skip_pilot_cap or paused:
+        if skip_capture or paused:
+            tell_limit = False
             with self._lock:
                 if not self._running or self._watch_epoch != watch_epoch or self._paused != paused:
                     return
+                if capped and not paused and not self._warned_limit and self._sent_count >= int(cfg["max_calls"]):
+                    self._warned_limit = tell_limit = True
                 if new_title:
                     self._target_title = new_title
                 self._sync_watch_mode_locked(cfg, proc=proc_name)
                 self._pending = False
                 self._refresh_status_locked(cfg)
+            if tell_limit:
+                self.emit_notice(self._limit_words(), "warn")
             self._broadcast_state_if_changed()
             return
         img = self._selected_frame(hwnd, cfg["max_width"])
