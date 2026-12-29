@@ -1227,15 +1227,18 @@ def _unmark_line(speaker: str, body: str) -> tuple[str, str]:
     found = _LINE_MARK_RE.match(speaker)
     if found is None:
         return speaker, body
-    mark = found[0]
-    speaker = speaker[len(mark):]
-    if mark in speaker:
-        speaker = speaker[::-1].replace(mark, "", 1)[::-1]
-    elif body.startswith(mark):
+    mark, name = found[0], speaker[found.end():]
+    if name.endswith(mark):
+        name = name[: -len(mark)]
+    elif body.startswith(mark + " ") or (mark[0] == "*" and body.startswith(mark) and body.count(mark) % 2):
         body = body[len(mark):]
-    elif body.endswith(mark):
+    elif body.endswith(mark) and body.count(mark) % 2:
         body = body[: -len(mark)]
-    return speaker.strip("*").strip(), body.strip()
+    elif mark[0] == "_":
+        return speaker, body  # 짝이 없는 밑줄은 이름의 일부예요.
+    else:
+        name = name.replace(mark, "")
+    return name.strip("*").strip(), body.strip()
 
 
 def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[dict[str, str]]:

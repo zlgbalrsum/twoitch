@@ -1941,7 +1941,10 @@
   function keepDrafts() {
     const composer = new Map(state.composerDrafts);
     const room = chatRoomId();
-    if (room && el.chatInput.value) composer.set(room, el.chatInput.value);
+    if (room && el.chatInput.value) {
+      const waiting = state.messagesSessionId ? "" : composer.get(room); // 목록이 오기 전이라 아직 못 넣은 글이에요.
+      composer.set(room, [waiting, el.chatInput.value].filter(Boolean).join("\n"));
+    }
     // 방을 알기 전에 쓴 메모는 다음에 다른 방으로 들어갈 수 있어 남기지 않아요.
     const notes = [...state.noteDrafts].filter(([key]) => !key.endsWith(":"));
     try {
@@ -4188,13 +4191,18 @@
     return scope === "memory" ? !state.memoryReady || state.memorySummarizing : !state.sessionNoteReady;
   }
 
+  function noteReady(scope) {
+    return scope === "global" ? state.globalNoteReady : scope === "memory" ? state.memoryReady : state.sessionNoteReady;
+  }
+
   function rememberNote(scope, value) {
     const key = noteKey(scope);
     const saved = scope === "memory" ? state.memoryText : scope === "session" ? state.sessionAuthorNote : state.globalAuthorNote;
     const saving = state.noteRequests.get(key) === "save";
-    if (!saving && value === saved) state.noteDrafts.delete(key);
+    const ready = noteReady(scope);
+    if (!saving && ready && value === saved) state.noteDrafts.delete(key);
     else state.noteDrafts.set(key, { value, base: state.noteDrafts.get(key)?.base ?? saved });
-    showNoteConflict(scope === "memory" ? el.memorySummary : el.authorNoteInput, key, saved);
+    if (ready) showNoteConflict(scope === "memory" ? el.memorySummary : el.authorNoteInput, key, saved);
   }
 
   // 자동 요약이나 다른 창에서 새 글이 오면 초안 바로 아래에 둘 다 보여 줘요.
@@ -4247,11 +4255,11 @@
 
   function showNote(input, key, saved, updateCount) {
     if (!input) return;
-    const scope = key.split(":")[0];
-    const ready = scope === "global" ? state.globalNoteReady : scope === "memory" ? state.memoryReady : state.sessionNoteReady;
-    if (!ready && state.noteDrafts.has(key)) {
+    const kept = state.noteDrafts.get(key);
+    if (kept && !noteReady(key.split(":")[0])) {
       // 저장된 글이 오기 전의 빈칸과 견주면 모두 지운 초안을 잃어요.
-      input.value = state.noteDrafts.get(key).value;
+      $(input.id + "Latest")?.parentNode.remove();
+      if (input.value !== kept.value) input.value = kept.value;
       updateCount();
       return;
     }
