@@ -799,6 +799,7 @@ class WatcherEngine:
         self._save_due: float | None = None
         self._save_wake = threading.Event()
         self._repeat_notices: dict[str, float] = {}
+        self._repeat_notice_lock = threading.Lock()
         self._auto_summarize_after: float = 0.0
 
         self._subscribers: list[queue.Queue[tuple[str | None, dict[str, Any]]]] = []
@@ -1142,12 +1143,13 @@ class WatcherEngine:
             self._hotkeys_held = names
             status = manager.start(names) if names is not None else {}
             self._hotkeys = {action: bool(status.get(action)) for action in HOTKEY_IDS}
-        taken = [name for action, name in (names or {}).items() if name and not status.get(action)]
-        if taken:
-            self._emit_repeating_notice(
-                f"{' · '.join(taken)} 단축키를 못 잡았어요. 다른 프로그램이 쓰고 있어요. 설정의 「단축키」에서 다른 키를 고르거나 화면 단추를 써 주세요.",
-                "warn",
-            )
+            # 단축키를 못 잡았다는 안내가 다음 상태 알림보다 먼저 도착해야 해요.
+            taken = [name for action, name in (names or {}).items() if name and not status.get(action)]
+            if taken:
+                self._emit_repeating_notice(
+                    f"{' · '.join(taken)} 단축키를 못 잡았어요. 다른 프로그램이 쓰고 있어요. 설정의 「단축키」에서 다른 키를 고르거나 화면 단추를 써 주세요.",
+                    "warn",
+                )
 
     def _hotkeys_wanted(self) -> bool:
         return not self._shutdown_event.is_set() and bool(
@@ -1410,7 +1412,8 @@ class WatcherEngine:
     def _emit_repeating_notice(self, text: str, level: str = "warn") -> None:
         """루프에서 되풀이되는 같은 알림은 한동안 한 번만 보냅니다."""
         now = time.monotonic()
-        with self._lock:
+        # 단축키를 등록하다가 엔진 잠금을 거꾸로 기다리지 않아요.
+        with self._repeat_notice_lock:
             last = self._repeat_notices.get(text)
             if last is not None and now - last < _NOTICE_REPEAT_SEC:
                 return

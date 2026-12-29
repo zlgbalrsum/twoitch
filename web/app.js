@@ -656,6 +656,7 @@
     chatSearchMatches: [],
     chatSearchIdx: -1,
     regeneratingChat: false,
+    regenRestUntil: 0,
     cancellingGen: false,
     messagesLoad: null,
     messagesSessionId: "",
@@ -2694,10 +2695,10 @@
     if (Array.isArray(data.sessions) || typeof data.active_session_id === "string") {
       renderSessions();
     }
-    const sessionChanged = state.activeSessionId !== prevSessionId;
-    if (sessionChanged && (prevSessionId || (state.messagesSessionId && state.messagesSessionId !== state.activeSessionId))) {
+    const visibleRoom = state.messagesSessionId || prevSessionId;
+    if (visibleRoom && state.activeSessionId && visibleRoom !== state.activeSessionId) {
       stopTts();
-      beginChatRoom(state.activeSessionId, prevSessionId || state.messagesSessionId);
+      beginChatRoom(state.activeSessionId, visibleRoom);
       if (!state.sessionBusy) loadMessages();
     }
     syncNoteRoom(data);
@@ -7910,6 +7911,7 @@
     if (el.btnPilotStep) el.btnPilotStep.addEventListener("click", () => postPilotAction("/api/pilot/step", buildPilotHwndBody(), null));
     if (el.btnQuickPilotStep) {
       el.btnQuickPilotStep.addEventListener("click", async () => {
+        if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy) return;
         const room = chatRoomId();
         const draft = el.chatInput ? el.chatInput.value : "";
         const txt = draft.trim();
@@ -9478,7 +9480,7 @@
       if (current) current.hidden = false;
       state.lastRegenButton = current;
     }
-    const disabled = Boolean(state.regeneratingChat || state.busy);
+    const disabled = Boolean(state.regeneratingChat || state.sendingChat || state.busy);
     if (current && current.disabled !== disabled) current.disabled = disabled;
   }
 
@@ -9900,18 +9902,21 @@
   }
 
   async function regenerateLastTurn(id) {
-    if (state.regeneratingChat || state.busy) return false;
+    if (state.regeneratingChat || state.sendingChat || state.busy || state.sessionBusy || state.pilotBusy) return false;
+    if (performance.now() < state.regenRestUntil) return false;
     const room = chatRoomId();
+    const way = state.flexOnce;
     state.regeneratingChat = true;
     syncRegenerateButtons();
     try {
-      const res = await apiFetch("/api/chat/regenerate", { method: "POST", body: { way: state.flexOnce || "", session_id: room, id } });
-      if (room !== chatRoomId()) return false;
+      const res = await apiFetch("/api/chat/regenerate", { method: "POST", body: { way: way || "", session_id: room, id } });
       if (res && res.ok === false) {
         throw new Error(res.error || "다시 말하기에 실패했어요.");
       }
-      state.flexOnce = null;
+      if (state.flexOnce === way) state.flexOnce = null;
+      state.regenRestUntil = performance.now() + DELETE_CONFIRM_GAP_MS;
       renderSpeed();
+      if (room !== chatRoomId()) return false;
       if (res && Array.isArray(res.removed_ids)) {
         for (const rid of res.removed_ids) removeMessageNodeById(rid);
       }
@@ -10490,7 +10495,8 @@
   // 화면에 한 번 띄운 글을 다시 알리거나 읽어 주지 않아요.
   function noteMessageChange(id, kind, data) {
     const load = state.messagesLoad;
-    if (!load || (load.room && load.room !== chatRoomId())) return;
+    if (!load || (load.room && chatRoomId() && load.room !== chatRoomId())) return;
+    if (!load.room) load.room = data?._chat_room || chatRoomId();
     const changes = load.changes;
     if (kind === "delete") {
       changes.set(id, null);
@@ -10499,7 +10505,10 @@
     if (kind === "edit" && changes.get(id) === null) return;
     const change = changes.get(id) || {};
     if (kind === "add") change.add = data;
-    else change.edit = { ...change.edit, ...data };
+    else {
+      change.edit = { ...change.edit };
+      for (const key of ["text", "tts", "edited"]) if (data[key] !== undefined) change.edit[key] = data[key];
+    }
     changes.set(id, change);
   }
 
@@ -10627,6 +10636,7 @@
     cancelMessageLoad();
     const load = { controller: new AbortController(), changes: new Map(), room: chatRoomId() };
     state.messagesLoad = load;
+    let rendering = false;
     try {
       const data = await apiFetch("/api/chat/messages", { signal: load.controller.signal });
       if (state.messagesLoad !== load) return;
@@ -10636,10 +10646,12 @@
         if (state.messagesLoad === load && !opts.retried) return loadMessages({ ...opts, retried: true });
         return;
       }
-      const list = mergeLiveMessages(data.messages, load.changes);
+      const list = data.session_id && load.room && load.room !== data.session_id
+        ? data.messages : mergeLiveMessages(data.messages, load.changes);
+      rendering = true;
       renderMessagesBulk(list, { ...opts, sessionId: data.session_id });
     } catch (err) {
-      if (state.messagesLoad !== load && err?.name === "AbortError") return;
+      if (!rendering && state.messagesLoad !== load) return;
       showToast(`대화 불러오기 실패: ${formatError(err)}`, "err");
     } finally {
       if (state.messagesLoad === load) state.messagesLoad = null;
@@ -10669,13 +10681,15 @@
   }
 
   async function dispatchChatText(text, restoreOnError) {
-    if (state.sendingChat || state.sessionBusy || !text) return;
+    if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
     const room = chatRoomId();
+    const way = state.flexOnce;
     const attach = Boolean(el.chkAttachScreen.checked);
     state.pilotComposing = false;
     reportPilotTyping(false, true);
 
     state.sendingChat = true;
+    syncRegenerateButtons();
     el.btnSend.disabled = true;
     if (el.btnStickerPicker) el.btnStickerPicker.disabled = true;
     el.chatInput.value = "";
@@ -10690,7 +10704,7 @@
       if (res && res.ok === false) {
         throw new Error(res.error || "메시지를 전송하지 못했습니다.");
       }
-      state.flexOnce = null;
+      if (state.flexOnce === way) state.flexOnce = null;
       renderSpeed();
     } catch (err) {
       if (restoreOnError) restoreFailedDraft(restoreOnError, room);
@@ -10698,6 +10712,7 @@
       showToast(`전송 실패: ${formatError(err)}`, "err");
     } finally {
       state.sendingChat = false;
+      syncRegenerateButtons();
       el.btnSend.disabled = false;
       if (el.btnStickerPicker) el.btnStickerPicker.disabled = false;
       const pilotAuto = Boolean(state.pilot && state.pilot.auto_running);
