@@ -1888,12 +1888,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
     def _post_memory_update(self) -> None:
         body = self._read_json()
         summary = str(body.get("summary") if "summary" in body else "")
-        updated = self.server.engine.update_memory(summary)
+        updated = self.server.engine.update_memory(summary, expected_sid=body.get("session_id"))
         self._send_json({"ok": True, "memory_summary": updated, "state": self.server.engine.get_state()})
 
     def _post_memory_summarize(self) -> None:
-        self._read_json()
-        res = self.server.engine.trigger_summarize(manual=True)
+        body = self._read_json()
+        res = self.server.engine.trigger_summarize(manual=True, expected_sid=body.get("session_id"))
         self._send_json(res)
 
     def _post_tts_cache_clear(self) -> None:

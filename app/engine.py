@@ -2950,17 +2950,23 @@ class WatcherEngine:
             "text/markdown; charset=utf-8",
         )
 
-    def update_memory(self, summary: str) -> str:
+    def update_memory(self, summary: str, *, expected_sid: str | None = None) -> str:
         cleaned = str(summary if summary is not None else "").replace("\r\n", "\n").strip()[:MAX_MEMORY_CHARS]
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
+            before = self._memory_summary, self._memory_summarize_epoch
             if cleaned != self._memory_summary:
                 self._memory_summarize_epoch += 1  # 기다리던 요약이 늦게 와도 방금 고친 글을 덮지 않아요.
             self._memory_summary = cleaned
-            self._save_active_session_locked()
+
+            def undo() -> None:
+                self._memory_summary, self._memory_summarize_epoch = before
+
+            self._save_or_undo_locked(undo, "기억을 바꾸지 않았어요")
         self.broadcast_state()
         return cleaned
 
-    def trigger_summarize(self, manual: bool = True) -> dict[str, Any]:
+    def trigger_summarize(self, manual: bool = True, *, expected_sid: str | None = None) -> dict[str, Any]:
         cfg = self._store.get_config()
         if not self._store.has_credentials(cfg["provider"]):
             msg = self._no_key_words(cfg)
@@ -2968,6 +2974,7 @@ class WatcherEngine:
                 self.emit_notice(msg, "warn")
             return {"ok": True, "accepted": False, "reason": msg, "state": self.get_state()}
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             if self._limit_reached_locked(cfg):
                 if manual:
                     self.emit_notice(self._limit_words(), "warn")
