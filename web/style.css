@@ -1269,8 +1269,29 @@ details[open] > .sub-summary::after {
   font-size: var(--msg-font);
 }
 
+.msg-edit-other {
+  border-inline-start: var(--ds-size-focus) solid var(--accent-icon);
+  padding-inline: var(--ds-space-md);
+  font-size: var(--ds-text-body);
+  color: var(--text);
+}
+
+.msg-edit-other strong {
+  color: var(--accent-icon);
+  font-size: var(--ds-text-tiny);
+}
+
+.msg-edit-other p {
+  margin-block-start: var(--ds-space-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 9em;
+  overflow-y: auto;
+}
+
 .msg-edit-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--ds-space-sm);
 }

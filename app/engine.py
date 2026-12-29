@@ -1319,10 +1319,11 @@ class WatcherEngine:
         with self._sub_lock:
             subs = [*self._subscribers, *self._listeners]
             listeners = tuple(self._listeners)
-        # 자막 전용 대기열은 방이 바뀌기 전 쌓인 대사를 구별해야 해요.
+        # 자막과 일반 화면 모두 방이 바뀌기 전 쌓인 대사를 구별해야 해요.
         for q in subs:
             with q.mutex:
-                packet = {**data, "_overlay_room": origin} if tagged and q in listeners else data
+                key = "_overlay_room" if q in listeners else "_chat_room"
+                packet = {**data, key: origin} if tagged else data
                 self._push_event_locked(q, event, packet)
                 q.not_empty.notify()
 
@@ -2180,9 +2181,20 @@ class WatcherEngine:
         with self._lock:
             return list(self._messages)
 
-    def clear_messages(self) -> None:
+    def chat_snapshot(self) -> dict[str, Any]:
+        """목록을 보내는 동안 방을 바꾸거나 글을 고쳐도 서로 섞이지 않게 해요."""
+        with self._lock:
+            return {"session_id": self._active_session_id, "messages": [dict(m) for m in self._messages]}
+
+    def _check_chat_room_locked(self, expected_sid: str | None) -> None:
+        # 방마다 글 번호가 1부터 시작해요. 확인과 변경 사이에 방을 바꿀 수 없게 같은 잠금에서 봐요.
+        if expected_sid is not None and expected_sid != self._active_session_id:
+            raise RuntimeError("대화방이 바뀌었어요. 지금 보고 있는 방을 확인해 주세요.")
+
+    def clear_messages(self, *, expected_sid: str | None = None) -> None:
         """대화를 비웁니다. 비우기 전 내용은 휴지 폴더에 두고 undo_clear 로 되돌릴 수 있습니다."""
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             before = (self._messages, self._regen_job, self._clear_undo, self._summarized_count, self._dropped_ua_total)
             source = (self._session_source_mode, self._session_source_process)
             trashed = ""
@@ -2225,9 +2237,10 @@ class WatcherEngine:
         self._broadcast("messages_cleared", {}, origin=room)
         self.broadcast_state()
 
-    def undo_clear(self) -> int:
+    def undo_clear(self, *, expected_sid: str | None = None) -> int:
         """마지막으로 비운 대화를 되돌리고 되살린 개수를 돌려줍니다."""
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             name = self._clear_undo
             if not name:
                 raise ValueError("되돌릴 대화가 없어요.")
@@ -2369,7 +2382,7 @@ class WatcherEngine:
         snapshot = self._room_snapshot()
         return {"deleted": deleted, "active_session_id": snapshot["state"]["active_session_id"], **snapshot}
 
-    def delete_message(self, msg_id: Any) -> bool:
+    def delete_message(self, msg_id: Any, *, expected_sid: str | None = None) -> bool:
         """개별 메시지를 삭제하고 요약 카운터·지연 동작을 정리합니다."""
         if msg_id is None or isinstance(msg_id, bool):
             return False
@@ -2379,6 +2392,7 @@ class WatcherEngine:
         removed_id: Any = None
         cancelled_deferred: dict[str, Any] | None = None
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             found_idx = -1
             for i, m in enumerate(self._messages):
                 mid = m.get("id")
@@ -2429,7 +2443,9 @@ class WatcherEngine:
             return "설정에서 Vertex 서비스 계정 JSON을 먼저 저장해 주세요."
         return "설정에서 API 키를 먼저 저장해 주세요."
 
-    def regenerate_last_turn(self, way: str = "") -> dict[str, Any]:
+    def regenerate_last_turn(
+        self, way: str = "", *, expected_sid: str | None = None, expected_id: str | None = None,
+    ) -> dict[str, Any]:
         """마지막 연속 assistant 턴을 삭제하고 안전하게(is_pilot=False) 재실행합니다. way 가 비면 그 말에 골랐던 속도를 이어 써요."""
         cfg = self._store.get_config()
         if not self._store.has_credentials(cfg["provider"]):
@@ -2447,8 +2463,11 @@ class WatcherEngine:
         prev_epoch = 0
         new_epoch = 0
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             if self._shutdown_event.is_set() or self._busy or not self._job_queue.empty():
                 return {"ok": False, "status": 409, "error": "이전 응답을 생성 중이에요."}
+            if expected_id is not None and (not self._messages or str(self._messages[-1].get("id")) != str(expected_id)):
+                raise RuntimeError("마지막 글이 바뀌어서 다시 받지 않았어요.")
             cut = len(self._messages)
             while cut > 0 and self._messages[cut - 1].get("role") == "assistant":
                 cut -= 1
@@ -2656,7 +2675,10 @@ class WatcherEngine:
         self.broadcast_state()
         return {"ok": True, "id": target_sid, "author_note": clean}
 
-    def edit_message(self, msg_id: Any, text: str, tts: Any = None) -> dict[str, Any] | None:
+    def edit_message(
+        self, msg_id: Any, text: str, tts: Any = None, *,
+        expected_sid: str | None = None, expected_text: str | None = None,
+    ) -> dict[str, Any] | None:
         """개별 메시지를 인라인 편집하고 세션 저장 및 SSE message_updated를 방출합니다."""
         if msg_id is None or isinstance(msg_id, bool):
             return None
@@ -2677,6 +2699,7 @@ class WatcherEngine:
             new_tts = ""
         actual_id: Any = None
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             target_msg: dict[str, Any] | None = None
             for m in self._messages:
                 mid = m.get("id")
@@ -2686,6 +2709,8 @@ class WatcherEngine:
                     break
             if target_msg is None:
                 return None
+            if expected_text is not None and expected_text != target_msg.get("text", ""):
+                raise RuntimeError("편집하는 동안 원문이 바뀌었어요. 최신 글을 확인해 주세요.")
             old_msg = dict(target_msg)
             target_msg.update(text=clean_text, tts=new_tts, edited=True)
 
@@ -3222,6 +3247,7 @@ class WatcherEngine:
 
     def send_user_message(
         self, text: str, attach_screen: bool = True, way: str = "", *, voice_from: tuple[str, int] | None = None,
+        expected_sid: str | None = None,
     ) -> dict[str, Any]:
         def voice_changed() -> bool:
             return voice_from is not None and (
@@ -3240,6 +3266,7 @@ class WatcherEngine:
         voice_sig = None
         finish_pipeline = False
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             start_room = (self._active_session_id, self._session_epoch, self._gen_cancel_epoch)
             if voice_changed():
                 return dropped
@@ -4140,6 +4167,7 @@ class WatcherEngine:
         *,
         hint_x: float | None = None,
         hint_y: float | None = None,
+        expected_sid: str | None = None,
         _from_auto: bool = False,
         _pipeline: bool = False,
     ) -> dict[str, Any]:
@@ -4168,6 +4196,7 @@ class WatcherEngine:
         max_calls = int(cfg.get("max_calls", 60))
         manual_cancelled_deferred: dict[str, Any] | None = None
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             start_epoch = self._pilot_epoch
             start_sid = self._active_session_id
             start_session_epoch = self._session_epoch

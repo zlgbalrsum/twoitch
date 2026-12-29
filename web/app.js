@@ -649,7 +649,12 @@
     chatSearchIdx: -1,
     regeneratingChat: false,
     cancellingGen: false,
-    messagesLoadSeq: 0,
+    messagesLoad: null,
+    messagesSessionId: "",
+    composerDrafts: new Map(),
+    clearEpoch: 0,
+    lastRegenButton: null,
+    chatSearchFocus: null,
     ttsSkipRequested: false,
     quickChipsOpen: false,
     quickChipsSig: "",
@@ -2498,6 +2503,7 @@
   // 서버는 붙을 때 상태를 통째로 한 번 주고, 뒤로는 판 번호와 함께 바뀐 덩이만 줘요.
   // 여기서 다시 온전한 상태로 맞춰, 아래 applyState 는 늘 통째로 받은 것처럼 그려요.
   const known = { boot: "", rev: 0, all: null };
+  const METER_FIELDS = new Set(["state_boot", "state_rev", "state_delta", "last_diff", "cooldown_left", "cooldown_remaining_sec"]);
 
   function mergeState(data) {
     if (data.state_rev === undefined) return data;
@@ -2539,6 +2545,23 @@
     noteServerBack();
     const data = mergeState(received);
     if (!data) return;
+    // 보던 장면이 얼마나 달라졌는지만 알려 줄 때 설정과 대화까지 다시 그리지 않아요.
+    if (received.state_delta && Object.keys(received).every(key =>
+      METER_FIELDS.has(key) || (key === "busy" && data.busy === state.busy)
+    )) {
+      if (received.last_diff !== undefined) {
+        state.lastDiff = Number(data.last_diff) || 0;
+        updateDiffMeter(state.lastDiff);
+      }
+      const remaining = received.cooldown_remaining_sec ?? received.cooldown_left;
+      if (remaining !== undefined) {
+        const previous = state.cooldownRemainingSec;
+        state.cooldownRemainingSec = Math.max(0, Number(remaining) || 0);
+        if (Math.ceil(previous) !== Math.ceil(state.cooldownRemainingSec)) syncTopStatusPill();
+      }
+      tellFeatures(featureHooks.state, data);
+      return;
+    }
     const wasRunning = state.running;
     if (typeof data.running === "boolean") state.running = data.running;
     if (wasRunning && !state.running) scheduleDockUpdate(500); // 게임이 꺼져 멈춘 것이면 극장 안내도 맞춰요
@@ -2620,22 +2643,9 @@
       renderCard(data.card, { isSummaryOnly: true });
     }
 
-    if (
-      !state.pendingDisplay &&
-      (data.theme !== undefined ||
-        data.font_size !== undefined ||
-        data.chat_density !== undefined ||
-        data.icon_motion !== undefined ||
-        data.chat_style !== undefined ||
-        data.font_family !== undefined ||
-        data.custom_font !== undefined ||
-        data.line_height !== undefined ||
-        data.letter_spacing !== undefined ||
-        data.bubble_radius !== undefined ||
-        data.layout_mode !== undefined ||
-        data.theater_ratio !== undefined ||
-        data.dock_aspect !== undefined)
-    ) {
+    if (!state.pendingDisplay && Object.entries(buildDisplayPrefBody()).some(
+      ([key, value]) => data[key] !== undefined && data[key] !== value
+    )) {
       applyDisplayPrefs(data, { persistLocal: true });
     }
     if (data.emoji_mode !== undefined && VALID_EMOJI_MODES.has(String(data.emoji_mode))) {
@@ -2657,7 +2667,8 @@
       state.stickerMode = String(data.sticker_mode);
       setRadioValue("stickerMode", state.stickerMode);
     }
-    if (Array.isArray(data.stickers)) {
+    if (Array.isArray(data.stickers) && state.stickers !== data.stickers &&
+        JSON.stringify(state.stickers) !== JSON.stringify(data.stickers)) {
       state.stickers = data.stickers;
       renderStickerPanel();
       renderStickerPopover();
@@ -2674,10 +2685,10 @@
       renderSessions();
     }
     const sessionChanged = state.activeSessionId !== prevSessionId;
-    if (sessionChanged && prevSessionId && !state.sessionBusy) {
+    if (sessionChanged && (prevSessionId || (state.messagesSessionId && state.messagesSessionId !== state.activeSessionId))) {
       stopTts();
-      clearMessageDrafts();
-      loadMessages();
+      beginChatRoom(state.activeSessionId, prevSessionId);
+      if (!state.sessionBusy) loadMessages();
     }
     if (typeof data.session_author_note === "string") {
       state.sessionAuthorNote = data.session_author_note;
@@ -2698,7 +2709,7 @@
     if (data.notify_sound !== undefined || data.notify_volume !== undefined) {
       applyNotifyPrefs(data.notify_sound, data.notify_volume);
     }
-    if (data.preview_shield !== undefined) {
+    if (data.preview_shield !== undefined && data.preview_shield !== state.previewShield) {
       applyPreviewShield(data.preview_shield, { persistLocal: true });
     }
     let watchModeTouched = false;
@@ -3129,7 +3140,8 @@
     if (cfg.memory_interval !== undefined && el.memoryInterval && (force || document.activeElement !== el.memoryInterval)) {
       el.memoryInterval.value = String(clampMemoryInterval(cfg.memory_interval));
     }
-    if (typeof cfg.active_session_id === "string") {
+    // 방은 상태 알림에서 받아요. 늦게 끝난 설정 조회로 이미 연 방을 되돌리지 않아요.
+    if (!state.activeSessionId && typeof cfg.active_session_id === "string") {
       state.activeSessionId = cfg.active_session_id;
       renderSessions();
     }
@@ -7464,7 +7476,8 @@
       renderPilotUi();
     }
     try {
-      const res = await apiFetch(path, { method: "POST", body });
+      const request = path === "/api/pilot/step" ? { ...body, session_id: chatRoomId() } : body;
+      const res = await apiFetch(path, { method: "POST", body: request });
       if (res && typeof res === "object" && res.ok === false) {
         throw new Error(res.error || "대리 플레이 요청에 실패했어요.");
       }
@@ -7807,7 +7820,9 @@
     if (el.btnPilotStep) el.btnPilotStep.addEventListener("click", () => postPilotAction("/api/pilot/step", buildPilotHwndBody(), null));
     if (el.btnQuickPilotStep) {
       el.btnQuickPilotStep.addEventListener("click", async () => {
-        const txt = el.chatInput ? el.chatInput.value.trim() : "";
+        const room = chatRoomId();
+        const draft = el.chatInput ? el.chatInput.value : "";
+        const txt = draft.trim();
         if (el.chatInput) {
           el.chatInput.value = "";
           autoResizeInput();
@@ -7816,10 +7831,7 @@
         reportPilotTyping(false, true);
         const body = txt ? buildPilotHwndBody({ user_text: txt }) : buildPilotHwndBody();
         const ok = await postPilotAction("/api/pilot/step", body, null);
-        if (!ok && txt && el.chatInput && !el.chatInput.value.trim()) {
-          el.chatInput.value = txt;
-          autoResizeInput();
-        }
+        if (!ok && draft && el.chatInput) restoreFailedDraft(draft, room);
       });
     }
     if (el.btnPilotAdvance) el.btnPilotAdvance.addEventListener("click", () => postPilotAction("/api/pilot/advance", buildPilotHwndBody({ method: "click" }), null));
@@ -8135,7 +8147,7 @@
         if (res.session && res.session.id) state.activeSessionId = String(res.session.id);
         renderSessions();
       }
-      if (Array.isArray(res.messages)) {
+      if (isCurrentRoomList(res)) {
         renderMessagesBulk(res.messages);
       } else if (state.activeSessionId !== prevId) {
         await loadMessages();
@@ -8169,7 +8181,7 @@
         state.activeSessionId = String(id);
         renderSessions();
       }
-      if (Array.isArray(res.messages)) {
+      if (isCurrentRoomList(res)) {
         renderMessagesBulk(res.messages);
       } else {
         await loadMessages();
@@ -8272,7 +8284,7 @@
         if (state.activeSessionId === id) state.activeSessionId = "";
         renderSessions();
       }
-      if (Array.isArray(res.messages)) {
+      if (isCurrentRoomList(res)) {
         renderMessagesBulk(res.messages);
       } else {
         await loadMessages();
@@ -8324,7 +8336,7 @@
         renderSessions({ force: true });
         await syncState();
       }
-      if (Array.isArray(res.messages)) {
+      if (isCurrentRoomList(res)) {
         renderMessagesBulk(res.messages);
       } else {
         await loadMessages();
@@ -9164,27 +9176,49 @@
     return true;
   }
 
+  function highlightSearch(focused, query) {
+    // 글꼴·스티커·선택한 글을 건드리지 않고, 지금 찾아간 줄의 일치한 낱말만 칠해요.
+    const highlights = window.CSS?.highlights;
+    if (!highlights || !window.Highlight) return;
+    const key = "tw-search";
+    highlights.delete(key);
+    if (!focused || !query) return;
+    const ranges = new Highlight();
+    for (const part of focused.querySelectorAll(".msg-speaker, .msg-bubble, .msg-system-pill")) {
+      for (const node of part.childNodes) {
+        if (node.nodeType !== Node.TEXT_NODE) continue;
+        const text = node.textContent.toLowerCase();
+        if (text.length !== node.length) continue;
+        for (let i = text.indexOf(query); i >= 0 && ranges.size < 128; i = text.indexOf(query, i + query.length)) {
+          const range = document.createRange();
+          range.setStart(node, i);
+          range.setEnd(node, i + query.length);
+          ranges.add(range);
+        }
+      }
+    }
+    if (ranges.size) highlights.set(key, ranges);
+  }
+
   function syncChatSearchFocus(opts = {}) {
     const q = String(state.chatSearchQuery || "").trim().toLowerCase();
     const matches = Array.isArray(state.chatSearchMatches) ? state.chatSearchMatches : [];
-    const rows = Array.from((el.chatList && el.chatList.children) || []);
-    for (const r of rows) {
-      if (r && r.classList) r.classList.remove("is-search-focus");
-    }
+    const previous = state.chatSearchFocus;
     if (!q || matches.length === 0) {
       state.chatSearchIdx = -1;
     } else {
       if (state.chatSearchIdx < 0 || state.chatSearchIdx >= matches.length) {
         state.chatSearchIdx = matches.length - 1;
       }
-      const focused = matches[state.chatSearchIdx];
-      if (focused && focused.classList) {
-        focused.classList.add("is-search-focus");
-        if (opts.scroll && typeof focused.scrollIntoView === "function") {
-          focused.scrollIntoView({ block: "center", behavior: "smooth" });
-        }
-      }
     }
+    const focused = matches[state.chatSearchIdx] || null;
+    if (previous !== focused) {
+      previous?.classList.remove("is-search-focus");
+      focused?.classList.add("is-search-focus");
+      state.chatSearchFocus = focused;
+    }
+    highlightSearch(focused, q);
+    if (opts.scroll) focused?.scrollIntoView?.({ block: "center", behavior: "smooth" });
     if (el.chatSearchCount) {
       el.chatSearchCount.hidden = !q;
       if (q) {
@@ -9225,7 +9259,7 @@
     return String(row.textContent || "").toLowerCase();
   }
 
-  function applySpeakerFilter() {
+  function applySpeakerFilter(keepKey = "") {
     const target = state.activeSpeaker;
     const q = String(state.chatSearchQuery || "").trim().toLowerCase();
     const prevFocused = (
@@ -9246,12 +9280,12 @@
         continue;
       }
       const searchHide = Boolean(q) && !getRowSearchText(row).includes(q);
-      row.hidden = speakerHide || searchHide;
+      if (row.hidden !== (speakerHide || searchHide)) row.hidden = speakerHide || searchHide;
       if (!row.hidden && q) matches.push(row);
     }
     state.chatSearchMatches = matches;
     if (q && matches.length > 0) {
-      const keptIdx = prevFocused ? matches.indexOf(prevFocused) : -1;
+      const keptIdx = keepKey ? matches.findIndex(row => row.dataset.msgKey === keepKey) : matches.indexOf(prevFocused);
       state.chatSearchIdx = keptIdx >= 0 ? keptIdx : matches.length - 1;
     } else {
       state.chatSearchIdx = -1;
@@ -9329,24 +9363,20 @@
 
   function syncRegenerateButtons() {
     if (!el.chatList) return;
-    const rows = Array.from(el.chatList.children || []);
-    let targetRow = null;
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const r = rows[i];
-      if (!r || !r.classList || r.classList.contains("msg-draft")) continue;
-      if (r.classList.contains("msg-ai") || r.classList.contains("msg-user")) {
-        targetRow = r;
-        break;
-      }
+    // 새 글에는 단추가 감춰져 있어요. 상태가 올 때마다 앞의 수백 줄을 다시 쓸 필요가 없어요.
+    let row = el.chatList.lastElementChild;
+    while (row && (row.classList.contains("msg-draft") || row.classList.contains("msg-system"))) {
+      row = row.previousElementSibling;
+    }
+    const current = row?.querySelector(".btn-msg-regen") || null;
+    const previous = state.lastRegenButton;
+    if (previous !== current) {
+      if (previous) previous.hidden = previous.disabled = true;
+      if (current) current.hidden = false;
+      state.lastRegenButton = current;
     }
     const disabled = Boolean(state.regeneratingChat || state.busy);
-    for (const r of rows) {
-      const btn = r && typeof r.querySelector === "function" ? r.querySelector(".btn-msg-regen") : null;
-      if (!btn) continue;
-      const isTarget = r === targetRow;
-      btn.hidden = !isTarget;
-      btn.disabled = !isTarget || disabled;
-    }
+    if (current && current.disabled !== disabled) current.disabled = disabled;
   }
 
   function ungroupMessageRowIfNeeded(nextRow, prevRow) {
@@ -9374,6 +9404,7 @@
   function removeMessageNodeById(rawId) {
     const id = rawId !== null && rawId !== undefined ? String(rawId) : "";
     if (!id) return false;
+    noteMessageChange(id, "delete");
     state.seenMsgIds.delete(id);
     if (state.ttsPlaying && state.ttsCurrentKey === id) {
       skipCurrentTts();
@@ -9558,6 +9589,7 @@
     if (!data || typeof data !== "object") return false;
     const id = data.id !== undefined && data.id !== null ? String(data.id) : "";
     if (!id) return false;
+    noteMessageChange(id, "edit", data);
     const row = findMessageRowByKey(id);
     if (row && typeof data.text === "string") {
       row.dataset.rawText = data.text;
@@ -9626,6 +9658,8 @@
     ta.maxLength = MSG_EDIT_MAX;
     ta.rows = 3;
     ta.value = String((row.dataset && row.dataset.rawText) || "");
+    const original = row.dataset.rawText || "";
+    const room = chatRoomId();
     ta.setAttribute("aria-label", "메시지 편집");
     const actions = document.createElement("div");
     actions.className = "msg-edit-actions";
@@ -9638,8 +9672,14 @@
     cancelBtn.className = "btn btn-xs btn-msg-edit-cancel";
     cancelBtn.textContent = "취소";
     let saving = false;
-    const save = async () => {
+    let reviewed = null;
+    const changed = document.createElement("div");
+    changed.className = "msg-edit-other";
+    changed.hidden = true;
+    changed.setAttribute("role", "status");
+    const save = async (explicit = false) => {
       if (saving) return;
+      if (state.activeEditRow !== row || room !== chatRoomId()) return;
       const next = String(ta.value || "").trim();
       if (!next) {
         showToast("메시지 내용을 입력해 주세요.", "warn");
@@ -9649,6 +9689,20 @@
         showToast(`메시지는 ${MSG_EDIT_MAX.toLocaleString("ko-KR")}자까지 입력할 수 있어요.`, "warn");
         return;
       }
+      const current = row.dataset.rawText || "";
+      if (original !== current && (!explicit || reviewed !== current)) {
+        reviewed = current;
+        const label = document.createElement("strong");
+        label.textContent = "다른 창에서 고친 글";
+        const copy = document.createElement("p");
+        copy.textContent = current;
+        changed.replaceChildren(label, copy);
+        changed.hidden = false;
+        saveBtn.classList.remove("btn-primary");
+        saveBtn.textContent = "내 글로 덮기";
+        cancelBtn.textContent = "다른 글 남기기";
+        return;
+      }
       saving = true;
       ta.disabled = true;
       saveBtn.disabled = true;
@@ -9656,11 +9710,12 @@
       try {
         const res = await apiFetch("/api/chat/edit", {
           method: "POST",
-          body: { id: String(rawId), text: next },
+          body: { id: String(rawId), text: next, session_id: room, expected_text: current },
         });
         if (res && res.ok === false) {
           throw new Error(res.error || "메시지를 수정하지 못했어요.");
         }
+        if (room !== chatRoomId() || row.parentNode !== el.chatList) return;
         cancelInlineMessageEdit(row, { skipRender: true });
         applyMessageUpdated({
           id: res && res.id !== undefined ? res.id : rawId,
@@ -9670,6 +9725,7 @@
         });
       } catch (err) {
         showToast(`메시지 수정 실패: ${formatError(err)}`, "err");
+        if (err.status === 409 && room === chatRoomId()) loadMessages({ preserveView: true });
         ta.disabled = false;
         saveBtn.disabled = false;
         cancelBtn.disabled = false;
@@ -9677,7 +9733,10 @@
         saving = false;
       }
     };
-    saveBtn.addEventListener("click", save);
+    saveBtn.addEventListener("click", (ev) => save(ev.detail <= 1));
+    saveBtn.addEventListener("keydown", (ev) => {
+      if (ev.repeat && (ev.key === "Enter" || ev.key === " ")) ev.preventDefault();
+    });
     cancelBtn.addEventListener("click", () => cancelInlineMessageEdit(row));
     ta.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
@@ -9694,6 +9753,7 @@
     actions.appendChild(saveBtn);
     actions.appendChild(cancelBtn);
     wrap.appendChild(ta);
+    wrap.appendChild(changed);
     wrap.appendChild(actions);
     body.appendChild(wrap);
     if (typeof ta.focus === "function") ta.focus();
@@ -9712,12 +9772,14 @@
     return btn;
   }
 
-  async function regenerateLastTurn() {
+  async function regenerateLastTurn(id) {
     if (state.regeneratingChat || state.busy) return false;
+    const room = chatRoomId();
     state.regeneratingChat = true;
     syncRegenerateButtons();
     try {
-      const res = await apiFetch("/api/chat/regenerate", { method: "POST", body: { way: state.flexOnce || "" } });
+      const res = await apiFetch("/api/chat/regenerate", { method: "POST", body: { way: state.flexOnce || "", session_id: room, id } });
+      if (room !== chatRoomId()) return false;
       if (res && res.ok === false) {
         throw new Error(res.error || "다시 말하기에 실패했어요.");
       }
@@ -9729,7 +9791,7 @@
       return true;
     } catch (err) {
       if (err && err.status === 409) {
-        showToast("다른 응답을 처리 중이에요. 잠시 뒤 다시 시도해 주세요.", "warn");
+        showToast(formatError(err), "warn");
       } else {
         showToast(`다시 말하기 실패: ${formatError(err)}`, "err");
       }
@@ -9880,15 +9942,16 @@
       reset();
       deleting = true;
       btn.disabled = true;
+      const room = chatRoomId();
       try {
         const res = await apiFetch("/api/chat/delete", {
           method: "POST",
-          body: { id: String(rawId) },
+          body: { id: String(rawId), session_id: room },
         });
         if (res && res.ok === false) {
           throw new Error(res.error || "메시지를 삭제하지 못했어요.");
         }
-        removeMessageNodeById(msgKey);
+        if (room === chatRoomId()) removeMessageNodeById(msgKey);
       } catch (err) {
         showToast(`메시지 삭제 실패: ${formatError(err)}`, "err");
         btn.disabled = false;
@@ -10019,6 +10082,7 @@
     if (role === "system" || role === "error") {
       const row = document.createElement("div");
       row.className = opts.animate ? "msg msg-system is-new" : "msg msg-system";
+      row.dataset.msgKey = msgKey;
       const pill = document.createElement("div");
       pill.className = "msg-system-pill";
       const isErr = role === "error" || (msg.meta && msg.meta.error) || (msg.meta && msg.meta.level === "error");
@@ -10098,8 +10162,8 @@
       retryBtn.textContent = "다시 요청";
       retryBtn.title = "마지막 메시지 다시 요청";
       retryBtn.setAttribute("aria-label", "마지막 메시지 다시 요청");
-      retryBtn.hidden = true;
-      retryBtn.addEventListener("click", () => regenerateLastTurn());
+      retryBtn.hidden = retryBtn.disabled = true;
+      retryBtn.addEventListener("click", () => regenerateLastTurn(msg.id));
       const who = document.createElement("span");
       who.className = "msg-speaker";
       who.textContent = String(msg.speaker || "나");
@@ -10151,8 +10215,8 @@
       regenBtn.textContent = "다시 말하기";
       regenBtn.title = "마지막 응답 다시 말하기";
       regenBtn.setAttribute("aria-label", "마지막 응답 다시 말하기");
-      regenBtn.hidden = true;
-      regenBtn.addEventListener("click", () => regenerateLastTurn());
+      regenBtn.hidden = regenBtn.disabled = true;
+      regenBtn.addEventListener("click", () => regenerateLastTurn(msg.id));
       tools.appendChild(ttsBtn);
       tools.appendChild(copyBtn);
       if (hasServerId) tools.appendChild(createEditMessageButton(row, msg.id, msgKey));
@@ -10187,10 +10251,23 @@
     return row;
   }
 
+  function finishedDraftKey(msg) {
+    const draftTurnId = msg.pilot_turn_id !== undefined && msg.pilot_turn_id !== null && msg.pilot_turn_id !== ""
+      ? String(msg.pilot_turn_id).trim()
+      : (msg.turn_id !== undefined && msg.turn_id !== null && msg.turn_id !== "" ? String(msg.turn_id).trim() : "");
+    const draftMsgIdx = msg.pilot_msg_idx !== undefined && msg.pilot_msg_idx !== null && msg.pilot_msg_idx !== ""
+      ? msg.pilot_msg_idx
+      : (msg.msg_idx !== undefined && msg.msg_idx !== null && msg.msg_idx !== "" ? msg.msg_idx : null);
+    return draftTurnId && draftMsgIdx !== null ? `${draftTurnId}:${String(draftMsgIdx)}` : "";
+  }
+
   function appendMessage(msg, shouldScroll = true) {
     if (!msg || typeof msg !== "object") return false;
+    const draftKey = finishedDraftKey(msg);
+    if (draftKey) removeMessageDraft(draftKey);
     if (msg.id !== undefined && msg.id !== null) {
       const key = String(msg.id);
+      noteMessageChange(key, "add", msg);
       if (state.seenMsgIds.has(key)) return false;
       state.seenMsgIds.add(key);
     }
@@ -10201,15 +10278,6 @@
         renderSpeakerBar();
         renderAvatarPanel();
       }
-    }
-    const draftTurnId = msg.pilot_turn_id !== undefined && msg.pilot_turn_id !== null && msg.pilot_turn_id !== ""
-      ? String(msg.pilot_turn_id).trim()
-      : (msg.turn_id !== undefined && msg.turn_id !== null && msg.turn_id !== "" ? String(msg.turn_id).trim() : "");
-    const draftMsgIdx = msg.pilot_msg_idx !== undefined && msg.pilot_msg_idx !== null && msg.pilot_msg_idx !== ""
-      ? msg.pilot_msg_idx
-      : (msg.msg_idx !== undefined && msg.msg_idx !== null && msg.msg_idx !== "" ? msg.msg_idx : null);
-    if (draftTurnId && draftMsgIdx !== null) {
-      removeMessageDraft(`${draftTurnId}:${String(draftMsgIdx)}`);
     }
     const grouped = shouldGroupWithPrev(msg);
     const node = buildMessageNode(msg, { animate: true, grouped });
@@ -10227,6 +10295,7 @@
         state.seenMsgIds.delete(removed.dataset.msgKey);
       }
       el.chatList.removeChild(removed);
+      ungroupMessageRowIfNeeded(el.chatList.firstElementChild, null);
     }
     recordLastRenderedMsg(msg);
     if (el.chatList.children.length === 1) renderSpeakerBar();
@@ -10245,9 +10314,73 @@
     return node.dataset.msgKey || true;
   }
 
-  function clearMessageList() {
-    state.activeEditRow = null;
-    clearChildren(el.chatList);
+  function chatRoomId() {
+    return state.messagesSessionId || state.activeSessionId || undefined;
+  }
+
+  function isCurrentRoomList(res) {
+    const room = res.state?.active_session_id;
+    return Array.isArray(res.messages) && (!room || room === state.activeSessionId);
+  }
+
+  function beginChatRoom(room, previous = state.messagesSessionId) {
+    if (!room || !previous || room === previous) return;
+    if (el.chatInput.value) state.composerDrafts.set(previous, el.chatInput.value);
+    else state.composerDrafts.delete(previous);
+    el.chatInput.value = state.composerDrafts.get(room) || "";
+    state.composerDrafts.delete(room);
+    autoResizeInput();
+    state.messagesSessionId = room;
+    clearMessageList();
+  }
+
+  function cancelMessageLoad() {
+    state.messagesLoad?.controller.abort();
+    state.messagesLoad = null;
+  }
+
+  // 목록 요청보다 먼저 도착한 새 글과 편집·삭제를 글 번호별로 합쳐요.
+  // 화면에 한 번 띄운 글을 다시 알리거나 읽어 주지 않아요.
+  function noteMessageChange(id, kind, data) {
+    const load = state.messagesLoad;
+    if (!load || (load.room && load.room !== chatRoomId())) return;
+    const changes = load.changes;
+    if (kind === "delete") {
+      changes.set(id, null);
+      return;
+    }
+    const change = changes.get(id) || {};
+    if (kind === "add") change.add = data;
+    else change.edit = { ...change.edit, ...data };
+    changes.set(id, change);
+  }
+
+  function mergeLiveMessages(list, changes) {
+    if (!changes.size) return list;
+    const merged = [];
+    for (const message of list) {
+      const key = String(message?.id);
+      const change = changes.get(key);
+      if (change === null) continue;
+      merged.push(change?.edit ? { ...message, ...change.edit } : message);
+      changes.delete(key);
+    }
+    for (const change of changes.values()) {
+      if (change?.add) merged.push({ ...change.add, ...change.edit });
+    }
+    return merged;
+  }
+
+  function clearMessageList({ rebuilding = false, editor = null } = {}) {
+    cancelMessageLoad();
+    cancelConfirm(el.btnClearChat);
+    state.activeEditRow = editor;
+    if (editor) {
+      // 조합 중인 한글과 선택 범위도 살아 있게 편집 칸은 문서에서 떼지 않아요.
+      for (const row of Array.from(el.chatList.children)) if (row !== editor) row.remove();
+    } else {
+      clearChildren(el.chatList);
+    }
     state.seenMsgIds.clear();
     state.lastRenderedMsg = null;
     state.speakers = [];
@@ -10255,27 +10388,36 @@
     state.chatSearchMatches = [];
     state.chatSearchIdx = -1;
     setLatestHidden(true);
+    if (rebuilding) return;
+    state.clearEpoch += 1;
+    syncChatSearchFocus();
+    syncRegenerateButtons();
     renderSpeakerBar();
     renderAvatarPanel();
     updateEmptyBanner();
   }
 
   function renderMessagesBulk(list, opts = {}) {
-    if (!opts || !opts._fromLoadMessages) {
-      state.messagesLoadSeq += 1;
-    }
-    const preserveView = Boolean(opts && opts.preserveView);
+    const room = opts.sessionId || state.activeSessionId;
+    const sameRoom = !state.messagesSessionId || state.messagesSessionId === room;
+    if (!sameRoom) beginChatRoom(room);
+    const preserveView = Boolean(opts.preserveView && sameRoom);
+    state.messagesSessionId = room;
     if (!preserveView && (state.chatSearchQuery || state.chatSearchOpen)) {
       state.chatSearchQuery = "";
       state.chatSearchOpen = false;
       if (el.chatSearchInput) el.chatSearchInput.value = "";
     }
     const prevSpeaker = preserveView ? state.activeSpeaker : "";
+    const keepKey = preserveView ? state.chatSearchFocus?.dataset.msgKey : "";
     const wasFollowing = !preserveView || state.autoFollow || isNearBottom();
     const prevScrollTop = el.chatScroll ? el.chatScroll.scrollTop : 0;
-    clearMessageList();
     const rawItems = Array.isArray(list) ? list : [];
     const items = rawItems.length > CHAT_DOM_MAX ? rawItems.slice(-CHAT_DOM_MAX) : rawItems;
+    const editing = sameRoom && state.activeEditRow;
+    const editor = editing && items.some(msg => String(msg?.id) === editing.dataset.msgKey) ? editing : null;
+    const drafts = sameRoom ? Array.from(el.chatList.querySelectorAll(".msg-draft")) : [];
+    clearMessageList({ rebuilding: true, editor });
     const frag = document.createDocumentFragment();
     for (const msg of items) {
       if (!msg || typeof msg !== "object") continue;
@@ -10285,8 +10427,18 @@
         registerSpeaker(msg.speaker || "동행");
       }
       const grouped = shouldGroupWithPrev(msg);
-      frag.appendChild(buildMessageNode(msg, { animate: false, grouped }));
+      if (editor && String(msg.id) === editor.dataset.msgKey) {
+        el.chatList.insertBefore(frag, editor);
+        if (!grouped) ungroupMessageRowIfNeeded(editor, null);
+        if (msg.text !== editor.dataset.rawText) applyMessageUpdated(msg);
+      } else {
+        frag.appendChild(buildMessageNode(msg, { animate: false, grouped }));
+      }
       recordLastRenderedMsg(msg);
+    }
+    if (drafts.length) {
+      const finished = new Set(items.filter(Boolean).map(finishedDraftKey));
+      for (const draft of drafts) if (!finished.has(draft.dataset.draftKey)) frag.appendChild(draft);
     }
     el.chatList.appendChild(frag);
     if (prevSpeaker && state.speakers.includes(prevSpeaker)) {
@@ -10294,7 +10446,7 @@
     }
     renderSpeakerBar();
     renderAvatarPanel();
-    applySpeakerFilter();
+    applySpeakerFilter(keepKey);
     syncRegenerateButtons();
     updateEmptyBanner();
     syncTtsPlayButtons();
@@ -10311,15 +10463,24 @@
   }
 
   async function loadMessages(opts = {}) {
-    const seq = (state.messagesLoadSeq += 1);
+    cancelMessageLoad();
+    const load = { controller: new AbortController(), changes: new Map(), room: chatRoomId() };
+    state.messagesLoad = load;
     try {
-      const data = await apiFetch("/api/chat/messages");
-      if (seq !== state.messagesLoadSeq) return;
-      const list = (data && Array.isArray(data.messages)) ? data.messages : [];
-      renderMessagesBulk(list, { ...(opts || {}), _fromLoadMessages: true });
+      const data = await apiFetch("/api/chat/messages", { signal: load.controller.signal });
+      if (state.messagesLoad !== load) return;
+      if (!Array.isArray(data?.messages)) throw new Error("대화 목록을 받지 못했어요.");
+      if (data.session_id && state.activeSessionId && data.session_id !== state.activeSessionId) {
+        syncState();
+        return;
+      }
+      const list = mergeLiveMessages(data.messages, load.changes);
+      renderMessagesBulk(list, { ...opts, sessionId: data.session_id });
     } catch (err) {
-      if (seq !== state.messagesLoadSeq) return;
+      if (state.messagesLoad !== load) return;
       showToast(`대화 불러오기 실패: ${formatError(err)}`, "err");
+    } finally {
+      if (state.messagesLoad === load) state.messagesLoad = null;
     }
   }
 
@@ -10329,8 +10490,25 @@
     syncComposerStackHeight();
   }
 
+  function restoreFailedDraft(draft, room) {
+    if (room && room !== chatRoomId()) {
+      const next = state.composerDrafts.get(room);
+      state.composerDrafts.set(room, next ? draft + "\n" + next : draft);
+      return;
+    }
+    const input = el.chatInput;
+    const current = input.value;
+    const prefix = current ? draft + "\n" : draft;
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    input.value = prefix + current;
+    if (current) input.setSelectionRange(prefix.length + start, prefix.length + end);
+    autoResizeInput();
+  }
+
   async function dispatchChatText(text, restoreOnError) {
-    if (state.sendingChat || !text) return;
+    if (state.sendingChat || state.sessionBusy || !text) return;
+    const room = chatRoomId();
     const attach = Boolean(el.chkAttachScreen.checked);
     state.pilotComposing = false;
     reportPilotTyping(false, true);
@@ -10345,7 +10523,7 @@
     try {
       const res = await apiFetch("/api/chat/send", {
         method: "POST",
-        body: { text, attach_screen: attach, way: chatWay() },
+        body: { text, attach_screen: attach, way: chatWay(), session_id: room },
       });
       if (res && res.ok === false) {
         throw new Error(res.error || "메시지를 전송하지 못했습니다.");
@@ -10353,14 +10531,8 @@
       state.flexOnce = null;
       renderSpeed();
     } catch (err) {
-      if (restoreOnError) {
-        if (!el.chatInput.value.trim()) {
-          el.chatInput.value = restoreOnError;
-        } else {
-          el.chatInput.value = `${restoreOnError}\n${el.chatInput.value}`;
-        }
-        autoResizeInput();
-      }
+      if (restoreOnError) restoreFailedDraft(restoreOnError, room);
+      if (err.status === 409 && room === chatRoomId()) syncState();
       showToast(`전송 실패: ${formatError(err)}`, "err");
     } finally {
       state.sendingChat = false;
@@ -10377,7 +10549,7 @@
     if (event) event.preventDefault();
     const text = el.chatInput.value.trim();
     if (!text) return;
-    await dispatchChatText(text, text);
+    await dispatchChatText(text, el.chatInput.value);
   }
 
   async function sendSticker(stickerId) {
@@ -10386,7 +10558,7 @@
     const existing = el.chatInput.value.trim();
     const token = `[sticker:${cleanId}]`;
     const text = existing ? `${existing} ${token}` : token;
-    await dispatchChatText(text, existing);
+    await dispatchChatText(text, el.chatInput.value);
   }
 
   // 서버가 되돌릴 수 있다고 하는 동안은 새 말을 해도 「되돌리기」를 계속 보여 줘요.
@@ -10397,9 +10569,11 @@
   }
 
   async function undoClearChat() {
+    const room = chatRoomId();
     el.btnUndoClear.disabled = true;
     try {
-      const res = await apiFetch("/api/chat/undo-clear", { method: "POST" });
+      const res = await apiFetch("/api/chat/undo-clear", { method: "POST", body: { session_id: room } });
+      if (room !== chatRoomId()) return;
       state.canUndoClear = false;
       await loadMessages();
       showToast(`대화 ${res.restored}개를 되돌렸어요.`, "ok");
@@ -10413,12 +10587,16 @@
 
   async function clearChat() {
     if (!confirmTwice(el.btnClearChat, "이 방 대화를 비울까요?")) return;
+    const room = chatRoomId(), epoch = state.clearEpoch;
     el.btnClearChat.disabled = true;
     try {
-      const cleared = await apiFetch("/api/chat/clear", { method: "POST" });
+      const cleared = await apiFetch("/api/chat/clear", { method: "POST", body: { session_id: room } });
+      if (room !== chatRoomId()) return;
       state.canUndoClear = Boolean(cleared && cleared.can_undo_clear);
-      stopTts();
-      clearMessageList();
+      if (state.clearEpoch === epoch) {
+        stopTts();
+        clearMessageList();
+      }
       showToast("대화를 비웠어요. 「비운 대화 되돌리기」를 누르면 되돌릴 수 있어요.");
     } catch (err) {
       showToast(`대화 비우기 실패: ${formatError(err)}`, "err");
@@ -10642,8 +10820,10 @@
       applyState(parseEventData(ev.data));
     });
 
+    const otherRoom = data => data?._chat_room && chatRoomId() && data._chat_room !== chatRoomId();
     es.addEventListener("message", (ev) => {
       const msg = parseEventData(ev.data);
+      if (otherRoom(msg)) return;
       const addedKey = appendMessage(msg, true);
       if (addedKey && msg && typeof msg === "object" && String(msg.role || "assistant").toLowerCase() === "assistant") {
         const willSpeak = tryAutoEnqueueTts(msg, typeof addedKey === "string" ? addedKey : "");
@@ -10653,6 +10833,7 @@
 
     es.addEventListener("messages_cleared", (ev) => {
       const data = parseEventData(ev.data);
+      if (otherRoom(data)) return;
       const sid = data && typeof data === "object" && data.session_id ? String(data.session_id) : "";
       if (sid) {
         // 대화방 생성·복제 알림: 진행 중인 전환은 스스로 목록을 불러오고,
@@ -10667,7 +10848,8 @@
       clearMessageList();
     });
 
-    es.addEventListener("messages_reload", () => {
+    es.addEventListener("messages_reload", (ev) => {
+      if (otherRoom(parseEventData(ev.data))) return;
       clearMessageDrafts();
       loadMessages({ preserveView: true });
     });
@@ -10678,6 +10860,7 @@
 
     es.addEventListener("message_deleted", (ev) => {
       const data = parseEventData(ev.data);
+      if (otherRoom(data)) return;
       const id = data && typeof data === "object" ? data.id : data;
       removeMessageNodeById(id);
     });
@@ -10693,7 +10876,8 @@
     });
 
     es.addEventListener("message_updated", (ev) => {
-      applyMessageUpdated(parseEventData(ev.data));
+      const data = parseEventData(ev.data);
+      if (!otherRoom(data)) applyMessageUpdated(data);
     });
 
     es.addEventListener("notice", (ev) => {
@@ -11664,6 +11848,7 @@
       input.addEventListener("input", syncRangeLabels);
     });
 
+    guardDeleteButton(el.btnClearChat, () => cancelConfirm(el.btnClearChat));
     el.btnClearChat.addEventListener("click", clearChat);
     if (el.btnUndoClear) el.btnUndoClear.addEventListener("click", undoClearChat);
     el.btnSaveLog.addEventListener("click", saveChatLog);
@@ -11739,7 +11924,7 @@
     el.chatInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !state.pilotComposing && ev.keyCode !== 229) {
         ev.preventDefault();
-        sendChat();
+        if (!ev.repeat) sendChat();
       }
     });
 

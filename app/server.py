@@ -975,7 +975,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._send_json({"card": self.server.engine.get_current_card()})
 
     def _get_chat_messages(self, query: str) -> None:
-        self._send_json({"messages": self.server.engine.get_messages()})
+        self._send_json(self.server.engine.chat_snapshot())
 
     def _get_config_export(self, query: str) -> None:
         exp_fn = getattr(self.server.config_store, "export_safe_config", None)
@@ -1333,17 +1333,16 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         text = str(body.get("text") or "")
         attach = _bool_field(body.get("attach_screen"), True)
         way = str(body.get("way") or "")
-        res = self.server.engine.send_user_message(text, attach_screen=attach, way=way)
+        res = self.server.engine.send_user_message(text, attach_screen=attach, way=way, expected_sid=body.get("session_id"))
         self._send_json(res)
 
     def _post_chat_clear(self) -> None:
-        self._read_body(MAX_JSON_BYTES)
-        self.server.engine.clear_messages()
+        self.server.engine.clear_messages(expected_sid=self._read_json().get("session_id"))
         self._send_json({"ok": True, "can_undo_clear": self.server.engine.get_state()["can_undo_clear"]})
 
     def _post_chat_undo_clear(self) -> None:
-        self._read_body(MAX_JSON_BYTES)
-        self._send_json({"ok": True, "restored": self.server.engine.undo_clear()})
+        restored = self.server.engine.undo_clear(expected_sid=self._read_json().get("session_id"))
+        self._send_json({"ok": True, "restored": restored})
 
     def _post_chat_save(self) -> None:
         self._read_body(MAX_JSON_BYTES)
@@ -1355,7 +1354,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         msg_id = body.get("id")
         if msg_id is None or (isinstance(msg_id, str) and not msg_id.strip()):
             raise ValueError("삭제할 메시지 id가 필요합니다.")
-        if not self.server.engine.delete_message(msg_id):
+        if not self.server.engine.delete_message(msg_id, expected_sid=body.get("session_id")):
             self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
             return
         self._send_json({"ok": True, "id": msg_id})
@@ -1369,7 +1368,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         if not isinstance(raw_text, str):
             raise ValueError("수정할 메시지 text가 필요합니다.")
         raw_tts = body.get("tts") if "tts" in body else None
-        res = self.server.engine.edit_message(msg_id, raw_text, tts=raw_tts)
+        res = self.server.engine.edit_message(
+            msg_id, raw_text, tts=raw_tts, expected_sid=body.get("session_id"), expected_text=body.get("expected_text"),
+        )
         if res is None:
             self._send_json({"ok": False, "error": "해당 메시지를 찾을 수 없어요."}, status=HTTPStatus.NOT_FOUND)
             return
@@ -1377,7 +1378,9 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
     def _post_chat_regenerate(self) -> None:
         body = self._read_json()
-        res = self.server.engine.regenerate_last_turn(way=str(body.get("way") or ""))
+        res = self.server.engine.regenerate_last_turn(
+            way=str(body.get("way") or ""), expected_sid=body.get("session_id"), expected_id=body.get("id"),
+        )
         if not res.get("ok"):
             st = int(res.get("status") or HTTPStatus.BAD_REQUEST)
             self._send_json({"ok": False, "error": str(res.get("error") or "재생성에 실패했어요.")}, status=st)
@@ -1683,7 +1686,10 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                 raise ValueError("hint_x/hint_y는 0..1 범위의 유한한 숫자여야 합니다.")
             hint_x = hx_val
             hint_y = hy_val
-        res = self.server.engine.pilot_step(user_text=user_text, hwnd=_opt_hwnd_field(body.get("hwnd")), hint_x=hint_x, hint_y=hint_y)
+        res = self.server.engine.pilot_step(
+            user_text=user_text, hwnd=_opt_hwnd_field(body.get("hwnd")), hint_x=hint_x, hint_y=hint_y,
+            expected_sid=body.get("session_id"),
+        )
         self._send_json(res)
 
     def _post_pilot_start(self) -> None:

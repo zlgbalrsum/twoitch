@@ -1630,9 +1630,15 @@ html[data-chat-style="bubble"] .msg-body > :not(.msg-head) {
   background: var(--me-face);
 }
 
-.msg.is-search-focus .msg-bubble {
+.msg.is-search-focus .msg-bubble,
+.msg.is-search-focus .msg-system-pill {
   outline: var(--ds-size-focus) solid var(--accent-icon);
   outline-offset: 1px;
+}
+
+::highlight(tw-search) {
+  color: var(--on-accent);
+  background-color: var(--accent);
 }
 
 .msg-draft .msg-bubble {
