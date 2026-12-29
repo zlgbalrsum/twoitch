@@ -44,9 +44,8 @@ _PEM_RE = re.compile(
 )
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _LINE_SPEAKER_RE = re.compile(r"^\s*([^:\n：]{1,28}?)\s*[:：]\s*(.+?)\s*$")
-# **루나**: · **루나:** · __루나__ : 처럼 이름만 굵게 쓴 줄. 목록 점은 뒤가 띄어 있을 때만 떼어요.
-_LINE_BULLET_RE = re.compile(r"^(?:(?:[-•]\s*|\*\s+)+)")
-_LINE_BOLD_SPEAKER_RE = re.compile(r"^(\*{1,3}|__)\s*([^*_:\n：]{1,28}?)\s*(?:\1\s*[:：]|[:：]\s*\1)\s*(?=\S)")
+_LINE_BULLET_RE = re.compile(r"^(?:[-•]\s*|\*\s+)+")  # 별표는 *행동* 일 수 있어 뒤가 띄어 있을 때만 떼어요.
+_LINE_MARK_RE = re.compile(r"\*{1,3}|_{1,3}")
 _HIST_SPEAKER_TAG_RE = re.compile(r"^\s*(?:\[[^\]]{1,24}\]\s*)+")
 _HIST_LEADING_EMOJI_RE = re.compile(r"^[\s\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D]+")
 
@@ -1223,6 +1222,22 @@ def _recover_incomplete_lines(body: str, default_speaker: str) -> list[dict[str,
     return [{k: v.encode("utf8", "ignore").decode("utf8") for k, v in item.items()} for item in result]
 
 
+def _unmark_line(speaker: str, body: str) -> tuple[str, str]:
+    """이름만, 이름과 쌍점, 또는 줄 전체를 굵게 쓴 표시를 짝까지 떼어요."""
+    found = _LINE_MARK_RE.match(speaker)
+    if found is None:
+        return speaker, body
+    mark = found[0]
+    speaker = speaker[len(mark):]
+    if mark in speaker:
+        speaker = speaker[::-1].replace(mark, "", 1)[::-1]
+    elif body.startswith(mark):
+        body = body[len(mark):]
+    elif body.endswith(mark):
+        body = body[: -len(mark)]
+    return speaker.strip("*").strip(), body.strip()
+
+
 def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[dict[str, str]]:
     """모델 응답에서 [{speaker, text}] 목록을 추출합니다."""
     text = _restore_text_key(strip_think_block(str(raw_text or "")).strip())
@@ -1291,15 +1306,15 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
 
     line_msgs: list[dict[str, str]] = []
     for raw_line in re.split(r"\r\n|\r|\n", plain):
-        line = _LINE_BOLD_SPEAKER_RE.sub(r"\2: ", _LINE_BULLET_RE.sub("", raw_line.strip())).strip()
+        line = _LINE_BULLET_RE.sub("", raw_line.strip()).strip()
         if not line.strip("-*•") or _JSON_PUNCT_ONLY_RE.match(line):
             continue
         if _JSON_STRUCT_LINE_RE.match(line) or line.startswith(('{"', "[{")):
             continue
         m = _LINE_SPEAKER_RE.match(line)
         if m:
-            spk = m.group(1).strip().strip('"').strip("'")
-            body = m.group(2).strip().strip('"').strip("'")
+            spk, body = _unmark_line(m.group(1).strip(), m.group(2).strip())
+            spk, body = (part.strip('"').strip("'") for part in (spk, body))
             if spk and body and spk.lower() not in _EXCLUDED_FALLBACK_SPEAKERS and "{" not in spk and not spk.startswith("["):
                 line_msgs.append({"speaker": spk[:40], "text": body})
                 continue

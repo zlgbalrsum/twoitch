@@ -1940,11 +1940,13 @@
   // 새로고침해도 쓰던 글과 메모가 남게 해요. 이 탭에만 두고 탭을 닫으면 사라져요.
   function keepDrafts() {
     const composer = new Map(state.composerDrafts);
-    const room = state.messagesSessionId;
+    const room = chatRoomId();
     if (room && el.chatInput.value) composer.set(room, el.chatInput.value);
+    // 방을 알기 전에 쓴 메모는 다음에 다른 방으로 들어갈 수 있어 남기지 않아요.
+    const notes = [...state.noteDrafts].filter(([key]) => !key.endsWith(":"));
     try {
-      if (composer.size || state.noteDrafts.size) {
-        window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes: [...state.noteDrafts] }));
+      if (composer.size || notes.length) {
+        window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes }));
       } else window.sessionStorage.removeItem(DRAFTS_KEY);
     } catch {
       // 저장이 막혀 있으면 지금처럼 화면이 열려 있는 동안만 기억해요.
@@ -4245,6 +4247,14 @@
 
   function showNote(input, key, saved, updateCount) {
     if (!input) return;
+    const scope = key.split(":")[0];
+    const ready = scope === "global" ? state.globalNoteReady : scope === "memory" ? state.memoryReady : state.sessionNoteReady;
+    if (!ready && state.noteDrafts.has(key)) {
+      // 저장된 글이 오기 전의 빈칸과 견주면 모두 지운 초안을 잃어요.
+      input.value = state.noteDrafts.get(key).value;
+      updateCount();
+      return;
+    }
     if (state.noteRequests.get(key) !== "save" && state.noteDrafts.get(key)?.value === saved) {
       state.noteDrafts.delete(key);
     }
@@ -9270,12 +9280,13 @@
   }
 
   function scrollToBottom(smooth = false) {
-    // 글이 없는 방에서는 시작 안내를 처음부터 보여요.
-    const empty = !el.emptyBanner.hidden && !state.busy;
-    el.chatScroll.scrollTo({
-      top: empty ? 0 : el.chatScroll.scrollHeight,
-      behavior: smooth ? "smooth" : "auto",
-    });
+    // 글이 없는 방에서는 따라갈 글이 없으니 시작 안내를 읽던 자리에 둬요.
+    if (el.emptyBanner.hidden || state.busy) {
+      el.chatScroll.scrollTo({
+        top: el.chatScroll.scrollHeight,
+        behavior: smooth ? "smooth" : "auto",
+      });
+    }
     state.autoFollow = true;
     state.unreadBelow = 0;
     el.scrollBottomFace.dataset.unread = "0";
@@ -9283,7 +9294,9 @@
   }
 
   function updateEmptyBanner() {
+    const hadMessages = el.emptyBanner.hidden;
     el.emptyBanner.hidden = el.chatList.children.length > 0;
+    if (hadMessages && !el.emptyBanner.hidden) el.chatScroll.scrollTop = 0;
     el.app.toggleAttribute("data-welcome", !el.emptyBanner.hidden);
     syncClearButton();
     renderOnboarding();
@@ -10630,13 +10643,14 @@
     const room = opts.sessionId || state.activeSessionId;
     const sameRoom = !state.messagesSessionId || state.messagesSessionId === room;
     if (!sameRoom) beginChatRoom(room);
-    else if (!state.messagesSessionId && state.composerDrafts.has(room)) {
+    const preserveView = Boolean(opts.preserveView && sameRoom);
+    const opening = !state.messagesSessionId;
+    state.messagesSessionId = room;
+    if (opening && state.composerDrafts.has(room)) {
       const draft = state.composerDrafts.get(room);
       state.composerDrafts.delete(room);
-      restoreFailedDraft(draft, room);
+      if (el.chatInput.value !== draft) restoreFailedDraft(draft, room); // 브라우저가 먼저 되살렸으면 두 번 넣지 않아요.
     }
-    const preserveView = Boolean(opts.preserveView && sameRoom);
-    state.messagesSessionId = room;
     if (!preserveView && (state.chatSearchQuery || state.chatSearchOpen)) {
       state.chatSearchQuery = "";
       state.chatSearchOpen = false;
