@@ -1864,9 +1864,11 @@ class WatcherEngine:
         image = read(hwnd, width)
         return image if self._selected_window(hwnd, epoch) else None
 
-    def _adopt_pilot_window(self, hwnd: int, pilot_epoch: int) -> None:
+    def _adopt_pilot_window(self, hwnd: int, pilot_epoch: int | None = None) -> None:
         """감시가 꺼진 채 대리 플레이할 창을 대상 창으로 삼습니다. 채팅 · F8 이 지난 게임을 찍지 않게 해요."""
         with self._lock:
+            if pilot_epoch is None:
+                pilot_epoch = self._pilot_epoch
             if pilot_epoch != self._pilot_epoch:
                 return
             check = self._running or self._target_hwnd == hwnd
