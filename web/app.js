@@ -98,6 +98,7 @@
   const SSE_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000];
   const MSG_DELETE_CONFIRM_MS = 3000;
   const DELETE_CONFIRM_GAP_MS = 400;
+  const SEND_REPEAT_MS = 400;
   const SERVER_GONE_MS = 6000;
   const SERVER_GONE_TEXT = "투위치가 꺼졌어요. run.bat 을 다시 실행해 주세요.";
   const MSG_EDIT_MAX = 12000;
@@ -803,6 +804,8 @@
     previewInFlight: false,
     cardSelectTimer: null,
     sendingChat: false,
+    pendingSend: null,
+    failedSend: null,
     loadingCard: false,
     modelsByProvider: {
       openai_compat: { loaded: false, loading: false, items: [], source: "", warning: "", keyMode: "", requestSeq: 0 },
@@ -10683,6 +10686,13 @@
   async function dispatchChatText(text, restoreOnError) {
     if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
     const room = chatRoomId();
+    // 끊긴 직후 되살린 글을 두 번째 누름이 곧바로 다시 보내지 않게 해요.
+    const failed = state.failedSend;
+    if (failed && failed.room === room && failed.text === text && performance.now() < failed.until) return;
+    state.failedSend = null;
+    const id = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+    const pending = { id, room, seen: false, wake: null };
+    state.pendingSend = pending;
     const way = state.flexOnce;
     const attach = Boolean(el.chkAttachScreen.checked);
     state.pilotComposing = false;
@@ -10696,21 +10706,41 @@
     autoResizeInput();
     state.autoFollow = true;
 
+    let rejected = false;
     try {
       const res = await apiFetch("/api/chat/send", {
         method: "POST",
-        body: { text, attach_screen: attach, way: chatWay(), session_id: room },
+        body: { text, attach_screen: attach, way: chatWay(), session_id: room, send_id: id },
       });
+      if (!res) throw new Error("전송 결과를 확인하지 못했어요.");
       if (res && res.ok === false) {
+        rejected = true;
         throw new Error(res.error || "메시지를 전송하지 못했습니다.");
       }
       if (state.flexOnce === way) state.flexOnce = null;
       renderSpeed();
     } catch (err) {
+      // 요청의 답만 끊겼으면 대화 알림이 조금 늦게 오는 경우도 있어요.
+      // 다른 창에서 같은 문장을 보낼 수도 있어서, 글 대신 이번 전송 번호를 맞춰요.
+      if (!rejected && !err.status && !pending.seen) {
+        await new Promise(done => {
+          const timer = setTimeout(done, 250);
+          pending.wake = () => { clearTimeout(timer); done(); };
+        });
+      }
+      if (pending.seen) {
+        if (state.flexOnce === way) state.flexOnce = null;
+        renderSpeed();
+        showToast("글은 대화에 도착했어요. 답을 받는 중인지 확인해 주세요.", "info");
+        return;
+      }
+      state.failedSend = { room, text, until: performance.now() + SEND_REPEAT_MS };
       if (restoreOnError) restoreFailedDraft(restoreOnError, room);
       if (err.status === 409 && room === chatRoomId()) syncState();
-      showToast(`전송 실패: ${formatError(err)}`, "err");
+      showToast(rejected || err.status ? `전송 실패: ${formatError(err)}`
+        : "전송 결과를 확인하지 못했어요. 대화에 글이 있는지 먼저 확인해 주세요.", "err");
     } finally {
+      state.pendingSend = null;
       state.sendingChat = false;
       syncRegenerateButtons();
       el.btnSend.disabled = false;
@@ -10998,6 +11028,12 @@
     const otherRoom = data => data?._chat_room && chatRoomId() && data._chat_room !== chatRoomId();
     es.addEventListener("message", (ev) => {
       const msg = parseEventData(ev.data);
+      const pending = state.pendingSend;
+      if (pending && msg?.role === "user" && msg._send_id === pending.id &&
+          (!msg._chat_room || msg._chat_room === pending.room)) {
+        pending.seen = true;
+        pending.wake?.();
+      }
       if (otherRoom(msg)) return;
       const addedKey = appendMessage(msg, true);
       if (addedKey && msg && typeof msg === "object" && String(msg.role || "assistant").toLowerCase() === "assistant") {

@@ -3341,7 +3341,7 @@ class WatcherEngine:
 
     def send_user_message(
         self, text: str, attach_screen: bool = True, way: str = "", *, voice_from: tuple[str, int] | None = None,
-        expected_sid: str | None = None,
+        expected_sid: str | None = None, send_id: str = "",
     ) -> dict[str, Any]:
         def voice_changed() -> bool:
             return voice_from is not None and (
@@ -3543,7 +3543,9 @@ class WatcherEngine:
                     }
             if job is not None:
                 job["cancel_epoch"] = start_room[2]
-        self._broadcast("message", user_msg, origin=job_sid)
+        # 저장된 글과 AI에 보낼 내용에는 전송 번호를 남기지 않아요.
+        event = {**user_msg, "_send_id": send_id} if send_id else user_msg
+        self._broadcast("message", event, origin=job_sid)
         if asked_screen and hwnd and jpeg is None:
             self._emit_repeating_notice(
                 "화면을 찍지 못해 글만 보냈어요. 게임 창이 최소화되어 있지 않은지 확인해 주세요."

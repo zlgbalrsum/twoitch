@@ -1333,7 +1333,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         text = str(body.get("text") or "")
         attach = _bool_field(body.get("attach_screen"), True)
         way = str(body.get("way") or "")
-        res = self.server.engine.send_user_message(text, attach_screen=attach, way=way, expected_sid=body.get("session_id"))
+        send_id = body.get("send_id", "")
+        if not isinstance(send_id, str) or not re.fullmatch(r"[a-z0-9-]{0,64}", send_id):
+            raise ValueError("전송 번호가 올바르지 않아요.")
+        res = self.server.engine.send_user_message(
+            text, attach_screen=attach, way=way, expected_sid=body.get("session_id"), send_id=send_id,
+        )
         self._send_json(res)
 
     def _post_chat_clear(self) -> None:
