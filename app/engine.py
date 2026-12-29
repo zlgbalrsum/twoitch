@@ -4775,6 +4775,14 @@ class WatcherEngine:
             pilot_epoch = self._pilot_epoch
         if h <= 0:
             raise ValueError("대상 게임 창을 먼저 선택해 주세요.")
+
+        def stopped() -> dict[str, Any]:
+            # 사용자가 멈춘 경우와 창을 잃은 경우를 구분해요. 창을 잃었다면 다시 골라야 해요.
+            with self._lock:
+                if self._target_hwnd != h:
+                    raise PilotError("대상 창이 바뀌어서 입력을 멈췄어요. 창을 다시 골라 주세요.")
+            return {"ok": True, "executed": False, "state": self.get_state()}
+
         if not previously_selected:
             self._adopt_pilot_window(h, pilot_epoch)
             with self._lock:
@@ -4782,7 +4790,7 @@ class WatcherEngine:
         max_actions = int(cfg.get("pilot_max_actions", 30))
         with self._lock:
             if not self._pilot_input_current(watch_epoch, pilot_epoch):
-                return {"ok": True, "executed": False, "state": self.get_state()}
+                return stopped()
             if self._pilot_action_count >= max_actions:
                 raise ValueError("설정한 대리 플레이 최대 행동 횟수에 도달했어요. 횟수를 초기화해 주세요.")
             self._pilot_action_count += 1
@@ -4796,7 +4804,7 @@ class WatcherEngine:
         except PilotError as exc:
             if isinstance(exc, PilotStopped) or not self._pilot_input_current(watch_epoch, pilot_epoch):
                 self._cancel_pilot_input(count_epoch)
-                return {"ok": True, "executed": False, "state": self.get_state()}
+                return stopped()
             err = str(exc)
             with self._lock:
                 if count_epoch == self._pilot_count_epoch:
