@@ -1338,6 +1338,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             raise ValueError("전송 번호가 올바르지 않아요.")
         res = self.server.engine.send_user_message(
             text, attach_screen=attach, way=way, expected_sid=body.get("session_id"), send_id=send_id,
+            expected_hwnd=_opt_hwnd_field(body.get("expected_hwnd")),
         )
         self._send_json(res)
 

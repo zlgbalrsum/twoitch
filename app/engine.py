@@ -3344,10 +3344,10 @@ class WatcherEngine:
 
     def send_user_message(
         self, text: str, attach_screen: bool = True, way: str = "", *, voice_from: tuple[str, int] | None = None,
-        expected_sid: str | None = None, send_id: str = "",
+        expected_sid: str | None = None, send_id: str = "", expected_hwnd: int | None = None,
     ) -> dict[str, Any]:
         # 첫 화면을 읽는 동안 같은 전송 번호로 다른 창을 다시 찍지 않아요.
-        if not send_id:
+        if not send_id and expected_hwnd is None:
             return self._send_chat(text, attach_screen, way, voice_from, expected_sid, send_id)
         with self._lock:
             self._check_chat_room_locked(expected_sid)
@@ -3355,18 +3355,28 @@ class WatcherEngine:
             receipt = (room, send_id)
             if receipt in self._saved_sends:
                 return {"ok": True, "accepted": False, "already_saved": True}
-            if receipt in self._reading_chat_screens:
+            if send_id and receipt in self._reading_chat_screens:
                 return {"ok": False, "accepted": False, "pending": True, "error": "앞서 보낸 글을 확인하고 있어요."}
-            if attach_screen:
-                self._reading_chat_screens.add(receipt)
+            # 다른 탭에서 창을 바꾼 사실을 아직 못 받은 화면도 있어요.
+            target = int(self._target_hwnd or self._pilot_hwnd or 0)
+            changed = attach_screen and expected_hwnd is not None and expected_hwnd != target
+            if attach_screen and not changed:
+                if send_id:
+                    self._reading_chat_screens.add(receipt)
                 origin = (self._watch_epoch, self._pilot_epoch)
+        if changed:
+            result = self._send_chat(text, False, way, voice_from, room, send_id)
+            if result.get("message"):
+                self.emit_notice("보는 창이 바뀌어서 화면 없이 글만 보냈어요.", "info")
+            return result
         if not attach_screen:
             return self._send_chat(text, False, way, voice_from, room, send_id)
         try:
             return self._send_chat(text, attach_screen, way, voice_from, room, send_id, origin)
         finally:
-            with self._lock:
-                self._reading_chat_screens.discard(receipt)
+            if send_id:
+                with self._lock:
+                    self._reading_chat_screens.discard(receipt)
 
     def _send_chat(
         self, text: str, attach_screen: bool, way: str, voice_from: tuple[str, int] | None,
