@@ -76,7 +76,15 @@
       adjusting.delete(key);
       save(key, Number(input.value));
     });
-    input.addEventListener("blur", () => adjusting.delete(key));
+    // 잡은 자리로 돌아와 놓으면 change가 오지 않아요. 앞 저장이 그동안 실패했다면 실제 값을 다시 보여 줘요.
+    const finish = () => {
+      if (!adjusting.has(key)) return;
+      window.setTimeout(() => {
+        if (!input.matches(":active") && adjusting.delete(key)) paint(TW.getConfig(), key);
+      }, 0);
+    };
+    input.addEventListener("lostpointercapture", finish);
+    input.addEventListener("blur", finish);
     const head = make("div", { className: "field-head" }, make("label", { className: "field-label", htmlFor: key, textContent: text }), val);
     return { input, say, field: make("div", { className: "field" }, head, input) };
   }
