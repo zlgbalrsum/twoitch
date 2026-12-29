@@ -721,6 +721,7 @@
     ttsQueue: [],
     ttsPlaying: false,
     ttsCurrentKey: "",
+    ttsPlayButton: null,
     ttsCurrentTurnId: "",
     ttsCurrentIsLead: false,
     ttsCurrentProvider: "",
@@ -5979,6 +5980,16 @@
     return url;
   }
 
+  function paintTtsButton(btn, playing) {
+    if (!btn) return;
+    const label = playing ? "음성 재생 정지" : "음성으로 듣기";
+    btn.textContent = playing ? "정지" : "듣기";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.dataset.icon = playing ? "stop" : "sound";
+    btn.classList.toggle("is-playing", playing);
+  }
+
   function syncTtsPlayButtons() {
     const active = state.ttsPlaying || state.ttsQueue.length > 0;
     const queued = Array.isArray(state.ttsQueue) ? state.ttsQueue.length : 0;
@@ -5991,13 +6002,19 @@
       el.btnTtsStop.title = queued > 0 ? `음성 재생 정지 (대기 ${queued}줄 포함)` : "음성 재생 정지";
     }
     if (el.chatList) {
-      el.chatList.querySelectorAll(".btn-msg-tts").forEach((btn) => {
-        const playing = Boolean(state.ttsCurrentKey) && btn.dataset.msgKey === state.ttsCurrentKey && state.ttsPlaying;
-        const label = playing ? "정지" : "듣기";
-        if (btn.textContent !== label) btn.textContent = label;
-        btn.dataset.icon = playing ? "stop" : "sound";
-        btn.classList.toggle("is-playing", playing);
-      });
+      // 재생이 바뀐 두 줄만 그려요. 목록을 새로 받았다면 같은 번호의 새 단추를 찾아요.
+      const previous = state.ttsPlayButton;
+      const key = state.ttsPlaying && state.ttsCurrentKey;
+      let current = null;
+      if (key) {
+        current = previous?.dataset.msgKey === key && el.chatList.contains(previous)
+          ? previous : el.chatList.querySelector(`.btn-msg-tts[data-msg-key="${CSS.escape(key)}"]`);
+      }
+      if (current !== previous) {
+        if (previous && el.chatList.contains(previous)) paintTtsButton(previous, false);
+        paintTtsButton(current, true);
+        state.ttsPlayButton = current;
+      }
     }
     syncTopStatusPill();
   }
