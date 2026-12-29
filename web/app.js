@@ -645,7 +645,9 @@
     noteRoom: "",
     memoryText: "",
     noteDrafts: new Map(),
-    noteRequests: new Set(),
+    noteRequests: new Map(),
+    globalNoteRevision: 0,
+    globalNoteReady: false,
     sessionNoteReady: false,
     memoryReady: false,
     streamEnabled: true,
@@ -2696,7 +2698,7 @@
       if (!state.sessionBusy) loadMessages();
     }
     syncNoteRoom(data);
-    if (typeof data.memory_summarizing === "boolean") {
+    if (typeof data.memory_summarizing === "boolean" && data.memory_summarizing !== state.memorySummarizing) {
       state.memorySummarizing = data.memory_summarizing;
       syncMemoryButtons();
     }
@@ -3067,8 +3069,10 @@
       }
       updatePersonaCount();
     }
-    if (cfg.author_note !== undefined) {
+    if (cfg.author_note !== undefined && (opts.noteRevision === undefined || opts.noteRevision === state.globalNoteRevision)) {
+      if (cfg.author_note !== state.globalAuthorNote && state.authorNoteScope === "global") resetNoteActions();
       state.globalAuthorNote = String(cfg.author_note || "");
+      state.globalNoteReady = true;
       syncAuthorNoteUi();
     }
     if (cfg.cooldown_sec !== undefined) setControlValueIfIdle(el.cooldownSec, String(cfg.cooldown_sec), force);
@@ -3210,8 +3214,9 @@
 
   async function loadConfig(opts = {}) {
     try {
+      const noteRevision = state.globalNoteRevision;
       const cfg = await apiFetch("/api/config");
-      applyConfig(cfg, opts);
+      applyConfig(cfg, { ...opts, noteRevision });
     } catch (err) {
       showToast(`설정 불러오기 실패: ${formatError(err)}`, "err");
     }
@@ -3347,6 +3352,7 @@
 
   async function saveConfig(extra = {}, toastMsg = "설정을 저장했습니다.") {
     try {
+      const noteRevision = state.globalNoteRevision;
       const updated = await apiFetch("/api/config", {
         method: "POST",
         body: buildConfigPayload(extra),
@@ -3356,7 +3362,7 @@
         state.pendingVertexSaName = "";
         el.vertexSaFile.value = "";
       }
-      if (updated && typeof updated === "object") applyConfig(updated);
+      if (updated && typeof updated === "object") applyConfig(updated, { noteRevision });
       else updateSecretHints();
       if (toastMsg) showToast(toastMsg, "ok");
       showAdjusted(updated);
@@ -4132,7 +4138,7 @@
 
   function noteBlocked(scope = state.authorNoteScope) {
     if (state.noteRequests.has(noteKey(scope))) return true;
-    if (scope === "global") return false;
+    if (scope === "global") return !state.globalNoteReady;
     if (!state.noteRoom || state.noteRoom !== state.activeSessionId) return true;
     return scope === "memory" ? !state.memoryReady || state.memorySummarizing : !state.sessionNoteReady;
   }
@@ -4140,23 +4146,77 @@
   function rememberNote(scope, value) {
     const key = noteKey(scope);
     const saved = scope === "memory" ? state.memoryText : scope === "session" ? state.sessionAuthorNote : state.globalAuthorNote;
-    const saving = state.noteRequests.has(noteKey(scope));
+    const saving = state.noteRequests.get(key) === "save";
     if (!saving && value === saved) state.noteDrafts.delete(key);
-    else state.noteDrafts.set(key, { value });
+    else state.noteDrafts.set(key, { value, base: state.noteDrafts.get(key)?.base ?? saved });
+    showNoteConflict(scope === "memory" ? el.memorySummary : el.authorNoteInput, key, saved);
+  }
+
+  // 자동 요약이나 다른 창에서 새 글이 오면 초안 바로 아래에 둘 다 보여 줘요.
+  function showNoteConflict(input, key, saved) {
+    const draft = state.noteDrafts.get(key);
+    const memory = input === el.memorySummary;
+    const save = memory ? el.btnMemorySave : el.btnSaveAuthorNote;
+    const id = input.id + "Latest";
+    const previous = document.getElementById(id);
+    const changed = draft && draft.base !== saved && draft.value !== saved;
+    const text = saved || "저장된 글이 비어 있어요.";
+    if (changed && previous?.dataset.key === key && previous.textContent === text) return;
+    if (previous) previous.parentNode.remove();
+    cancelConfirm(save);
+    if (save && (previous || changed)) save.textContent = changed ? "내 초안 저장" : "저장";
+    if (!changed) return;
+    const box = document.createElement("div");
+    box.className = "field msg-edit-other";
+    const label = document.createElement("strong");
+    label.id = id + "Label";
+    label.textContent = memory ? "새로 저장된 기억" : "새로 저장된 메모";
+    const latest = document.createElement("p");
+    latest.id = id;
+    latest.dataset.key = key;
+    latest.tabIndex = 0;
+    latest.setAttribute("aria-labelledby", label.id);
+    latest.textContent = text;
+    const use = document.createElement("button");
+    use.type = "button";
+    use.className = "btn btn-sm";
+    use.id = input.id + "UseLatest";
+    use.textContent = "내 초안 버리고 이 글 유지";
+    guardDeleteButton(use, () => cancelConfirm(use));
+    use.addEventListener("click", () => {
+      if (!box.isConnected || !confirmTwice(use, "내 초안을 지울까요?")) return;
+      state.noteDrafts.delete(key);
+      showNote(input, key, saved, memory ? updateMemoryCount : updateAuthorNoteCount);
+      input.focus();
+    });
+    box.append(label, latest, use);
+    input.after(box);
+  }
+
+  function finishNoteSave(key, sentDraft, saved) {
+    const draft = state.noteDrafts.get(key);
+    if (!draft) return;
+    if (draft === sentDraft || draft.value === saved) state.noteDrafts.delete(key);
+    else draft.base = saved;
   }
 
   function showNote(input, key, saved, updateCount) {
     if (!input) return;
+    if (state.noteRequests.get(key) !== "save" && state.noteDrafts.get(key)?.value === saved) {
+      state.noteDrafts.delete(key);
+    }
     const next = state.noteDrafts.get(key)?.value ?? saved;
     if (input.value !== next) {
       input.value = next;
       updateCount();
     }
+    showNoteConflict(input, key, saved);
   }
 
   function resetNoteActions() {
     resetAuthorNotePresetConfirm();
     cancelConfirm(el.btnClearAuthorNote);
+    cancelConfirm(el.btnSaveAuthorNote);
   }
 
   function syncNoteRoom(data) {
@@ -4165,6 +4225,7 @@
     if (changed) {
       resetNoteActions();
       resetMemoryClearConfirm();
+      cancelConfirm(el.btnMemorySave);
       if (!state.noteRoom) {
         // 처음 방 이름을 받기 전에 타이핑을 시작한 경우예요.
         for (const scope of ["memory", "session"]) {
@@ -4234,10 +4295,11 @@
 
   async function saveAuthorNote(explicitValue) {
     if (!el.authorNoteInput || noteBlocked()) return false;
+    if (explicitValue === undefined && $("authorNoteInputLatest") && !confirmTwice(el.btnSaveAuthorNote, "내 글로 덮을까요?")) return false;
     const room = state.noteRoom;
     const key = noteKey();
     const draft = state.noteDrafts.get(key);
-    state.noteRequests.add(key);
+    state.noteRequests.set(key, "save");
     resetNoteActions();
     syncAuthorNoteUi({ skipInput: true });
     const sentValue = String(el.authorNoteInput.value || "");
@@ -4253,11 +4315,14 @@
       if (scope === "session" && updated.id && updated.id !== room) throw new Error("대화방이 바뀌었어요.");
       const saved = String(updated.author_note ?? authorNote);
       // 저장을 누르고 더 쓴 문장은 다음 초안으로 남겨요.
-      if (state.noteDrafts.get(key) === draft) state.noteDrafts.delete(key);
+      finishNoteSave(key, draft, saved);
       if (scope === "session") {
         if (room !== state.noteRoom) return true;
         if (state.sessionAuthorNote === before) state.sessionAuthorNote = saved;
-      } else if (state.globalAuthorNote === before) state.globalAuthorNote = saved;
+      } else {
+        state.globalNoteRevision += 1;
+        if (state.globalAuthorNote === before) state.globalAuthorNote = saved;
+      }
       syncAuthorNoteUi();
       showToast(
         explicitValue === ""
@@ -8419,13 +8484,14 @@
 
   async function saveMemory(summaryOverride) {
     if (noteBlocked("memory") || !el.memorySummary) return;
+    if (summaryOverride === undefined && $("memorySummaryLatest") && !confirmTwice(el.btnMemorySave, "내 글로 덮을까요?")) return;
     resetMemoryClearConfirm();
     const room = state.noteRoom;
     const key = noteKey("memory");
     const draft = state.noteDrafts.get(key);
     const before = state.memoryText;
     const summary = String(summaryOverride !== undefined ? summaryOverride : el.memorySummary.value).slice(0, MEMORY_SUMMARY_MAX);
-    state.noteRequests.add(key);
+    state.noteRequests.set(key, "save");
     syncMemoryButtons();
     try {
       const res = await apiFetch("/api/memory/update", {
@@ -8435,9 +8501,9 @@
       if (!res || typeof res !== "object" || res.ok === false) {
         throw new Error((res && res.error) || "장기 기억을 저장하지 못했어요.");
       }
-      if (state.noteDrafts.get(key) === draft) state.noteDrafts.delete(key);
-      if (room !== state.noteRoom) return;
       const next = String(res.memory_summary ?? res.state?.memory_summary ?? summary);
+      finishNoteSave(key, draft, next);
+      if (room !== state.noteRoom) return;
       if (state.memoryText === before || state.memoryText === next) {
         if (res.state && (!res.state.active_session_id || res.state.active_session_id === room)) applyState(res.state);
         if (res.state?.memory_summary === undefined && state.memoryText === before) state.memoryText = next;
@@ -8457,7 +8523,7 @@
     const room = state.noteRoom;
     const key = noteKey("memory");
     resetMemoryClearConfirm();
-    state.noteRequests.add(key);
+    state.noteRequests.set(key, "summarize");
     syncMemoryButtons();
     try {
       const res = await apiFetch("/api/memory/summarize", {
@@ -8535,7 +8601,6 @@
             applyConfig(rollback, {
               forceControls: true,
               syncPersona: true,
-              syncAuthorNote: true,
               syncCustomFont: true,
               syncProfileName: true,
               onlyPatched: true,
@@ -11278,7 +11343,10 @@
       rememberNote("memory", el.memorySummary.value);
       updateMemoryCount();
     });
-    if (el.btnMemorySave) el.btnMemorySave.addEventListener("click", () => saveMemory());
+    if (el.btnMemorySave) {
+      guardDeleteButton(el.btnMemorySave, () => cancelConfirm(el.btnMemorySave));
+      el.btnMemorySave.addEventListener("click", () => saveMemory());
+    }
     if (el.btnMemorySummarize) el.btnMemorySummarize.addEventListener("click", summarizeMemory);
     if (el.btnMemoryClear) {
       guardDeleteButton(el.btnMemoryClear, resetMemoryClearConfirm);
@@ -11721,7 +11789,10 @@
     document.querySelectorAll("[data-note-preset]").forEach((btn) => {
       btn.addEventListener("click", () => applyAuthorNotePreset(btn.dataset.notePreset || ""));
     });
-    if (el.btnSaveAuthorNote) el.btnSaveAuthorNote.addEventListener("click", () => saveAuthorNote());
+    if (el.btnSaveAuthorNote) {
+      guardDeleteButton(el.btnSaveAuthorNote, () => cancelConfirm(el.btnSaveAuthorNote));
+      el.btnSaveAuthorNote.addEventListener("click", () => saveAuthorNote());
+    }
     if (el.btnClearAuthorNote) {
       guardDeleteButton(el.btnClearAuthorNote, () => cancelConfirm(el.btnClearAuthorNote));
       el.btnClearAuthorNote.addEventListener("click", () => {
