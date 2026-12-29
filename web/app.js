@@ -866,6 +866,8 @@
     const timer = window.setTimeout(dismiss, (isErr || isWarn) ? 6000 : 3000);
     item.addEventListener("click", dismiss);
     const follow = state.autoFollow && el.chatList.childElementCount && isNearBottom();
+    const actions = state.activeEditRow?.querySelector(".msg-edit-other:not([hidden]) + .msg-edit-actions");
+    const keepActions = actions && editActionsOffset(actions) === 0;
     syncNoticeSlot();
     el.toastStack.appendChild(item);
     while (el.toastStack.children.length > 4) {
@@ -879,8 +881,10 @@
       if (item !== el.toastStack.lastElementChild) return;
       revealLatestNotice();
       if (follow && state.autoFollow) scrollToBottom(false);
+      if (keepActions) revealEditActions(actions);
     });
     if (follow) scrollToBottom(false);
+    if (keepActions) revealEditActions(actions);
     const active = document.activeElement;
     if (el.toastStack.parentNode === el.sidebar && el.sidebarBody.contains(active)) {
       active.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -9754,6 +9758,19 @@
     if (resume) state.resumeEdit.set(room, id);
   }
 
+  // 편집 중 알림이 늘거나 다른 글이 펼쳐져도 두 단추는 대화 칸 안에 남겨요.
+  function editActionsOffset(actions) {
+    const box = el.chatScroll.getBoundingClientRect();
+    const buttons = actions.getBoundingClientRect();
+    if (buttons.bottom > box.bottom) return Math.ceil(buttons.bottom - box.bottom);
+    if (buttons.top < box.top) return Math.floor(buttons.top - box.top);
+    return 0;
+  }
+
+  function revealEditActions(actions) {
+    if (el.chatScroll.contains(actions)) el.chatScroll.scrollTop += editActionsOffset(actions);
+  }
+
   function startInlineMessageEdit(row, rawId, focus = true) {
     if (!row || (row.classList && row.classList.contains("is-editing"))) return;
     if (state.activeEditRow && state.activeEditRow !== row) {
@@ -9829,6 +9846,7 @@
         saveBtn.classList.remove("btn-primary");
         saveBtn.textContent = "내 글로 덮기";
         cancelBtn.textContent = "다른 글 남기기";
+        revealEditActions(actions);
         return;
       }
       saving = true;
