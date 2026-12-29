@@ -44,6 +44,9 @@ _PEM_RE = re.compile(
 )
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _LINE_SPEAKER_RE = re.compile(r"^\s*([^:\n：]{1,28}?)\s*[:：]\s*(.+?)\s*$")
+# **루나**: · **루나:** · __루나__ : 처럼 이름만 굵게 쓴 줄. 목록 점은 뒤가 띄어 있을 때만 떼어요.
+_LINE_BULLET_RE = re.compile(r"^(?:(?:[-•]\s*|\*\s+)+)")
+_LINE_BOLD_SPEAKER_RE = re.compile(r"^(\*{1,3}|__)\s*([^*_:\n：]{1,28}?)\s*(?:\1\s*[:：]|[:：]\s*\1)\s*(?=\S)")
 _HIST_SPEAKER_TAG_RE = re.compile(r"^\s*(?:\[[^\]]{1,24}\]\s*)+")
 _HIST_LEADING_EMOJI_RE = re.compile(r"^[\s\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D]+")
 
@@ -1288,8 +1291,8 @@ def parse_llm_messages(raw_text: str, default_speaker: str = "동행") -> list[d
 
     line_msgs: list[dict[str, str]] = []
     for raw_line in re.split(r"\r\n|\r|\n", plain):
-        line = raw_line.strip().lstrip("-*•").strip()
-        if not line or _JSON_PUNCT_ONLY_RE.match(line):
+        line = _LINE_BOLD_SPEAKER_RE.sub(r"\2: ", _LINE_BULLET_RE.sub("", raw_line.strip())).strip()
+        if not line.strip("-*•") or _JSON_PUNCT_ONLY_RE.match(line):
             continue
         if _JSON_STRUCT_LINE_RE.match(line) or line.startswith(('{"', "[{")):
             continue

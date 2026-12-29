@@ -2483,8 +2483,9 @@ html[data-chat-style="bubble"] .msg-user .msg-bubble {
   html[data-chat-style="stream"] .msg { padding-inline: 0; }
 }
 
-/* 대기 화면의 안내 단추와 시작 확인 단계가 같은 일을 두 번 묻지 않게 해요. */
-.app:has(.onboarding-wrap:not([hidden])) #btnStudioGuide { display: none; }
+/* 대기 화면의 안내 단추와 시작 확인 단계가 같은 일을 두 번 묻지 않게 해요.
+   .app 에 :has 를 걸면 답이 한 글자 늘 때마다 모든 대사의 모양을 다시 셈해서, 스크립트가 적는 표시를 봐요. */
+.app[data-welcome] #btnStudioGuide { display: none; }
 
 @media (max-width: 560px) {
   .mode-label { display: none; }
@@ -3001,6 +3002,11 @@ html[data-dock-aspect="fill"] .stage-frame {
   padding-top: var(--ds-space-gap);
 }
 
+/* 알림이 뜨거나 화자 줄이 접혀 대화 칸이 넘쳐도 보내기 단추는 늘 보여요. 아주 낮은 창은 내려서 봐요. */
+@media (min-height: 560px) {
+  .layout-theater .chat-area > .composer { position: sticky; bottom: 0; }
+}
+
 @media (max-width: 979px) {
   .sidebar {
     position: absolute;
@@ -3166,15 +3172,15 @@ html[data-dock-aspect="fill"] .stage-frame {
 }
 .scope-route:hover { background: color-mix(in srgb,currentColor 13%,transparent); }
 .scope-route .source-type { display: none; }
-.app:has(input[name="captureMethod"][value="window"]:checked) .scope-route {
+.app[data-capture="window"] .scope-route {
   color: var(--signal-mint);
 }
-.app:has(input[name="captureMethod"][value="screen"]:checked) .scope-route {
+.app[data-capture="screen"] .scope-route {
   color: var(--tw-attn);
 }
-.app:has(input[name="captureMethod"][value="window"]:checked:enabled) [data-scope="window"],
-.app:has(input[name="captureMethod"][value="screen"]:checked:enabled) [data-scope="screen"],
-.app:not(:has(input[name="captureMethod"]:checked:enabled)) [data-scope="pending"] { display: inline; }
+.app[data-capture="window"][data-capture-ready] [data-scope="window"],
+.app[data-capture="screen"][data-capture-ready] [data-scope="screen"],
+.app:not([data-capture-ready]) [data-scope="pending"] { display: inline; }
 @media (min-width: 1200px) {
   .scope-route { display: flex; }
   .topbar-left { gap: clamp(14px,1.5vw,28px); }

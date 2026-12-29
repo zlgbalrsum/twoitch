@@ -133,6 +133,7 @@
   const NOTIFY_DEBOUNCE_MS = 1500;
   const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
   const SELF_AVATAR_KEY = "__user__";
+  const DRAFTS_KEY = "gb_drafts";
   const LS_KEYS = {
     theme: "gb_theme",
     fontSize: "gb_font_size",
@@ -1935,6 +1936,33 @@
       return false;
     }
   }
+
+  // 새로고침해도 쓰던 글과 메모가 남게 해요. 이 탭에만 두고 탭을 닫으면 사라져요.
+  function keepDrafts() {
+    const composer = new Map(state.composerDrafts);
+    const room = state.messagesSessionId;
+    if (room && el.chatInput.value) composer.set(room, el.chatInput.value);
+    try {
+      if (composer.size || state.noteDrafts.size) {
+        window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes: [...state.noteDrafts] }));
+      } else window.sessionStorage.removeItem(DRAFTS_KEY);
+    } catch {
+      // 저장이 막혀 있으면 지금처럼 화면이 열려 있는 동안만 기억해요.
+    }
+  }
+
+  function restoreDrafts() {
+    try {
+      const kept = JSON.parse(window.sessionStorage.getItem(DRAFTS_KEY) || "{}");
+      window.sessionStorage.removeItem(DRAFTS_KEY);
+      state.composerDrafts = new Map(kept.composer || []);
+      state.noteDrafts = new Map(kept.notes || []);
+    } catch {
+      // 읽지 못하면 빈 칸으로 시작해요.
+    }
+  }
+
+  window.addEventListener("pagehide", keepDrafts);
 
   /* ---------- Theater / Dock Mode ---------- */
 
@@ -9242,8 +9270,10 @@
   }
 
   function scrollToBottom(smooth = false) {
+    // 글이 없는 방에서는 시작 안내를 처음부터 보여요.
+    const empty = !el.emptyBanner.hidden && !state.busy;
     el.chatScroll.scrollTo({
-      top: el.chatScroll.scrollHeight,
+      top: empty ? 0 : el.chatScroll.scrollHeight,
       behavior: smooth ? "smooth" : "auto",
     });
     state.autoFollow = true;
@@ -9254,6 +9284,7 @@
 
   function updateEmptyBanner() {
     el.emptyBanner.hidden = el.chatList.children.length > 0;
+    el.app.toggleAttribute("data-welcome", !el.emptyBanner.hidden);
     syncClearButton();
     renderOnboarding();
   }
@@ -10599,6 +10630,11 @@
     const room = opts.sessionId || state.activeSessionId;
     const sameRoom = !state.messagesSessionId || state.messagesSessionId === room;
     if (!sameRoom) beginChatRoom(room);
+    else if (!state.messagesSessionId && state.composerDrafts.has(room)) {
+      const draft = state.composerDrafts.get(room);
+      state.composerDrafts.delete(room);
+      restoreFailedDraft(draft, room);
+    }
     const preserveView = Boolean(opts.preserveView && sameRoom);
     state.messagesSessionId = room;
     if (!preserveView && (state.chatSearchQuery || state.chatSearchOpen)) {
@@ -12423,6 +12459,7 @@
   /* ---------- Bootstrap ---------- */
 
   async function init() {
+    restoreDrafts();
     restoreDisplayPrefs();
     initSidebar();
     syncProviderView();

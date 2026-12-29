@@ -40,11 +40,20 @@
     radios.find((radio) => radio.checked)?.focus({ preventScroll: true });
   });
 
+  // 위쪽 표시가 이 값을 봐요. 저장하는 동안에는 아직 정해지지 않은 거예요.
+  function mark() {
+    const app = document.getElementById("app");
+    const picked = radios.find((radio) => radio.checked);
+    if (app.dataset.capture !== picked?.value) app.dataset.capture = picked?.value || "";
+    app.toggleAttribute("data-capture-ready", Boolean(picked && !picked.disabled));
+  }
+
   function show(method) {
     const picked = method === "window" ? "window" : "screen";
     for (const radio of radios) radio.checked = radio.value === picked;
     hint.textContent = HINTS[picked];
     if (picked === "window") fallback.hidden = true;
+    mark();
   }
 
   // 못 쓰는 PC 면 까닭과 할 일을 알리고 false 를 돌려줘요.
@@ -65,6 +74,7 @@
     picking = true; // 저장하는 동안 다른 설정이 바뀌어도 고른 것이 도로 넘어가지 않게 해요.
     show(method);
     for (const radio of radios) radio.disabled = true;
+    mark();
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 12000);
     try {
