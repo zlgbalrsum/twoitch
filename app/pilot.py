@@ -1060,7 +1060,14 @@ class GamePilot:
             def check_owner(*, repeated: bool = False) -> bool:
                 # 창을 앞으로 가져오거나 커서를 옮기는 사이에도 멈출 수 있어요.
                 # 이미 누른 건 떼고, 더블클릭과 스크롤에서 남은 입력만 건너뛰어요.
-                same_owner = owner() == selected
+                if repeated and can_continue is not None and not can_continue():
+                    return False
+                try:
+                    same_owner = owner() == selected
+                except PilotError:
+                    if repeated and can_continue is not None and not can_continue():
+                        return False
+                    raise
                 if can_continue is not None and not can_continue():
                     if repeated:
                         return False

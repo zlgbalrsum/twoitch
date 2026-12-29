@@ -648,6 +648,7 @@ class WatcherEngine:
         self._pause_held = False  # 일시정지한 채 시작한 대리 플레이 — 끝나면 일시정지로 돌아가요.
         self._watch_epoch = 0  # 감시를 켜고 끄거나 대상 창이 바뀔 때마다 늘어요. 앞서 찍은 화면을 가려내는 데 써요.
         self._start_ticket = 0  # 창 확인이 늦어져도 마지막으로 고른 창과 멈춤이 우선이에요.
+        self._remember_lock = threading.Lock()  # 지난 프로그램 저장끼리만 기다려요.
         self._busy = False
         self._pending = False
         self._status = "idle"
@@ -1853,9 +1854,11 @@ class WatcherEngine:
         image = read(hwnd, width)
         return image if self._selected_window(hwnd, epoch) else None
 
-    def _adopt_pilot_window(self, hwnd: int) -> None:
+    def _adopt_pilot_window(self, hwnd: int, pilot_epoch: int) -> None:
         """감시가 꺼진 채 대리 플레이할 창을 대상 창으로 삼습니다. 채팅 · F8 이 지난 게임을 찍지 않게 해요."""
         with self._lock:
+            if pilot_epoch != self._pilot_epoch:
+                return
             check = self._running or self._target_hwnd == hwnd
             epoch = self._watch_epoch
         if check:
@@ -1869,13 +1872,16 @@ class WatcherEngine:
             title = str(self._capture.get_window_title(hwnd) or "").strip()
         except Exception:
             title = ""
-        self._get_process_name_cached(hwnd, force=True)
+        proc_name = self._read_process_name(hwnd)
         if self._window_owner(hwnd) != owner:
             raise ValueError("고르는 사이에 대상 창이 바뀌었어요. 창을 다시 골라 주세요.")
         with self._lock:
+            if pilot_epoch != self._pilot_epoch:
+                return
             if self._watch_epoch != epoch or self._running:
                 raise ValueError("대상 창이 바뀌었어요. 창을 다시 골라 주세요.")
             self._watch_epoch += 1
+            self._proc_name_cache_hwnd, self._proc_name_cache_val = hwnd, proc_name
             self._forget_screens_locked()
             self._last_sent_sig = None
             self._target_hwnd = hwnd
@@ -1971,7 +1977,9 @@ class WatcherEngine:
             at_limit = self._limit_reached_locked(cfg)
             if at_limit:
                 self._warned_limit = True
-        self._remember_process(proc_name)
+        with self._remember_lock:
+            if ticket == self._start_ticket:
+                self._remember_process(proc_name)
         if at_limit:
             self.emit_notice(self._limit_words(), "warn")
         self.broadcast_state()
@@ -4332,8 +4340,10 @@ class WatcherEngine:
             self.broadcast_state()
             return {"ok": True, "accepted": False, "reason": return_early, "state": self.get_state()}
 
-        self._adopt_pilot_window(h)
+        self._adopt_pilot_window(h, start_epoch)
         with self._lock:
+            if self._pilot_epoch != start_epoch:
+                return {"ok": True, "accepted": False, "reason": "대리 플레이를 멈췄어요.", "state": self.get_state()}
             watch_epoch = self._watch_epoch
         img, sig, preview_jpeg, send_jpeg = self._capture_pilot_frame(h, cfg)
         if img is None:
@@ -4515,7 +4525,7 @@ class WatcherEngine:
             if self._pilot_action_count >= max_actions:
                 raise ValueError("설정한 대리 플레이 최대 행동 횟수에 도달했어요. 횟수를 초기화해 주세요.")
         self._pilot.reset_mouse_anchor()
-        self._adopt_pilot_window(h)
+        self._adopt_pilot_window(h, start_epoch)
         with self._lock:
             if self._pilot_epoch != start_epoch or self._shutdown_event.is_set():
                 return {"ok": True, "state": self.get_state()}
@@ -4700,7 +4710,7 @@ class WatcherEngine:
             err = str(exc)
             blocked_act = {**pend, "speaker": spk, "status": "blocked", "error": err, "ts": ts, "ts_ms": ts_ms}
             with self._lock:
-                if reserved:
+                if reserved and count_epoch == self._pilot_count_epoch:
                     self._pilot_action_count = max(0, self._pilot_action_count - 1)
                 self._pilot_consec_errors += 1
                 self._pilot_last_error = err
@@ -4711,9 +4721,7 @@ class WatcherEngine:
             self.broadcast_state()
             raise
         except Exception:
-            if reserved:
-                with self._lock:
-                    self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            self._cancel_pilot_input(count_epoch, reserved)
             raise
 
         executed = bool(exec_res.get("executed"))
@@ -4752,11 +4760,13 @@ class WatcherEngine:
         if h <= 0:
             raise ValueError("대상 게임 창을 먼저 선택해 주세요.")
         if not previously_selected:
-            self._adopt_pilot_window(h)
+            self._adopt_pilot_window(h, pilot_epoch)
             with self._lock:
                 watch_epoch = self._watch_epoch
         max_actions = int(cfg.get("pilot_max_actions", 30))
         with self._lock:
+            if not self._pilot_input_current(watch_epoch, pilot_epoch):
+                return {"ok": True, "executed": False, "state": self.get_state()}
             if self._pilot_action_count >= max_actions:
                 raise ValueError("설정한 대리 플레이 최대 행동 횟수에 도달했어요. 횟수를 초기화해 주세요.")
             self._pilot_action_count += 1
@@ -4773,7 +4783,8 @@ class WatcherEngine:
                 return {"ok": True, "executed": False, "state": self.get_state()}
             err = str(exc)
             with self._lock:
-                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+                if count_epoch == self._pilot_count_epoch:
+                    self._pilot_action_count = max(0, self._pilot_action_count - 1)
                 self._pilot_consec_errors += 1
                 self._pilot_last_error = err
                 if self._pilot_consec_errors >= _PILOT_MAX_CONSEC_ERRORS:
@@ -4786,8 +4797,7 @@ class WatcherEngine:
             self.broadcast_state()
             raise
         except Exception:
-            with self._lock:
-                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+            self._cancel_pilot_input(count_epoch)
             raise
         executed = bool(exec_res.get("executed", True))
         done = {**exec_res["action"], "speaker": spk, "status": "done" if executed else "wait", "ts": ts, "ts_ms": ts_ms}
@@ -5183,7 +5193,6 @@ class WatcherEngine:
         with self._lock:
             watch_epoch = pseudo_job["watch_epoch"] = self._watch_epoch
             if self._is_pilot_job_stale_locked(pseudo_job, cur_cfg_exec):
-                self._pilot_last_action = {**action, "speaker": speaker, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
                 return
             auto_now = bool(self._pilot_auto_running)
         if auto_now and cur_cfg_exec.get("pilot_pause_on_mouse", False) and self._check_mouse_interrupt(hwnd):
@@ -5199,7 +5208,6 @@ class WatcherEngine:
 
         with self._lock:
             if self._is_pilot_job_stale_locked(pseudo_job, self._store.get_config()):
-                self._pilot_last_action = {**action, "speaker": speaker, "status": "cancelled", "ts": ts, "ts_ms": ts_ms}
                 return
             if self._pilot_action_count >= exec_max_actions:
                 self._pilot_epoch += 1
@@ -5231,7 +5239,10 @@ class WatcherEngine:
             pmsg = default_llm.redact(str(exc), secrets)
             stopped = False
             with self._lock:
-                self._pilot_action_count = max(0, self._pilot_action_count - 1)
+                if count_epoch == self._pilot_count_epoch:
+                    self._pilot_action_count = max(0, self._pilot_action_count - 1)
+                if not self._pilot_input_current(watch_epoch, expected_epoch):
+                    return
                 self._pilot_consec_errors += 1
                 err_cnt = self._pilot_consec_errors
                 self._pilot_last_error = pmsg
@@ -5255,8 +5266,10 @@ class WatcherEngine:
             return
         except Exception as exc:
             with self._lock:
-                self._pilot_action_count = max(0, self._pilot_action_count - 1)
-                self._pilot_consec_errors += 1
+                if count_epoch == self._pilot_count_epoch:
+                    self._pilot_action_count = max(0, self._pilot_action_count - 1)
+                if self._pilot_input_current(watch_epoch, expected_epoch):
+                    self._pilot_consec_errors += 1
             self._write_pilot_log(action, "error", error=str(exc), latency_ms=latency_ms, secrets=secrets)
             raise
 
