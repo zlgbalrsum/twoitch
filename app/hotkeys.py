@@ -36,8 +36,8 @@ _BUSY_KEYS = {
 _register_lock = threading.Lock()  # 비었는지 잠깐 잡아 보는 일(is_free)과 진짜로 잡는 일이 겹치지 않게 해요.
 
 
-def normalize(text: str) -> str:
-    """키 이름을 「Ctrl+Alt+F10」 꼴로 맞춥니다. 빈 글자는 끔이에요. 쓸 수 없는 키면 까닭을 담아 ValueError 를 냅니다."""
+def normalize(text: str, *, saved: bool = False) -> str:
+    """키 이름을 「Ctrl+Alt+F10」 꼴로 맞춰요. 빈 글자는 끔이에요. 옛 설정에서 창 복구와 겹친 키만 꺼요."""
     parts = [p.strip().lower() for p in str(text).split("+")]
     if parts == [""]:
         return ""
@@ -51,6 +51,11 @@ def normalize(text: str) -> str:
     if key == "Pause" and "Ctrl" in held:
         raise ValueError("Pause 는 Ctrl 과 함께 누르면 윈도우가 다른 키로 바꿔요. 다른 키를 골라 주세요.")
     name = "+".join([*held, key])
+    if name == "Ctrl+Alt+0":
+        # 옛 설정을 읽을 때 다른 단축키까지 기본값으로 덮지 않아요.
+        if saved:
+            return ""
+        raise ValueError("Ctrl+Alt+0은 창 고정을 풀고 처음 크기로 돌아가는 키예요. 다른 키를 골라 주세요.")
     if name in ("F12", "Shift+F12"):
         raise ValueError(f"{name} 키는 윈도우가 따로 맡아 둔 키라 고를 수 없어요. 다른 키를 골라 주세요.")
     if name in _BUSY_KEYS:

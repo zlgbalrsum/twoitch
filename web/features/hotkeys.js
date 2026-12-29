@@ -37,7 +37,9 @@
     ),
   );
 
-  const keyOf = (action) => String(keys[action] || "");
+  // 이전 서버에서 받은 설정이 남아 있어도 창 복구 단축키를 가로채지 않아요.
+  const windowReset = "Ctrl+Alt+0";
+  const keyOf = (action) => keys[action] === windowReset ? "" : String(keys[action] || "");
   // 잡았는지는 상태가 적힌 그 키의 이야기예요. 방금 바꾼 키면 다음 상태를 기다려요.
   const isLost = (action) =>
     Boolean(state.hotkeys_wanted && keyOf(action) && state.hotkeys && !state.hotkeys[action] && state.hotkey_names?.[action] === keyOf(action));
@@ -63,6 +65,7 @@
       return [`새 키를 눌러 주세요. Ctrl · Alt · Shift 를 함께 눌러도 돼요. 그만두려면 Esc 예요.${busy}`, false];
     }
     if (problems[action]) return [problems[action], true];
+    if (keys[action] === windowReset) return ["Ctrl+Alt+0은 창 크기를 복구하는 키예요. 다른 키를 골라 주세요.", true];
     if (isLost(action)) return [`${keyOf(action)} 키를 못 잡았어요. 다른 프로그램이 쓰고 있어요. 다른 키를 골라 주세요.`, true];
     if (action === "pause" && !keyOf(action)) return ["꺼 두면 게임 중에는 키로 멈출 수 없어요. 투위치 창의 단추로 멈춰 주세요.", false];
     return ["", false];

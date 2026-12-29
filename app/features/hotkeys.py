@@ -13,7 +13,7 @@ def sanitize(raw: dict[str, Any], cfg: dict[str, Any]) -> None:
     for field in DEFAULTS:
         try:
             if isinstance(raw.get(field), str):
-                cfg[field] = normalize(raw[field])
+                cfg[field] = normalize(raw[field], saved=True)
         except ValueError:
             pass  # 못 쓰는 키면 기본값을 그대로 둬요.
     if cfg["hotkey_capture"] == cfg["hotkey_pause"]:
