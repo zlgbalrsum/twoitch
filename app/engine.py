@@ -700,6 +700,8 @@ class WatcherEngine:
         self._selected_entries: list[str] = []
         self._messages: list[dict[str, Any]] = []
         self._next_msg_id = 1
+        # 응답만 끊겨 같은 전송을 다시 누를 때 써요. 글이나 그림은 여기에 두지 않아요.
+        self._saved_sends: dict[tuple[str, str], None] = {}
 
         self._sessions = SessionStore(self._store.path.parent)
         self._active_session_id: str = ""
@@ -3361,6 +3363,9 @@ class WatcherEngine:
         finish_pipeline = False
         with self._lock:
             self._check_chat_room_locked(expected_sid)
+            receipt = (self._active_session_id, send_id)
+            if send_id and receipt in self._saved_sends:
+                return {"ok": True, "accepted": False, "already_saved": True}
             start_room = (self._active_session_id, self._session_epoch, self._gen_cancel_epoch)
             if voice_changed():
                 return dropped
@@ -3426,6 +3431,9 @@ class WatcherEngine:
         with self._lock:
             if start_room != (self._active_session_id, self._session_epoch, self._gen_cancel_epoch):
                 return {"ok": False, "accepted": False, "error": "대화가 바뀌어서 입력한 글과 화면을 보내지 않았어요."}
+            # 화면을 받는 동안 먼저 저장된 요청도 한 번만 처리해요.
+            if send_id and receipt in self._saved_sends:
+                return {"ok": True, "accepted": False, "already_saved": True}
             if voice_changed():
                 return dropped
             if voice_from is not None and self._pilot_active_locked():
@@ -3443,6 +3451,10 @@ class WatcherEngine:
                 trigger="user",
             )
             self._save_or_undo_locked(lambda: self._drop_message_locked(user_msg), "보내지 않았어요")
+            if send_id:
+                self._saved_sends[receipt] = None
+                if len(self._saved_sends) > _MAX_STORED_MESSAGES:
+                    self._saved_sends.pop(next(iter(self._saved_sends)))
             # 받아쓰기는 취소되거나 저장에 실패하면 진행 중인 동작과 미리보기를 그대로 둬요.
             if finish_pipeline and self._pilot_epoch == start_pilot_epoch and not self._pilot_active_locked():
                 self._pilot_epoch += 1

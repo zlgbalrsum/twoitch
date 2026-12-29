@@ -805,7 +805,7 @@
     cardSelectTimer: null,
     sendingChat: false,
     pendingSend: null,
-    failedSend: null,
+    failedSends: new Map(),
     loadingCard: false,
     modelsByProvider: {
       openai_compat: { loaded: false, loading: false, items: [], source: "", warning: "", keyMode: "", requestSeq: 0 },
@@ -10701,14 +10701,43 @@
     autoResizeInput();
   }
 
+  function roomDraft(room) {
+    return room && room !== chatRoomId() ? state.composerDrafts.get(room) || "" : el.chatInput.value;
+  }
+
+  function noteDelivered(msg) {
+    if (msg?.role !== "user" || !msg._send_id) return;
+    const pending = state.pendingSend;
+    if (pending && msg._send_id === pending.id && (!msg._chat_room || msg._chat_room === pending.room)) {
+      pending.seen = true;
+      pending.savedText = msg.text;
+      pending.wake?.();
+      return;
+    }
+    // 복원한 다음에 도착 알림이 와도 그사이 손으로 바꾼 글은 건드리지 않아요.
+    const room = msg._chat_room || chatRoomId();
+    const failed = state.failedSends.get(room);
+    if (!failed || msg._send_id !== failed.id || roomDraft(room) !== failed.restored) return;
+    state.failedSends.delete(room);
+    if (room && room !== chatRoomId()) state.composerDrafts.set(room, failed.tail);
+    else {
+      el.chatInput.value = failed.tail;
+      autoResizeInput();
+    }
+  }
+
   async function dispatchChatText(text, restoreOnError) {
     if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
     const room = chatRoomId();
     // 끊긴 직후 되살린 글을 두 번째 누름이 곧바로 다시 보내지 않게 해요.
-    const failed = state.failedSend;
-    if (failed && failed.room === room && failed.text === text && performance.now() < failed.until) return;
-    state.failedSend = null;
-    const id = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+    const failed = state.failedSends.get(room);
+    const retry = failed && (failed.text === text ||
+      (failed.restored === restoreOnError && text === restoreOnError.trim() && failed.raw));
+    if (retry && performance.now() < failed.until) return;
+    state.failedSends.delete(room);
+    const sameRequest = retry && failed.uncertain;
+    const id = sameRequest ? failed.id : (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"));
+    const tail = sameRequest && text !== failed.text ? failed.tail : "";
     const pending = { id, room, seen: false, wake: null };
     state.pendingSend = pending;
     const way = state.flexOnce;
@@ -10735,6 +10764,10 @@
         rejected = true;
         throw new Error(res.error || "메시지를 전송하지 못했습니다.");
       }
+      if (res.already_saved) {
+        if (tail) restoreFailedDraft(tail, room);
+        showToast(tail ? "앞 글은 이미 도착해서 새 글만 입력칸에 남겼어요." : "이미 도착한 글이라 다시 보내지 않았어요.", "info");
+      }
       if (state.flexOnce === way) state.flexOnce = null;
       renderSpeed();
     } catch (err) {
@@ -10747,13 +10780,20 @@
         });
       }
       if (pending.seen) {
+        if (tail && pending.savedText !== text) restoreFailedDraft(tail, room);
         if (state.flexOnce === way) state.flexOnce = null;
         renderSpeed();
         showToast("글은 대화에 도착했어요. 답을 받는 중인지 확인해 주세요.", "info");
         return;
       }
-      state.failedSend = { room, text, until: performance.now() + SEND_REPEAT_MS };
+      const nextDraft = roomDraft(room);
       if (restoreOnError) restoreFailedDraft(restoreOnError, room);
+      state.failedSends.set(room, {
+        id, text: sameRequest ? failed.text : text, raw: restoreOnError,
+        restored: roomDraft(room), tail: [tail, nextDraft].filter(Boolean).join("\n"),
+        uncertain: !rejected && (!err.status || err.status >= 500),
+        until: performance.now() + SEND_REPEAT_MS,
+      });
       if (err.status === 409 && room === chatRoomId()) syncState();
       showToast(rejected || err.status ? `전송 실패: ${formatError(err)}`
         : "전송 결과를 확인하지 못했어요. 대화에 글이 있는지 먼저 확인해 주세요.", "err");
@@ -11046,12 +11086,7 @@
     const otherRoom = data => data?._chat_room && chatRoomId() && data._chat_room !== chatRoomId();
     es.addEventListener("message", (ev) => {
       const msg = parseEventData(ev.data);
-      const pending = state.pendingSend;
-      if (pending && msg?.role === "user" && msg._send_id === pending.id &&
-          (!msg._chat_room || msg._chat_room === pending.room)) {
-        pending.seen = true;
-        pending.wake?.();
-      }
+      noteDelivered(msg);
       if (otherRoom(msg)) return;
       const addedKey = appendMessage(msg, true);
       if (addedKey && msg && typeof msg === "object" && String(msg.role || "assistant").toLowerCase() === "assistant") {
