@@ -10787,7 +10787,7 @@
     try {
       const res = await apiFetch("/api/chat/send", {
         method: "POST",
-        body: { text, attach_screen: attach, way: chatWay(), session_id: room, send_id: id },
+        body: { text, attach_screen: attach, way: chatWay(), session_id: room, send_id: id, expected_hwnd: target },
       });
       if (!res) throw new Error("전송 결과를 확인하지 못했어요.");
       if (res && res.ok === false) {
