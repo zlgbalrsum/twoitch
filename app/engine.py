@@ -702,6 +702,7 @@ class WatcherEngine:
         self._next_msg_id = 1
         # 응답만 끊겨 같은 전송을 다시 누를 때 써요. 글이나 그림은 여기에 두지 않아요.
         self._saved_sends: dict[tuple[str, str], None] = {}
+        self._reading_chat_screens: set[tuple[str, str]] = set()
 
         self._sessions = SessionStore(self._store.path.parent)
         self._active_session_id: str = ""
@@ -3345,6 +3346,32 @@ class WatcherEngine:
         self, text: str, attach_screen: bool = True, way: str = "", *, voice_from: tuple[str, int] | None = None,
         expected_sid: str | None = None, send_id: str = "",
     ) -> dict[str, Any]:
+        # 첫 화면을 읽는 동안 같은 전송 번호로 다른 창을 다시 찍지 않아요.
+        if not send_id:
+            return self._send_chat(text, attach_screen, way, voice_from, expected_sid, send_id)
+        with self._lock:
+            self._check_chat_room_locked(expected_sid)
+            room = self._active_session_id
+            receipt = (room, send_id)
+            if receipt in self._saved_sends:
+                return {"ok": True, "accepted": False, "already_saved": True}
+            if receipt in self._reading_chat_screens:
+                return {"ok": False, "accepted": False, "pending": True, "error": "앞서 보낸 글을 확인하고 있어요."}
+            if attach_screen:
+                self._reading_chat_screens.add(receipt)
+                origin = (self._watch_epoch, self._pilot_epoch)
+        if not attach_screen:
+            return self._send_chat(text, False, way, voice_from, room, send_id)
+        try:
+            return self._send_chat(text, attach_screen, way, voice_from, room, send_id, origin)
+        finally:
+            with self._lock:
+                self._reading_chat_screens.discard(receipt)
+
+    def _send_chat(
+        self, text: str, attach_screen: bool, way: str, voice_from: tuple[str, int] | None,
+        expected_sid: str | None, send_id: str, origin: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
         def voice_changed() -> bool:
             return voice_from is not None and (
                 self._shutdown_event.is_set() or voice_from != (self._active_session_id, self._store.ptt_turn)
@@ -3370,6 +3397,8 @@ class WatcherEngine:
             if voice_changed():
                 return dropped
             if voice_from is not None and self._pilot_active_locked():
+                asked_screen = False
+            if origin is not None and origin != (self._watch_epoch, self._pilot_epoch):
                 asked_screen = False
             if self._limit_reached_locked(cfg):
                 return {"ok": False, "accepted": False, "error": self._limit_words(), "reason": self._limit_words()}

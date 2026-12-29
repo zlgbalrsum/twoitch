@@ -10752,7 +10752,9 @@
     const pending = { id, room, seen: false, wake: null };
     state.pendingSend = pending;
     const way = state.flexOnce;
-    const attach = Boolean(el.chkAttachScreen.checked);
+    // 확인하지 못한 글을 다시 눌러도 다른 게임이나 처음 뺀 화면이 붙으면 안 돼요.
+    const target = state.targetHwnd || 0;
+    const attach = Boolean(el.chkAttachScreen.checked && (!sameRequest || (failed.attach && failed.target === target)));
     state.pilotComposing = false;
     reportPilotTyping(false, true);
 
@@ -10772,7 +10774,8 @@
       });
       if (!res) throw new Error("전송 결과를 확인하지 못했어요.");
       if (res && res.ok === false) {
-        rejected = true;
+        // 첫 요청이 아직 화면을 읽는 중이면 재시도에도 같은 전송 번호를 써요.
+        rejected = !res.pending;
         throw new Error(res.error || "메시지를 전송하지 못했습니다.");
       }
       if (sameRequest) dismissSendNotice(room, id);
@@ -10804,7 +10807,7 @@
       state.failedSends.set(room, {
         id, text: sameRequest ? failed.text : text, raw: restoreOnError,
         restored: roomDraft(room), tail: [tail, nextDraft].filter(Boolean).join("\n"),
-        uncertain,
+        uncertain, target, attach,
         until: performance.now() + SEND_REPEAT_MS,
       });
       if (err.status === 409 && room === chatRoomId()) syncState();
