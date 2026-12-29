@@ -830,15 +830,17 @@
     }
   }
 
-  function showToast(message, level = "info") {
+  function showToast(message, level = "info", receipt = null) {
     if (!message) return;
     const text = String(message);
+    // 문구가 같아도 따로 보낸 글이면 각각 도착했을 때 닫아요.
+    const key = receipt ? JSON.stringify([receipt.room, receipt.id]) : text;
     const now = Date.now();
     for (const [k, ts] of state.recentToasts.entries()) {
       if (now - ts >= 1500) state.recentToasts.delete(k);
     }
-    if (state.recentToasts.has(text)) return;
-    state.recentToasts.set(text, now);
+    if (state.recentToasts.has(key)) return;
+    state.recentToasts.set(key, now);
     const isErr = level === "err" || level === "error";
     const isWarn = level === "warn" || level === "warning";
     const item = document.createElement("div");
@@ -854,8 +856,8 @@
       if (dismissed) return;
       dismissed = true;
       window.clearTimeout(timer);
-      if (state.recentToasts.get(text) === now) {
-        state.recentToasts.delete(text);
+      if (state.recentToasts.get(key) === now) {
+        state.recentToasts.delete(key);
       }
       if (item.parentNode === el.toastStack) {
         el.toastStack.removeChild(item);
@@ -863,6 +865,7 @@
       }
     };
     item._dismiss = dismiss;
+    if (receipt) item._sendReceipt = receipt;
     const timer = window.setTimeout(dismiss, (isErr || isWarn) ? 6000 : 3000);
     item.addEventListener("click", dismiss);
     const follow = state.autoFollow && el.chatList.childElementCount && isNearBottom();
@@ -10705,9 +10708,18 @@
     return room && room !== chatRoomId() ? state.composerDrafts.get(room) || "" : el.chatInput.value;
   }
 
+  function dismissSendNotice(room, id) {
+    for (const item of Array.from(el.toastStack.children)) {
+      const receipt = item._sendReceipt;
+      if (receipt?.id === id && receipt.room === room) item._dismiss();
+    }
+  }
+
   function noteDelivered(msg) {
     if (msg?.role !== "user" || !msg._send_id) return;
     const pending = state.pendingSend;
+    const room = msg._chat_room || (pending?.id === msg._send_id ? pending.room : chatRoomId());
+    dismissSendNotice(room, msg._send_id);
     if (pending && msg._send_id === pending.id && (!msg._chat_room || msg._chat_room === pending.room)) {
       pending.seen = true;
       pending.savedText = msg.text;
@@ -10715,7 +10727,6 @@
       return;
     }
     // 복원한 다음에 도착 알림이 와도 그사이 손으로 바꾼 글은 건드리지 않아요.
-    const room = msg._chat_room || chatRoomId();
     const failed = state.failedSends.get(room);
     if (!failed || msg._send_id !== failed.id || roomDraft(room) !== failed.restored) return;
     state.failedSends.delete(room);
@@ -10764,6 +10775,7 @@
         rejected = true;
         throw new Error(res.error || "메시지를 전송하지 못했습니다.");
       }
+      if (sameRequest) dismissSendNotice(room, id);
       if (res.already_saved) {
         if (tail) restoreFailedDraft(tail, room);
         showToast(tail ? "앞 글은 이미 도착해서 새 글만 입력칸에 남겼어요." : "이미 도착한 글이라 다시 보내지 않았어요.", "info");
@@ -10788,15 +10800,16 @@
       }
       const nextDraft = roomDraft(room);
       if (restoreOnError) restoreFailedDraft(restoreOnError, room);
+      const uncertain = !rejected && (!err.status || err.status >= 500);
       state.failedSends.set(room, {
         id, text: sameRequest ? failed.text : text, raw: restoreOnError,
         restored: roomDraft(room), tail: [tail, nextDraft].filter(Boolean).join("\n"),
-        uncertain: !rejected && (!err.status || err.status >= 500),
+        uncertain,
         until: performance.now() + SEND_REPEAT_MS,
       });
       if (err.status === 409 && room === chatRoomId()) syncState();
       showToast(rejected || err.status ? `전송 실패: ${formatError(err)}`
-        : "전송 결과를 확인하지 못했어요. 대화에 글이 있는지 먼저 확인해 주세요.", "err");
+        : "전송 결과를 확인하지 못했어요. 대화에 글이 있는지 먼저 확인해 주세요.", "err", uncertain ? { room, id } : null);
     } finally {
       state.pendingSend = null;
       state.sendingChat = false;
