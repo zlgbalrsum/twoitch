@@ -1345,8 +1345,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "restored": restored})
 
     def _post_chat_save(self) -> None:
-        self._read_body(MAX_JSON_BYTES)
-        res = self.server.engine.save_log(self.server.logs_dir)
+        res = self.server.engine.save_log(self.server.logs_dir, expected_sid=self._read_json().get("session_id"))
         self._send_json(res)
 
     def _post_chat_delete(self) -> None:
@@ -1388,13 +1387,15 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "removed_ids": list(res.get("removed_ids") or [])})
 
     def _post_chat_cancel(self) -> None:
-        self._read_body(MAX_JSON_BYTES)
-        res = self.server.engine.cancel_current_generation()
+        res = self.server.engine.cancel_current_generation(expected_sid=self._read_json().get("session_id"))
         self._send_json(res)
 
     def _post_speed_now(self) -> None:
         body = self._read_json()
-        res = self.server.engine.answer_now(str(body.get("job") or "chat"), force=_bool_field(body.get("force"), False))
+        res = self.server.engine.answer_now(
+            str(body.get("job") or "chat"), force=_bool_field(body.get("force"), False),
+            expected_sid=body.get("session_id"), wait_id=body.get("wait_id"),
+        )
         self._send_json({"ok": True, **res})
 
     def _post_test_connection(self) -> None:

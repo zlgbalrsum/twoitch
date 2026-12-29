@@ -9365,7 +9365,7 @@
     if (!el.chatList) return;
     // 새 글에는 단추가 감춰져 있어요. 상태가 올 때마다 앞의 수백 줄을 다시 쓸 필요가 없어요.
     let row = el.chatList.lastElementChild;
-    while (row && (row.classList.contains("msg-draft") || row.classList.contains("msg-system"))) {
+    while (row?.classList.contains("msg-draft")) {
       row = row.previousElementSibling;
     }
     const current = row?.querySelector(".btn-msg-regen") || null;
@@ -9869,13 +9869,22 @@
     }
   }
 
-  async function answerNow(job, btn, force = false) {
+  async function answerNow(job, btn) {
+    const room = chatRoomId(), waitId = state.speedWaiting?.[job]?.wait_id;
+    if (!waitId || btn.disabled) return;
+    const request = (force) => apiFetch("/api/speed/now", {
+      method: "POST", body: { job, force, session_id: room, wait_id: waitId },
+    });
     btn.disabled = true;
     try {
-      const res = await apiFetch("/api/speed/now", { method: "POST", body: { job, force } });
+      let res = await request(false);
       if (res.confirm) {
-        if (window.confirm(res.confirm)) await answerNow(job, btn, true);
-      } else if (!res.accepted && res.reason) {
+        // 확인창이 늦게 열려도 다음 답의 요금을 바꾸지는 않아요.
+        if (chatRoomId() !== room || state.speedWaiting?.[job]?.wait_id !== waitId) return;
+        if (!window.confirm(res.confirm)) return;
+        res = await request(true);
+      }
+      if (!res.accepted && res.reason) {
         showToast(res.reason, "info");
       }
     } catch (err) {
@@ -9893,7 +9902,9 @@
       el.btnCancelGen.textContent = "취소 중...";
     }
     try {
-      const res = await apiFetch("/api/chat/cancel", { method: "POST", body: {} });
+      const room = chatRoomId();
+      const res = await apiFetch("/api/chat/cancel", { method: "POST", body: { session_id: room } });
+      if (room !== chatRoomId()) return false;
       clearMessageDrafts();
       if (res && res.state && res.state.busy === false) applyState(res.state);
       return Boolean(res && res.ok !== false);
@@ -10289,13 +10300,15 @@
       el.chatList.appendChild(d);
     }
     while (el.chatList.children.length > CHAT_DOM_MAX) {
-      const removed = el.chatList.firstChild;
+      const first = el.chatList.firstElementChild;
+      const removed = first === state.activeEditRow ? first.nextElementSibling : first;
       if (!removed) break;
+      const next = removed.nextElementSibling;
       if (removed.dataset && removed.dataset.msgKey) {
         state.seenMsgIds.delete(removed.dataset.msgKey);
       }
       el.chatList.removeChild(removed);
-      ungroupMessageRowIfNeeded(el.chatList.firstElementChild, null);
+      ungroupMessageRowIfNeeded(next, null);
     }
     recordLastRenderedMsg(msg);
     if (el.chatList.children.length === 1) renderSpeakerBar();
@@ -10349,6 +10362,7 @@
       changes.set(id, null);
       return;
     }
+    if (kind === "edit" && changes.get(id) === null) return;
     const change = changes.get(id) || {};
     if (kind === "add") change.add = data;
     else change.edit = { ...change.edit, ...data };
@@ -10415,7 +10429,8 @@
     const rawItems = Array.isArray(list) ? list : [];
     const items = rawItems.length > CHAT_DOM_MAX ? rawItems.slice(-CHAT_DOM_MAX) : rawItems;
     const editing = sameRoom && state.activeEditRow;
-    const editor = editing && items.some(msg => String(msg?.id) === editing.dataset.msgKey) ? editing : null;
+    const editor = editing && editing.parentNode === el.chatList &&
+      items.some(msg => String(msg?.id) === editing.dataset.msgKey) ? editing : null;
     const drafts = sameRoom ? Array.from(el.chatList.querySelectorAll(".msg-draft")) : [];
     clearMessageList({ rebuilding: true, editor });
     const frag = document.createDocumentFragment();
@@ -10471,13 +10486,14 @@
       if (state.messagesLoad !== load) return;
       if (!Array.isArray(data?.messages)) throw new Error("대화 목록을 받지 못했어요.");
       if (data.session_id && state.activeSessionId && data.session_id !== state.activeSessionId) {
-        syncState();
+        await syncState();
+        if (state.messagesLoad === load && !opts.retried) return loadMessages({ ...opts, retried: true });
         return;
       }
       const list = mergeLiveMessages(data.messages, load.changes);
       renderMessagesBulk(list, { ...opts, sessionId: data.session_id });
     } catch (err) {
-      if (state.messagesLoad !== load) return;
+      if (state.messagesLoad !== load && err?.name === "AbortError") return;
       showToast(`대화 불러오기 실패: ${formatError(err)}`, "err");
     } finally {
       if (state.messagesLoad === load) state.messagesLoad = null;
@@ -10608,7 +10624,7 @@
 
   async function saveChatLog() {
     try {
-      const res = await apiFetch("/api/chat/save", { method: "POST" });
+      const res = await apiFetch("/api/chat/save", { method: "POST", body: { session_id: chatRoomId() } });
       if (res && res.ok === false) {
         showToast(`로그 저장 실패: ${res.error || "저장하지 못했습니다."}`, "err");
         return;

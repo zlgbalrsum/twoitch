@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.parse
+from uuid import uuid4
 
 import requests
 
@@ -137,6 +138,7 @@ class Waiting:
         self.over = str(cfg.get("speed_over") or DEFAULTS["speed_over"])
         self.started = time.monotonic()
         self.started_ms = int(time.time() * 1000)
+        self.wait_id = uuid4().hex
         self.tries = 0
         self.sent = False  # 보내 놓고 답을 기다리는 중
         self.opened = False  # 답이 오기 시작함
@@ -156,6 +158,7 @@ class Waiting:
         return {
             "name": _SPEED["labels"]["flex"]["name"],
             "since_ms": self.started_ms,
+            "wait_id": self.wait_id,
             "refused": max(0, self.tries - (1 if self.sent else 0)),
             "resting": not self.sent,
             "late": self.late,

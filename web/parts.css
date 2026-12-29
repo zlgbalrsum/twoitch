@@ -1637,8 +1637,8 @@ html[data-chat-style="bubble"] .msg-body > :not(.msg-head) {
 }
 
 ::highlight(tw-search) {
-  color: var(--on-accent);
-  background-color: var(--accent);
+  color: var(--tw-desk);
+  background-color: var(--tw-pair);
 }
 
 .msg-draft .msg-bubble {

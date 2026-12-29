@@ -2296,25 +2296,33 @@ class WatcherEngine:
             data = self._sessions.read_cleared(name)
             old = [dict(m) for m in data.get("messages") or [] if isinstance(m, dict)]
             merged = [*old, *self._messages]
-            if len({m.get("id") for m in merged}) != len(merged):
-                for i, m in enumerate(merged, 1):
-                    m["id"] = i
             ids = [m["id"] for m in merged if isinstance(m.get("id"), int)]
-            self._next_msg_id = max([self._next_msg_id - 1, *ids]) + 1
+            next_id = max([self._next_msg_id - 1, *ids]) + 1
+            # 앱을 다시 켠 뒤 쓴 글과 번호가 같으면 복구하는 쪽만 바꿔요.
+            # 지금 편집·재생 중인 번호를 바꾸면 저장할 때 다른 글을 가리켜요.
+            occupied = {str(m.get("id")) for m in self._messages}
+            for message in old:
+                if str(message.get("id")) in occupied:
+                    while str(next_id) in occupied:
+                        next_id += 1
+                    message["id"] = next_id
+                    next_id += 1
+                occupied.add(str(message.get("id")))
             # 요약을 어디까지 했는지는 방에 담겨 있던 부분을 기준으로 세요.
             cut = data.get("archived_count")
             if not isinstance(cut, int):  # 3.7.3 까지 비운 것에는 경계가 없어요.
                 cut = max(0, len(old) - _MAX_STORED_MESSAGES)
             archived_ua = sum(1 for m in old[:cut] if m.get("role") in ("user", "assistant"))
-            before = (self._messages, self._summarized_count)
+            before = (self._messages, self._summarized_count, self._memory_summarize_epoch)
             self._messages = merged
             self._summarized_count = archived_ua + max(0, int(data.get("summarized_count") or 0))
             self._memory_summarize_epoch += 1
             try:
                 self._save_active_session_locked()  # 되살린 것을 방 파일에 모두 적은 뒤에만 휴지 원본을 지워요.
             except Exception:
-                self._messages, self._summarized_count = before
+                self._messages, self._summarized_count, self._memory_summarize_epoch = before
                 raise
+            self._next_msg_id = next_id
             # 여기서부터는 되돌린 것이에요. 뒤 정리가 실패해도 다시 눌러 두 번 합치지 않게 표시부터 지워요.
             self._clear_undo = ""
             self._trim_messages_locked()
@@ -2656,12 +2664,13 @@ class WatcherEngine:
             self._broadcast("messages_reload", {}, origin=job.get("session_id"))
         return restore
 
-    def cancel_current_generation(self) -> dict[str, Any]:
+    def cancel_current_generation(self, *, expected_sid: str | None = None) -> dict[str, Any]:
         """진행 중이거나 대기 중인 AI 응답 생성을 안전하게 취소합니다."""
         cfg = self._store.get_config()
         had_work = False
         cleared_deferred: dict[str, Any] | None = None
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             had_queue = False
             dropped_jobs: list[dict[str, Any]] = []
             while True:
@@ -3158,12 +3167,13 @@ class WatcherEngine:
                 self._memory_summarizing = False
             self.broadcast_state()
 
-    def save_log(self, logs_dir: Path) -> dict[str, Any]:
-        logs_dir.mkdir(parents=True, exist_ok=True)
+    def save_log(self, logs_dir: Path, *, expected_sid: str | None = None) -> dict[str, Any]:
         with self._lock:
-            msgs = [*self._sessions.load_archived(self._active_session_id), *self._messages_with_old_answer_locked()]
+            self._check_chat_room_locked(expected_sid)
+            msgs = [*self._sessions.load_archived(self._active_session_id), *(dict(m) for m in self._messages_with_old_answer_locked())]
             title = self._target_title or "미지정"
             card_name = str(self._card.get("name")) if self._card else "기본 동행"
+        logs_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         fname = f"chat-{stamp}.md"
         target = logs_dir / fname
@@ -3978,12 +3988,17 @@ class WatcherEngine:
                 if self._speed_waiting.get(job_kind) is waiting:
                     del self._speed_waiting[job_kind]
 
-    def answer_now(self, job_kind: str, force: bool = False) -> dict[str, Any]:
+    def answer_now(
+        self, job_kind: str, force: bool = False, *, expected_sid: str | None = None, wait_id: str | None = None,
+    ) -> dict[str, Any]:
         """반값 길로 기다리던 답을 보통 값으로 바로 받습니다. 여러 번 눌러도 한 번만 나가요."""
         with self._lock:
+            self._check_chat_room_locked(expected_sid)
             waiting = self._speed_waiting.get(job_kind)
         if waiting is None:
             return {"accepted": False, "reason": "기다리는 답이 없어요."}
+        if wait_id is not None and wait_id != waiting.wait_id:
+            return {"accepted": False, "reason": "기다리던 답이 바뀌어서 속도를 그대로 뒀어요."}
         return waiting.press_now(force=force)
 
     def _hurry_answer_ahead(self) -> None:
