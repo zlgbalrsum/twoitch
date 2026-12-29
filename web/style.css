@@ -2778,7 +2778,7 @@ html[data-chat-style="bubble"] .msg-user .msg-bubble {
   flex-direction: column;
   min-height: 98px;
   /* 조작줄과 채팅 칸을 남겨 두고, 긴 입력이나 알림이 열리면 대화 영역 안에서 내려 봐요. */
-  max-height: min(82%, max(98px, calc(100% - var(--composer-stack-h) - 148px)));
+  max-height: min(82%, max(98px, calc(100% - var(--composer-stack-h) - max(148px, var(--speaker-bar-h, 0px) + 78px))));
   overflow: hidden;
   background: var(--deep);
 }

@@ -1757,7 +1757,8 @@
     const root = document.documentElement;
     const resizeChat = root.dataset.chatStyle !== state.chatStyle || root.dataset.fontSize !== state.fontSize ||
       root.dataset.density !== state.chatDensity || root.dataset.fontFamily !== state.fontFamily ||
-      root.dataset.lineHeight !== state.lineHeight || root.dataset.tracking !== state.letterSpacing;
+      root.dataset.lineHeight !== state.lineHeight || root.dataset.tracking !== state.letterSpacing ||
+      root.dataset.layout !== state.layoutMode;
     const restoreReading = resizeChat && rememberReadingPosition();
     root.dataset.theme = state.theme;
     root.dataset.fontSize = state.fontSize;
@@ -1947,9 +1948,11 @@
     }
     // 방을 알기 전에 쓴 메모는 다음에 다른 방으로 들어갈 수 있어 남기지 않아요.
     const notes = [...state.noteDrafts].filter(([key]) => !key.endsWith(":"));
+    // 도착했는지 모르는 글은 전송 번호도 남겨야 새로고침한 뒤 한 번 더 보내지 않아요.
+    const sends = [...state.failedSends].filter(([room, failed]) => failed.uncertain && composer.has(room));
     try {
       if (composer.size || notes.length) {
-        window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes }));
+        window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes, sends }));
       } else window.sessionStorage.removeItem(DRAFTS_KEY);
     } catch {
       // 저장이 막혀 있으면 지금처럼 화면이 열려 있는 동안만 기억해요.
@@ -1962,6 +1965,7 @@
       window.sessionStorage.removeItem(DRAFTS_KEY);
       state.composerDrafts = new Map(kept.composer || []);
       state.noteDrafts = new Map(kept.notes || []);
+      state.failedSends = new Map((kept.sends || []).map(([room, failed]) => [room, { ...failed, until: 0, reloaded: true }]));
     } catch {
       // 읽지 못하면 빈 칸으로 시작해요.
     }
@@ -2472,6 +2476,9 @@
     }
     const px = Math.max(64, Math.ceil(h));
     document.documentElement.style.setProperty("--composer-stack-h", `${px}px`);
+    // 좁은 폭에서는 화자 줄이 두 줄이라, 극장 화면이 그만큼 더 비켜야 마지막 글이 안 덮여요.
+    const bar = el.speakerBar?.getBoundingClientRect?.().height || 0;
+    document.documentElement.style.setProperty("--speaker-bar-h", `${Math.ceil(bar)}px`);
   }
 
   function initComposerStackObserver() {
@@ -2483,6 +2490,7 @@
     });
     if (el.composerForm) state.composerStackObserver.observe(el.composerForm);
     if (el.pilotConfirmBanner) state.composerStackObserver.observe(el.pilotConfirmBanner);
+    if (el.speakerBar) state.composerStackObserver.observe(el.speakerBar);
   }
 
   function syncTopStatusPill() {
@@ -10654,6 +10662,7 @@
     const preserveView = Boolean(opts.preserveView && sameRoom);
     const opening = !state.messagesSessionId;
     state.messagesSessionId = room;
+    settleReloadedSend(room, Array.isArray(list) ? list : []);
     if (opening && state.composerDrafts.has(room)) {
       const draft = state.composerDrafts.get(room);
       state.composerDrafts.delete(room);
@@ -10812,6 +10821,32 @@
     }
   }
 
+  // 새로고침하기 전에 결과를 못 본 글이 목록에 있으면 되살린 글에서 빼요.
+  // 투위치를 다시 켜면 서버가 전송 번호를 잊어서, 보낸 뒤에 생긴 같은 글인지로 확인해요.
+  function settleReloadedSend(room, list) {
+    const failed = state.failedSends.get(room);
+    if (!failed?.reloaded) return;
+    failed.reloaded = false;
+    if (failed.after == null) return; // 목록을 받기 전에 보냈으면 전송 번호로만 확인해요.
+    const before = failed.after ? list.findIndex(msg => String(msg?.id) === failed.after) : -1;
+    if (failed.after && before < 0) return;
+    if (!list.slice(before + 1).some(msg => msg?.role === "user" && msg.text === failed.text)) return;
+    let settled = false;
+    if (state.composerDrafts.get(room) === failed.restored) {
+      if (failed.tail) state.composerDrafts.set(room, failed.tail);
+      else state.composerDrafts.delete(room);
+      settled = true;
+    }
+    if (room === chatRoomId() && el.chatInput.value === failed.restored) {
+      el.chatInput.value = failed.tail;
+      autoResizeInput();
+      settled = true;
+    }
+    if (!settled) return; // 그사이 손으로 바꾼 글은 건드리지 않아요.
+    state.failedSends.delete(room);
+    showToast("앞서 보낸 글은 이미 도착해서 입력칸에서 뺐어요.", "info");
+  }
+
   async function dispatchChatText(text, restoreOnError) {
     if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
     const room = chatRoomId();
@@ -10825,6 +10860,9 @@
     const id = sameRequest ? failed.id : (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"));
     const tail = sameRequest && text !== failed.text ? failed.tail : "";
     const pending = { id, room, seen: false, wake: null };
+    // 이 글보다 먼저 있던 마지막 글이에요. 새로고침한 뒤 그다음에 도착한 글만 견줘요.
+    const after = sameRequest ? failed.after : !state.messagesSessionId || state.roomNeedsList ? null
+      : Array.from(el.chatList.querySelectorAll('.msg[data-msg-key]:not([data-msg-key^="local_"])')).at(-1)?.dataset.msgKey || "";
     state.pendingSend = pending;
     const way = state.flexOnce;
     // 확인하지 못한 글을 다시 눌러도 다른 게임이나 처음 뺀 화면이 붙으면 안 돼요.
@@ -10882,7 +10920,7 @@
       state.failedSends.set(room, {
         id, text: sameRequest ? failed.text : text, raw: restoreOnError,
         restored: roomDraft(room), tail: [tail, nextDraft].filter(Boolean).join("\n"),
-        uncertain, target, attach,
+        uncertain, target, attach, after,
         until: performance.now() + SEND_REPEAT_MS,
       });
       if (err.status === 409 && room === chatRoomId()) syncState();
