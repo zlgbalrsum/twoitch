@@ -623,6 +623,10 @@ _MAX_CONSEC_FAILURES = 3
 _LIMIT_MESSAGE = "설정한 최대 호출 횟수에 도달했어요. 「횟수 초기화」를 누르면 계속할 수 있어요."
 
 
+class _ChatEvents(queue.Queue[tuple[str | None, dict[str, Any]]]):
+    """브라우저로 보낼 때만 글과 작성 중인 답에 방 번호를 붙여요."""
+
+
 class WatcherEngine:
     """폴링 스레드 + LLM 워커 스레드 + SSE 구독자 관리."""
 
@@ -1282,9 +1286,9 @@ class WatcherEngine:
         self._sessions_cache_stat = cur_stat
         return items
 
-    def subscribe(self, viewer: bool = True) -> queue.Queue[tuple[str | None, dict[str, Any]]]:
+    def subscribe(self, viewer: bool = True, *, with_room: bool = False) -> queue.Queue[tuple[str | None, dict[str, Any]]]:
         """viewer=False 는 듣기만 해요. 앱 창이 닫히면 그것이 붙어 있어도 보기를 멈춰요."""
-        q: queue.Queue[tuple[str | None, dict[str, Any]]] = queue.Queue(maxsize=64)
+        q: queue.Queue[tuple[str | None, dict[str, Any]]] = _ChatEvents(maxsize=64) if with_room else queue.Queue(maxsize=64)
         with self._sub_lock:
             if not viewer:
                 self._listeners.append(q)
@@ -1323,7 +1327,10 @@ class WatcherEngine:
             self._refresh_status_locked(self._store.get_config(), override=("idle", "창이 닫혀 보기를 멈췄어요"))
 
     def _broadcast(self, event: str, data: dict[str, Any], *, origin: str | None = None) -> None:
-        tagged = event in ("message", "message_updated", "message_deleted", "messages_reload", "messages_cleared")
+        tagged = event in (
+            "message", "message_updated", "message_deleted", "messages_reload", "messages_cleared",
+            "message_delta", "message_draft_clear",
+        )
         if tagged:
             with self._lock:
                 if origin is None:
@@ -1336,8 +1343,11 @@ class WatcherEngine:
         # 자막과 일반 화면 모두 방이 바뀌기 전 쌓인 대사를 구별해야 해요.
         for q in subs:
             with q.mutex:
-                key = "_overlay_room" if q in listeners else "_chat_room"
-                packet = {**data, key: origin} if tagged else data
+                packet = data
+                if tagged and q in listeners:
+                    packet = {**data, "_overlay_room": origin}
+                elif tagged and isinstance(q, _ChatEvents):
+                    packet = {**data, "_chat_room": origin}
                 self._push_event_locked(q, event, packet)
                 q.not_empty.notify()
 
@@ -2679,6 +2689,7 @@ class WatcherEngine:
         cleared_deferred: dict[str, Any] | None = None
         with self._lock:
             self._check_chat_room_locked(expected_sid)
+            room = self._active_session_id
             had_queue = False
             dropped_jobs: list[dict[str, Any]] = []
             while True:
@@ -2713,7 +2724,7 @@ class WatcherEngine:
             self._finish_regenerated(dropped)
         if had_work:
             self._job_idle_event.wait(0.25)
-            self._broadcast("message_draft_clear", {})
+            self._broadcast("message_draft_clear", {}, origin=room)
             self.emit_notice("응답 생성을 취소했어요.", "info")
             self.broadcast_state()
         return {"ok": True, "cancelled": had_work, "state": self.get_state()}
@@ -2975,6 +2986,9 @@ class WatcherEngine:
         return cleaned
 
     def trigger_summarize(self, manual: bool = True, *, expected_sid: str | None = None) -> dict[str, Any]:
+        if expected_sid is not None:
+            with self._lock:
+                self._check_chat_room_locked(expected_sid)
         cfg = self._store.get_config()
         if not self._store.has_credentials(cfg["provider"]):
             msg = self._no_key_words(cfg)
@@ -6001,7 +6015,7 @@ class WatcherEngine:
             if delta_emitted and not delta_cleared and draft_turn_id:
                 delta_cleared = True
                 try:
-                    self._broadcast("message_draft_clear", {"turn_id": draft_turn_id})
+                    self._broadcast("message_draft_clear", {"turn_id": draft_turn_id}, origin=job.get("session_id"))
                 except Exception:
                     pass
 
@@ -6273,6 +6287,7 @@ class WatcherEngine:
                         self._broadcast(
                             "message_delta",
                             {"turn_id": dtid, "msg_idx": int(draft_idx), "speaker": spk_clean, "text": txt_clean},
+                            origin=start_sid,
                         )
 
             def _should_cancel_stream() -> bool:

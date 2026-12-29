@@ -1128,7 +1128,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
-        q = self.server.engine.subscribe()
+        q = self.server.engine.subscribe(with_room=True)
         next_ping = time.monotonic() + SSE_PING_INTERVAL
         try:
             # 붙을 때 한 번만 통째로 주고, 뒤로는 이 화면에 마지막으로 보낸 판 뒤에 바뀐 덩이만 보내요.

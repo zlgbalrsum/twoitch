@@ -660,6 +660,9 @@
     messagesLoad: null,
     messagesSessionId: "",
     composerDrafts: new Map(),
+    editDrafts: new Map(),
+    resumeEdit: new Map(),
+    roomNeedsList: false,
     clearEpoch: 0,
     lastRegenButton: null,
     chatSearchFocus: null,
@@ -8137,6 +8140,7 @@
       syncNoteRoom({});
       syncState();
     }
+    if (!busy && state.roomNeedsList && !state.messagesLoad) loadMessages();
   }
 
   function findActiveSession() {
@@ -8257,7 +8261,6 @@
     clearMessageDrafts();
     resetSessionDeleteConfirm();
     closeSessionRename();
-    const prevId = state.activeSessionId;
     setSessionBusy(true);
     try {
       const res = await apiFetch("/api/sessions/switch", {
@@ -8281,7 +8284,7 @@
       const label = (cur && (cur.title || cur.game_title)) || id;
       showToast(`대화방을 바꿨어요: ${label}`, "ok");
     } catch (err) {
-      state.activeSessionId = prevId;
+      // 기다리는 동안 다른 창이 바꾼 방을 실패한 요청으로 되돌리지 않아요.
       renderSessions();
       showToast(`대화방 전환 실패: ${formatError(err)}`, "err");
     } finally {
@@ -9735,9 +9738,21 @@
     if (inside) row.querySelector(".btn-msg-edit")?.focus?.();
   }
 
-  function startInlineMessageEdit(row, rawId) {
+  function keepInlineDraft(room, resume = false) {
+    const row = state.activeEditRow;
+    const input = row?.querySelector(".msg-edit-input");
+    if (!input || !room || input.value === input.defaultValue) return;
+    const id = row.dataset.msgKey;
+    state.editDrafts.set(JSON.stringify([room, id]), {
+      original: input.defaultValue, value: input.value, start: input.selectionStart, end: input.selectionEnd,
+    });
+    if (resume) state.resumeEdit.set(room, id);
+  }
+
+  function startInlineMessageEdit(row, rawId, focus = true) {
     if (!row || (row.classList && row.classList.contains("is-editing"))) return;
     if (state.activeEditRow && state.activeEditRow !== row) {
+      keepInlineDraft(chatRoomId());
       cancelInlineMessageEdit(state.activeEditRow);
     }
     const body = typeof row.querySelector === "function" ? row.querySelector(".msg-body") : null;
@@ -9757,9 +9772,17 @@
     ta.className = "control textarea msg-edit-input";
     ta.maxLength = MSG_EDIT_MAX;
     ta.rows = 3;
-    ta.value = String((row.dataset && row.dataset.rawText) || "");
-    const original = row.dataset.rawText || "";
     const room = chatRoomId();
+    const draftKey = JSON.stringify([room, String(rawId)]);
+    const draft = state.editDrafts.get(draftKey);
+    const original = draft?.original ?? row.dataset.rawText ?? "";
+    ta.defaultValue = original;
+    if (draft) {
+      ta.value = draft.value;
+      ta.setSelectionRange(draft.start, draft.end);
+      state.editDrafts.delete(draftKey);
+    }
+    state.resumeEdit.delete(room);
     ta.setAttribute("aria-label", "메시지 편집");
     const actions = document.createElement("div");
     actions.className = "msg-edit-actions";
@@ -9815,8 +9838,12 @@
         if (res && res.ok === false) {
           throw new Error(res.error || "메시지를 수정하지 못했어요.");
         }
+        if (state.editDrafts.get(draftKey)?.value.trim() === next) {
+          state.editDrafts.delete(draftKey);
+          if (state.resumeEdit.get(room) === String(rawId)) state.resumeEdit.delete(room);
+        }
         if (room !== chatRoomId() || row.parentNode !== el.chatList) return;
-        cancelInlineMessageEdit(row, { skipRender: true });
+        if (row.querySelector(".msg-edit-input") === ta) cancelInlineMessageEdit(row, { skipRender: true });
         applyMessageUpdated({
           id: res && res.id !== undefined ? res.id : rawId,
           text: res && typeof res.text === "string" ? res.text : next,
@@ -9856,7 +9883,7 @@
     wrap.appendChild(changed);
     wrap.appendChild(actions);
     body.appendChild(wrap);
-    if (typeof ta.focus === "function") ta.focus();
+    if (focus) ta.focus();
   }
 
   function createEditMessageButton(row, rawId, msgKey) {
@@ -10438,12 +10465,19 @@
 
   function beginChatRoom(room, previous = state.messagesSessionId) {
     if (!room || !previous || room === previous) return;
+    keepInlineDraft(previous, true);
     if (el.chatInput.value) state.composerDrafts.set(previous, el.chatInput.value);
     else state.composerDrafts.delete(previous);
     el.chatInput.value = state.composerDrafts.get(room) || "";
     state.composerDrafts.delete(room);
     autoResizeInput();
     state.messagesSessionId = room;
+    state.roomNeedsList = true;
+    state.cancellingGen = false;
+    if (el.btnCancelGen) {
+      el.btnCancelGen.disabled = !state.busy;
+      el.btnCancelGen.textContent = "취소";
+    }
     clearMessageList();
   }
 
@@ -10529,9 +10563,15 @@
     const rawItems = Array.isArray(list) ? list : [];
     const items = rawItems.length > CHAT_DOM_MAX ? rawItems.slice(-CHAT_DOM_MAX) : rawItems;
     const editing = sameRoom && state.activeEditRow;
+    const pinnedKey = editing?.dataset?.msgKey || state.resumeEdit.get(room);
+    if (pinnedKey && items !== rawItems && !items.some(msg => String(msg?.id) === pinnedKey)) {
+      const pinned = rawItems.find(msg => String(msg?.id) === pinnedKey);
+      if (pinned) items[0] = pinned;
+    }
     const editor = editing && editing.parentNode === el.chatList &&
       items.some(msg => String(msg?.id) === editing.dataset.msgKey) ? editing : null;
     const drafts = sameRoom ? Array.from(el.chatList.querySelectorAll(".msg-draft")) : [];
+    if (editing && !editor) keepInlineDraft(room, true);
     clearMessageList({ rebuilding: true, editor });
     const frag = document.createDocumentFragment();
     for (const msg of items) {
@@ -10556,6 +10596,12 @@
       for (const draft of drafts) if (!finished.has(draft.dataset.draftKey)) frag.appendChild(draft);
     }
     el.chatList.appendChild(frag);
+    state.roomNeedsList = false;
+    const resumeKey = state.resumeEdit.get(room);
+    if (!editor && resumeKey) {
+      const row = findMessageRowByKey(resumeKey);
+      if (row) startInlineMessageEdit(row, resumeKey, false);
+    }
     if (prevSpeaker && state.speakers.includes(prevSpeaker)) {
       state.activeSpeaker = prevSpeaker;
     }
@@ -10707,12 +10753,10 @@
     el.btnClearChat.disabled = true;
     try {
       const cleared = await apiFetch("/api/chat/clear", { method: "POST", body: { session_id: room } });
-      if (room !== chatRoomId()) return;
+      if (room !== chatRoomId() || state.clearEpoch !== epoch) return;
       state.canUndoClear = Boolean(cleared && cleared.can_undo_clear);
-      if (state.clearEpoch === epoch) {
-        stopTts();
-        clearMessageList();
-      }
+      stopTts();
+      clearMessageList();
       showToast("대화를 비웠어요. 「비운 대화 되돌리기」를 누르면 되돌릴 수 있어요.");
     } catch (err) {
       showToast(`대화 비우기 실패: ${formatError(err)}`, "err");
@@ -10982,11 +11026,13 @@
     });
 
     es.addEventListener("message_delta", (ev) => {
-      upsertMessageDraft(parseEventData(ev.data));
+      const data = parseEventData(ev.data);
+      if (!otherRoom(data)) upsertMessageDraft(data);
     });
 
     es.addEventListener("message_draft_clear", (ev) => {
       const data = parseEventData(ev.data);
+      if (otherRoom(data)) return;
       const turnId = data && typeof data === "object" ? data.turn_id : "";
       clearMessageDrafts(turnId || "");
     });
