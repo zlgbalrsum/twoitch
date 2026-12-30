@@ -809,6 +809,8 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
 
         def look() -> tuple[dict[str, Any], str, bool]:
             cfg = store.get_config()
+            if body.get("auto_read") is True and not (cfg.get("tts_enabled") and cfg.get("tts_auto_play")):
+                raise ValueError("자동 낭독을 꺼서 음성을 만들지 않았어요.")
             prov = str(body.get("provider") or cfg.get("tts_provider") or "browser").strip().lower()
             if not base_url or prov not in ("openai_tts", "elevenlabs"):
                 return cfg, prov, True
@@ -975,7 +977,12 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         self._send_json({"card": self.server.engine.get_current_card()})
 
     def _get_chat_messages(self, query: str) -> None:
-        self._send_json(self.server.engine.chat_snapshot())
+        # 번호를 주소에 싣지 않아요. 보통 목록 조회는 예전과 같은 모양으로 돌려줘요.
+        pending = self.headers.get("X-Pending-Sends", "")
+        if re.fullmatch(r"[a-z0-9-]{1,64}(?:,[a-z0-9-]{1,64}){0,31}", pending):
+            self._send_json(self.server.engine.chat_snapshot(tuple(pending.split(","))))
+        else:
+            self._send_json(self.server.engine.chat_snapshot())
 
     def _get_config_export(self, query: str) -> None:
         exp_fn = getattr(self.server.config_store, "export_safe_config", None)

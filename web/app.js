@@ -722,6 +722,7 @@
     ttsQueue: [],
     ttsPlaying: false,
     ttsCurrentKey: "",
+    ttsAutoSpeaker: "",
     ttsPlayButton: null,
     ttsCurrentTurnId: "",
     ttsCurrentIsLead: false,
@@ -907,11 +908,15 @@
   }
 
   async function apiFetch(url, options = {}) {
+    const toggles = url === "/api/config" ? { ...ttsSwitchEdits } : null;
     const opts = {
       method: options.method || "GET",
       headers: {},
     };
     if (options.signal) opts.signal = options.signal;
+    if (url === "/api/chat/messages" && options.pendingSends?.length) {
+      opts.headers["X-Pending-Sends"] = options.pendingSends.join(",");
+    }
     if (options.body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
@@ -933,7 +938,13 @@
       throw err;
     }
     if (opts.signal?.aborted) throw new DOMException("취소된 요청이에요.", "AbortError");
-    if (url === "/api/config") noteConfig(payload);
+    if (toggles && payload && typeof payload === "object") {
+      // 이 조회보다 늦게 누른 음성 스위치는 옛 응답으로 덮지 않아요.
+      if (toggles.enabled !== ttsSwitchEdits.enabled) payload.tts_enabled = state.ttsEnabled;
+      if (toggles.auto !== ttsSwitchEdits.auto) payload.tts_auto_play = state.ttsAutoPlay;
+      if (voiceWriteCount || toggles.voices !== ttsSwitchEdits.voices) delete payload.tts_voice_map;
+      noteConfig(payload);
+    }
     return payload;
   }
 
@@ -1939,17 +1950,47 @@
   }
 
   // 새로고침해도 쓰던 글과 메모가 남게 해요. 이 탭에만 두고 탭을 닫으면 사라져요.
+  function withExtraDraft(failed, draft, extra) {
+    if (!extra || !draft || failed?.restored !== draft) return failed;
+    return { ...failed, restored: draft + "\n" + extra, tail: [failed.tail, extra].filter(Boolean).join("\n") };
+  }
+
+  // 브라우저가 복원한 앞글을 이미 고쳤다면 저장해 둔 뒷글을 그 앞에 다시 붙이지 않아요.
+  function editingRecoveredDraft(failed, draft, value) {
+    return failed?.raw && draft === failed.restored && value && value !== failed.tail
+      && (value.trim() === failed.raw.trim() || value.startsWith(failed.raw + "\n"));
+  }
+
   function keepDrafts() {
     const composer = new Map(state.composerDrafts);
+    const receipts = new Map(state.failedSends);
     const room = chatRoomId();
     if (room && el.chatInput.value) {
       const waiting = state.messagesSessionId ? "" : composer.get(room); // 목록이 오기 전이라 아직 못 넣은 글이에요.
-      composer.set(room, [waiting, el.chatInput.value].filter(Boolean).join("\n"));
+      if (editingRecoveredDraft(receipts.get(room), waiting, el.chatInput.value)) {
+        composer.set(room, el.chatInput.value);
+      } else if (!waiting || (waiting !== el.chatInput.value && receipts.get(room)?.tail !== el.chatInput.value)) {
+        if (waiting && receipts.has(room)) receipts.set(room, withExtraDraft(receipts.get(room), waiting, el.chatInput.value));
+        composer.set(room, [waiting, el.chatInput.value].filter(Boolean).join("\n"));
+      }
     }
     // 방을 알기 전에 쓴 메모는 다음에 다른 방으로 들어갈 수 있어 남기지 않아요.
     const notes = [...state.noteDrafts].filter(([key]) => !key.endsWith(":"));
     // 도착했는지 모르는 글은 전송 번호도 남겨야 새로고침한 뒤 한 번 더 보내지 않아요.
-    const sends = [...state.failedSends].filter(([room, failed]) => failed.uncertain && composer.has(room));
+    const sends = [...receipts].filter(([room, failed]) => failed.uncertain && composer.has(room));
+    // 전송 직후 새로고침하면 오류 처리보다 먼저 여기로 와요. 아직 도착을 못 본 글과
+    // 입력칸을 비운 사이 새로 쓴 글을 나눠 두고, 나중에 앞 글의 접수만 확인해요.
+    const waiting = state.pendingSend;
+    if (waiting?.room && waiting.raw && !waiting.seen) {
+      const next = composer.get(waiting.room) || "";
+      const restored = next ? waiting.raw + "\n" + next : waiting.raw;
+      composer.set(waiting.room, restored);
+      sends.push([waiting.room, {
+        id: waiting.id, text: waiting.text, raw: waiting.raw, restored,
+        tail: next, uncertain: true,
+        target: waiting.target, attach: waiting.attach, after: waiting.after, boot: waiting.boot,
+      }]);
+    }
     try {
       if (composer.size || notes.length) {
         window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes, sends }));
@@ -1965,7 +2006,7 @@
       window.sessionStorage.removeItem(DRAFTS_KEY);
       state.composerDrafts = new Map(kept.composer || []);
       state.noteDrafts = new Map(kept.notes || []);
-      state.failedSends = new Map((kept.sends || []).map(([room, failed]) => [room, { ...failed, until: 0, reloaded: true }]));
+      state.failedSends = new Map((kept.sends || []).map(([room, failed]) => [room, { ...failed, until: 0 }]));
     } catch {
       // 읽지 못하면 빈 칸으로 시작해요.
     }
@@ -2761,6 +2802,15 @@
     if (data.notify_sound !== undefined || data.notify_volume !== undefined) {
       applyNotifyPrefs(data.notify_sound, data.notify_volume);
     }
+    if (received.tts_enabled !== undefined || received.tts_auto_play !== undefined) {
+      if (received.state_rev !== undefined) {
+        for (const [key, local] of [["tts_enabled", state.ttsEnabled], ["tts_auto_play", state.ttsAutoPlay]]) {
+          if (received[key] !== undefined && ttsSwitchWrites.has(key) && local !== data[key]) checkSwitches.add(key);
+        }
+      }
+      syncTtsSwitches(data);
+    }
+    if (received.tts_voice_rev !== undefined) syncVoiceMapRevision(data.tts_voice_rev);
     if (data.preview_shield !== undefined && data.preview_shield !== state.previewShield) {
       applyPreviewShield(data.preview_shield, { persistLocal: true });
     }
@@ -5392,13 +5442,34 @@
     renderTtsVoiceMap();
   }
 
+  // 늦게 온 상태가 방금 끈 스위치를 되돌리지 않게, 같은 항목의 저장이 끝날 때까지 기다려요.
+  const ttsSwitchWrites = new Map();
+  const checkSwitches = new Set();
+  const ttsSwitchEdits = { enabled: 0, auto: 0, voices: 0 };
+  function syncTtsSwitches(cfg, refreshView = true) {
+    const enabled = ttsSwitchWrites.has("tts_enabled") || cfg.tts_enabled === undefined
+      ? state.ttsEnabled : Boolean(cfg.tts_enabled);
+    const auto = ttsSwitchWrites.has("tts_auto_play") || cfg.tts_auto_play === undefined
+      ? state.ttsAutoPlay : Boolean(cfg.tts_auto_play);
+    if (state.ttsEnabled === enabled && state.ttsAutoPlay === auto) return;
+    const turningOff = state.ttsEnabled && !enabled;
+    if (state.ttsEnabled !== enabled) ttsSwitchEdits.enabled++;
+    if (state.ttsAutoPlay !== auto) ttsSwitchEdits.auto++;
+    state.ttsEnabled = enabled;
+    state.ttsAutoPlay = auto;
+    if (el.chkTtsEnabled) el.chkTtsEnabled.checked = enabled;
+    if (el.chkTtsAutoPlay) el.chkTtsAutoPlay.checked = auto;
+    if (turningOff) stopTts();
+    else if (!auto) cancelDisabledAutoRead();
+    if (refreshView) syncTtsProviderView();
+  }
+
   function applyTtsConfig(cfg, opts = {}) {
     if (!cfg || typeof cfg !== "object") return;
     const force = Boolean(opts.forceControls);
     const onlyPatched = Boolean(opts.onlyPatched);
     const fk = (k) => (onlyPatched ? force && cfg[k] !== undefined : force);
-    if (cfg.tts_enabled !== undefined) state.ttsEnabled = Boolean(cfg.tts_enabled);
-    if (cfg.tts_auto_play !== undefined) state.ttsAutoPlay = Boolean(cfg.tts_auto_play);
+    syncTtsSwitches(cfg, false);
     if (cfg.tts_provider !== undefined && VALID_TTS_PROVIDERS.has(String(cfg.tts_provider))) {
       state.ttsProvider = String(cfg.tts_provider);
     }
@@ -5414,6 +5485,7 @@
     if (cfg.tts_default_voice !== undefined) state.ttsDefaultVoice = String(cfg.tts_default_voice || "");
     if (cfg.tts_voice_map && typeof cfg.tts_voice_map === "object" && !Array.isArray(cfg.tts_voice_map)) {
       state.ttsVoiceMap = { ...cfg.tts_voice_map };
+      cancelDisabledAutoRead();
     }
     noteHeldKeys(cfg.held_keys);
     if (cfg.has_elevenlabs_key !== undefined) state.hasElevenKey = Boolean(cfg.has_elevenlabs_key);
@@ -5515,17 +5587,17 @@
     if (el.btnSaveTts) el.btnSaveTts.disabled = true;
     if (el.btnSaveElevenKey) el.btnSaveElevenKey.disabled = true;
     try {
-      const updated = await apiFetch("/api/config", {
+      const updated = await writeTtsSwitches(payload, signal => apiFetch("/api/config", {
         method: "POST",
-        body: payload,
-      });
+        body: payload, signal,
+      }));
       if (el.elevenApiKey) el.elevenApiKey.value = "";
       if (el.openaiTtsApiKey) el.openaiTtsApiKey.value = "";
       if (updated && typeof updated === "object") applyTtsConfig(updated);
       if (toastMsg) showToast(toastMsg, "ok");
       showAdjusted(updated);
     } catch (err) {
-      showToast(`TTS 설정 저장 실패: ${formatError(err)}`, "err");
+      if (err.name !== "AbortError") showToast(`TTS 설정 저장 실패: ${formatError(err)}`, "err");
       return false;
     } finally {
       state.ttsSaving = false;
@@ -5769,7 +5841,77 @@
     return hit ? hit.name : "";
   }
 
-  async function setSpeakerVoiceMap(speaker, patch) {
+  // 화자 설정은 응답마다 전체 표가 돌아와요. 저장 순서는 지키되 묵음은 누른 순간부터 적용해요.
+  const pendingMutes = new Map();
+  let voiceChange = Promise.resolve();
+  let voiceWriteCount = 0;
+  let voiceRevision = "";
+  let needVoiceMap = false;
+  let readingVoiceMap = false;
+  function syncVoiceMapRevision(rev) {
+    const next = known.boot + "." + rev;
+    if (voiceRevision === next) return;
+    const first = !voiceRevision;
+    voiceRevision = next;
+    if (first) return;
+    needVoiceMap = true;
+    refreshVoiceMap();
+  }
+
+  // 저장을 기다리는 동안 다른 창에서 묵음을 바꿀 수도 있어요. 마지막에 한 번만 다시 읽어요.
+  async function refreshVoiceMap() {
+    if (!needVoiceMap || readingVoiceMap || voiceWriteCount) return;
+    needVoiceMap = false;
+    readingVoiceMap = true;
+    const edits = ttsSwitchEdits.voices;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
+    try {
+      const cfg = await apiFetch("/api/config", { signal: controller.signal });
+      if (needVoiceMap || edits !== ttsSwitchEdits.voices || !cfg?.tts_voice_map) return;
+      state.ttsVoiceMap = { ...cfg.tts_voice_map };
+      cancelDisabledAutoRead();
+      renderTtsVoiceMap();
+    } catch {
+      if (!needVoiceMap) voiceRevision = "retry";
+    } finally {
+      window.clearTimeout(timer);
+      readingVoiceMap = false;
+      if (edits !== ttsSwitchEdits.voices) needVoiceMap = true;
+      if (needVoiceMap) refreshVoiceMap();
+    }
+  }
+
+  function queueVoiceChange(speaker, mute, write) {
+    const norm = normalizeSpeakerName(speaker) || String(speaker || "").trim();
+    const job = voiceChange.then(async () => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 12000);
+      try {
+        await write(controller.signal);
+      } finally {
+        window.clearTimeout(timer);
+        if (pendingMutes.get(norm) === job) pendingMutes.delete(norm);
+        voiceWriteCount--;
+        ttsSwitchEdits.voices++;
+        if (needVoiceMap) refreshVoiceMap();
+      }
+    });
+    voiceChange = job.catch(() => {});
+    voiceWriteCount++;
+    ttsSwitchEdits.voices++;
+    if (mute) {
+      pendingMutes.set(norm, job);
+      cancelDisabledAutoRead();
+    }
+    return job;
+  }
+
+  function setSpeakerVoiceMap(speaker, patch) {
+    return queueVoiceChange(speaker, patch.muted, signal => writeSpeakerVoiceMap(speaker, patch, signal));
+  }
+
+  async function writeSpeakerVoiceMap(speaker, patch, signal) {
     const norm = normalizeSpeakerName(speaker) || String(speaker || "").trim();
     const prev = findVoiceMapEntry(norm);
     const voiceId = patch.voice_id !== undefined ? String(patch.voice_id || "").trim() : String(prev.voice_id || "");
@@ -5780,6 +5922,7 @@
     try {
       const res = await apiFetch("/api/tts/voice-map/set", {
         method: "POST",
+        signal,
         body: { speaker: norm, voice_id: voiceId, label, lang, muted },
       });
       if (!res || res.ok === false) {
@@ -5791,6 +5934,7 @@
         state.ttsVoiceMap[norm] = { voice_id: voiceId, label, lang, muted };
       }
       state.ttsExtraSpeakers = state.ttsExtraSpeakers.filter((s) => normalizeSpeakerName(s) !== norm);
+      cancelDisabledAutoRead();
       renderTtsVoiceMap();
       showToast(`목소리 설정을 저장했어요: ${norm}`, "ok");
     } catch (err) {
@@ -5799,7 +5943,11 @@
     }
   }
 
-  async function deleteSpeakerVoiceMap(speaker) {
+  function deleteSpeakerVoiceMap(speaker) {
+    return queueVoiceChange(speaker, false, signal => removeSpeakerVoiceMap(speaker, signal));
+  }
+
+  async function removeSpeakerVoiceMap(speaker, signal) {
     const norm = normalizeSpeakerName(speaker) || String(speaker || "").trim();
     const keysToDelete = [];
     if (state.ttsVoiceMap && typeof state.ttsVoiceMap === "object") {
@@ -5811,6 +5959,7 @@
       for (const key of keysToDelete) {
         const res = await apiFetch("/api/tts/voice-map/delete", {
           method: "POST",
+          signal,
           body: { speaker: key },
         });
         if (!res || res.ok === false) {
@@ -6266,9 +6415,19 @@
   }
 
   async function requestTts(path, item, controller) {
+    // 켜자마자 받은 첫 대사는 설정 저장 후에 보내요. 그사이 음소거하거나 방을 옮기면 보내지 않아요.
+    if (item.automatic) {
+      while (ttsSwitchWrites.size && !controller?.signal.aborted) {
+        await Promise.allSettled(ttsSwitchWrites.values());
+      }
+      if (controller?.signal.aborted || !state.ttsEnabled || !state.ttsAutoPlay || isAutoMuted(item.speaker)) {
+        throw new DOMException("자동 낭독이 취소됐어요.", "AbortError");
+      }
+    }
     const provider = item.provider || state.ttsProvider;
     const speakBody = {
       text: item.text,
+      ...(item.automatic ? { auto_read: true } : {}),
       ...(item.cacheOnly ? { cache_only: true } : {}),
       speaker: item.speaker || "",
       voice_id: item.voiceId || "",
@@ -6441,6 +6600,24 @@
     }
   }
 
+  // 직접 고른 대사와 다른 사람의 대기는 지켜요. 건너뛰기 전에 이미 받은 다음 줄도 살펴요.
+  function cancelDisabledAutoRead() {
+    const blocked = speaker => !state.ttsEnabled || !state.ttsAutoPlay || isAutoMuted(speaker);
+    if (state.ttsQueue.length) {
+      const before = state.ttsQueue;
+      state.ttsQueue = before.filter(item => {
+        if (!item.automatic || !blocked(item.speaker)) return true;
+        cleanupDroppedTtsItem(item);
+        return false;
+      });
+      if (before.length !== state.ttsQueue.length) {
+        syncTtsPlayButtons();
+        reportPilotTtsState();
+      }
+    }
+    if (state.ttsAutoSpeaker && blocked(state.ttsAutoSpeaker)) skipCurrentTts();
+  }
+
   function stopTts(opts = {}) {
     const isOpts = Boolean(opts && typeof opts === "object");
     const silentReport = isOpts && Boolean(opts.silentReport);
@@ -6481,6 +6658,7 @@
     state.ttsPlaying = false;
     state.ttsSkipRequested = false;
     state.ttsCurrentKey = "";
+    state.ttsAutoSpeaker = "";
     state.ttsCurrentTurnId = "";
     state.ttsCurrentIsLead = false;
     state.ttsCurrentProvider = "";
@@ -6810,6 +6988,7 @@
         const item = state.ttsQueue.shift();
         if (!item) continue;
         state.ttsCurrentKey = item.key || "";
+        state.ttsAutoSpeaker = item.automatic ? item.speaker : "";
         state.ttsCurrentTurnId = String(item.turnId || "").slice(0, 64);
         state.ttsCurrentIsLead = Boolean(item.isLead);
         syncTtsPlayButtons();
@@ -6823,6 +7002,7 @@
         stopPilotTtsHeartbeat();
         state.ttsPlaying = false;
         state.ttsCurrentKey = "";
+        state.ttsAutoSpeaker = "";
         state.ttsCurrentTurnId = "";
         state.ttsCurrentIsLead = false;
         state.ttsCurrentProvider = "";
@@ -6849,9 +7029,13 @@
     }
   }
 
+  function isAutoMuted(speaker, entry = findVoiceMapEntry(speaker)) {
+    return entry.muted || pendingMutes.has(normalizeSpeakerName(speaker));
+  }
+
   function resolveTtsTarget(speaker, ignoreMute = false) {
     const entry = findVoiceMapEntry(speaker);
-    if (!ignoreMute && entry.muted) return { allowed: false, reason: "muted" };
+    if (!ignoreMute && isAutoMuted(speaker, entry)) return { allowed: false, reason: "muted" };
     const voiceId = String(entry.voice_id || state.ttsDefaultVoice || "").trim();
     const lang = String(entry.lang || (state.ttsLang === "same" ? "" : state.ttsLang) || "").trim();
     if (state.ttsProvider === "elevenlabs" && !voiceId) return { allowed: false, reason: "no_voice" };
@@ -6870,6 +7054,7 @@
     const turnId = typeof msg.pilot_turn_id === "string" ? msg.pilot_turn_id.trim().slice(0, 64) : "";
     const msgIdx = typeof msg.pilot_msg_idx === "number" && Number.isInteger(msg.pilot_msg_idx) ? msg.pilot_msg_idx : -1;
     enqueueTtsItem({
+      automatic: true,
       key: msgKey || "",
       speaker,
       text: clean,
@@ -8651,7 +8836,71 @@
     saveMemory("");
   }
 
-  async function savePartialConfig(patch, okMsg, signal) {
+  // 전체 음성 설정 저장과 빠른 켜기·끄기도 같은 스위치라면 누른 순서대로 처리해요.
+  function writeTtsSwitches(patch, write, signal) {
+    const keys = ["tts_enabled", "tts_auto_play"].filter(k => patch[k] !== undefined);
+    const previous = new Set(keys.map(k => ttsSwitchWrites.get(k)).filter(Boolean));
+    const release = () => {
+      for (const k of keys) {
+        if (ttsSwitchWrites.get(k) !== work) continue;
+        ttsSwitchWrites.delete(k);
+        checkSwitches.delete(k);
+        ttsSwitchEdits[k === "tts_enabled" ? "enabled" : "auto"]++;
+      }
+    };
+    const save = async () => {
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      const timer = window.setTimeout(cancel, 12000);
+      signal?.addEventListener("abort", cancel, { once: true });
+      let result;
+      try {
+        if (signal?.aborted) return false;
+        result = await write(controller.signal, release);
+        return result;
+      } finally {
+        window.clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+        const checkKeys = keys.filter(k => ttsSwitchWrites.get(k) === work && (controller.signal.aborted || checkSwitches.has(k)));
+        if (!signal?.aborted && checkKeys.length) {
+          if (controller.signal.aborted) showToast("음성 설정 저장이 늦어졌어요. 설정을 다시 확인해 주세요.", "warn");
+          const check = new AbortController();
+          const stop = window.setTimeout(() => check.abort(), 4000);
+          try {
+            const cfg = await apiFetch("/api/config", { signal: check.signal });
+            release();
+            if (cfg) {
+              const latest = {};
+              for (const k of checkKeys) if (cfg[k] !== undefined) latest[k] = cfg[k];
+              if (result && typeof result === "object") Object.assign(result, latest);
+              syncTtsSwitches(latest);
+            }
+          } catch {
+            // 설정을 확인하지 못하면 이후 도착하는 상태에서 다시 맞춰요.
+          } finally {
+            window.clearTimeout(stop);
+          }
+        }
+        release();
+      }
+    };
+    const work = Promise.allSettled(previous).then(save);
+    for (const k of keys) {
+      ttsSwitchEdits[k === "tts_enabled" ? "enabled" : "auto"]++;
+      ttsSwitchWrites.set(k, work);
+    }
+    return work;
+  }
+
+  function savePartialConfig(patch, okMsg, signal) {
+    if (patch.tts_enabled === undefined && patch.tts_auto_play === undefined) {
+      return writePartialConfig(patch, okMsg, signal);
+    }
+    return writeTtsSwitches(patch, (timed, release) =>
+      writePartialConfig(patch, okMsg, timed, release), signal);
+  }
+
+  async function writePartialConfig(patch, okMsg, signal, allowRollback) {
     try {
       const updated = await apiFetch("/api/config", { method: "POST", body: patch, signal });
       if (signal?.aborted) return false;
@@ -8666,6 +8915,7 @@
       try {
         const cfg = await apiFetch("/api/config", { signal });
         if (cfg && typeof cfg === "object" && patch && typeof patch === "object") {
+          allowRollback?.();
           const rollback = {};
           for (const k of Object.keys(patch)) {
             if (Object.prototype.hasOwnProperty.call(cfg, k)) rollback[k] = cfg[k];
@@ -9547,7 +9797,9 @@
   function findMessageRowByKey(msgKey) {
     if (!msgKey || !el.chatList) return null;
     const key = String(msgKey);
-    for (const row of Array.from(el.chatList.children || [])) {
+    const rows = el.chatList.children || [];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
       if (row && row.dataset && row.dataset.msgKey === key) return row;
     }
     return null;
@@ -9658,6 +9910,10 @@
       for (let i = 0; i < state.ttsQueue.length; i += 1) {
         const item = state.ttsQueue[i];
         if (item && String(item.key || "") === id) {
+          if (clean && item.text === clean) {
+            kept.push(item);
+            continue;
+          }
           const prov = item.provider || state.ttsProvider;
           if (!item.previewUrl && prov !== "browser") {
             const oldKey = buildTtsCacheKey(prov, item.text, item.voiceId || "", item.lang || "", item.speaker);
@@ -9692,20 +9948,34 @@
     return Boolean(row);
   }
 
+  // 작성 중인 말풍선은 항상 목록 맨 끝에 모아요. 글자가 올 때마다 앞의 500줄을 복사하지 않아요.
+  function trailingDrafts() {
+    const rows = el.chatList.children || [];
+    const drafts = [];
+    for (let i = rows.length - 1; i >= 0 && rows[i]?.classList?.contains("msg-draft"); i -= 1) {
+      drafts.push(rows[i]);
+    }
+    return drafts.reverse();
+  }
+
+  // 한 화면에 여러 조각이 들어와도 높이는 한 번만 재요. 읽던 곳에서 움직였으면 따라가지 않아요.
+  let draftScrollPending = false;
+  function followDraft() {
+    if (draftScrollPending) return;
+    draftScrollPending = true;
+    nextFrame(() => {
+      draftScrollPending = false;
+      if (el.chatList.lastElementChild?.classList.contains("msg-draft") && (state.autoFollow || isNearBottom())) scrollToBottom(true);
+    });
+  }
+
   function upsertMessageDraft(data) {
     if (!data || typeof data !== "object" || !el.chatList) return null;
     const turnId = data.turn_id !== undefined && data.turn_id !== null ? String(data.turn_id).trim() : "";
     const hasIdx = data.msg_idx !== undefined && data.msg_idx !== null && data.msg_idx !== "";
     if (!turnId || !hasIdx || typeof data.text !== "string") return null;
     const draftKey = `${turnId}:${String(data.msg_idx)}`;
-    const follow = state.autoFollow || isNearBottom();
-    let row = null;
-    for (const child of Array.from(el.chatList.children || [])) {
-      if (child && child.dataset && child.dataset.draftKey === draftKey) {
-        row = child;
-        break;
-      }
-    }
+    let row = trailingDrafts().find(child => child.dataset.draftKey === draftKey);
     const rawSpeaker = String(data.speaker || "").trim();
     const displaySpeaker = rawSpeaker || "응답 작성 중...";
     const cleanSpeaker = rawSpeaker ? (normalizeSpeakerName(rawSpeaker) || rawSpeaker) : "";
@@ -9727,16 +9997,19 @@
       body.appendChild(bubble);
       row.appendChild(body);
       el.chatList.appendChild(row);
+      updateEmptyBanner();
     }
-    row.dataset.speaker = rawSpeaker;
-    if (cleanSpeaker) applySpeakerColorVars(row, cleanSpeaker);
-    row.hidden = Boolean(state.activeSpeaker && cleanSpeaker && cleanSpeaker !== state.activeSpeaker);
-    const whoEl = row.querySelector(".msg-speaker");
-    if (whoEl) whoEl.textContent = displaySpeaker;
+    if (row.dataset.speaker !== rawSpeaker) {
+      row.dataset.speaker = rawSpeaker;
+      if (cleanSpeaker) applySpeakerColorVars(row, cleanSpeaker);
+      const whoEl = row.querySelector(".msg-speaker");
+      if (whoEl) whoEl.textContent = displaySpeaker;
+    }
+    const hidden = Boolean(state.activeSpeaker && cleanSpeaker && cleanSpeaker !== state.activeSpeaker);
+    if (row.hidden !== hidden) row.hidden = hidden;
     const bubbleEl = row.querySelector(".msg-bubble");
-    if (bubbleEl) bubbleEl.textContent = data.text;
-    updateEmptyBanner();
-    if (follow) scrollToBottom(true);
+    if (bubbleEl && bubbleEl.textContent !== data.text) bubbleEl.textContent = data.text;
+    followDraft();
     return row;
   }
 
@@ -9744,8 +10017,8 @@
     if (!draftKey || !el.chatList) return false;
     const key = String(draftKey);
     let removed = false;
-    for (const child of Array.from(el.chatList.children || [])) {
-      if (child && child.classList && child.classList.contains("msg-draft") && child.dataset && child.dataset.draftKey === key) {
+    for (const child of trailingDrafts()) {
+      if (child.dataset.draftKey === key) {
         if (child.parentNode === el.chatList) el.chatList.removeChild(child);
         removed = true;
       }
@@ -9758,8 +10031,7 @@
     if (!el.chatList) return 0;
     const target = turnId !== undefined && turnId !== null ? String(turnId).trim() : "";
     let count = 0;
-    for (const child of Array.from(el.chatList.children || [])) {
-      if (!child || !child.classList || !child.classList.contains("msg-draft")) continue;
+    for (const child of trailingDrafts()) {
       if (target && (!child.dataset || child.dataset.draftTurnId !== target)) continue;
       if (child.parentNode === el.chatList) el.chatList.removeChild(child);
       count += 1;
@@ -10525,13 +10797,9 @@
     }
     const grouped = shouldGroupWithPrev(msg);
     const node = buildMessageNode(msg, { animate: true, grouped });
-    const trailingDrafts = Array.from(el.chatList.children || []).filter(
-      (c) => c && c.classList && c.classList.contains("msg-draft")
-    );
-    el.chatList.appendChild(node);
-    for (const d of trailingDrafts) {
-      el.chatList.appendChild(d);
-    }
+    const draft = trailingDrafts()[0];
+    if (draft) el.chatList.insertBefore(node, draft);
+    else el.chatList.appendChild(node);
     while (el.chatList.children.length > CHAT_DOM_MAX) {
       const first = el.chatList.firstElementChild;
       const removed = first === state.activeEditRow ? first.nextElementSibling : first;
@@ -10566,7 +10834,9 @@
 
   function isCurrentRoomList(res) {
     const room = res.state?.active_session_id;
-    return Array.isArray(res.messages) && (!room || room === state.activeSessionId);
+    // 방 전환 응답에는 전송 확인이 없어요. 보류 중인 글이 있으면 목록에서 번호도 확인해요.
+    return Array.isArray(res.messages) && (!room || room === state.activeSessionId)
+      && !state.failedSends.get(room || state.activeSessionId)?.uncertain;
   }
 
   function beginChatRoom(room, previous = state.messagesSessionId) {
@@ -10662,11 +10932,22 @@
     const preserveView = Boolean(opts.preserveView && sameRoom);
     const opening = !state.messagesSessionId;
     state.messagesSessionId = room;
-    settleReloadedSend(room, Array.isArray(list) ? list : []);
+    const waiting = state.failedSends.get(room);
+    if (opening && editingRecoveredDraft(waiting, state.composerDrafts.get(room), el.chatInput.value)) {
+      state.composerDrafts.delete(room);
+    }
+    settleReloadedSend(room, Array.isArray(list) ? list : [], opts.sendCheck);
     if (opening && state.composerDrafts.has(room)) {
       const draft = state.composerDrafts.get(room);
       state.composerDrafts.delete(room);
-      if (el.chatInput.value !== draft) restoreFailedDraft(draft, room); // 브라우저가 먼저 되살렸으면 두 번 넣지 않아요.
+      // 브라우저가 전송 후 쓰던 뒷글을 먼저 되살렸으면, 확인 못 한 앞글만 붙여요.
+      if (draft && el.chatInput.value !== draft) {
+        const hasTail = waiting?.tail && waiting.tail === el.chatInput.value && waiting.restored === draft;
+        if (!hasTail && state.failedSends.has(room)) {
+          state.failedSends.set(room, withExtraDraft(waiting, draft, el.chatInput.value));
+        }
+        restoreFailedDraft(hasTail ? waiting.raw : draft, room);
+      }
     }
     if (!preserveView && (state.chatSearchQuery || state.chatSearchOpen)) {
       state.chatSearchQuery = "";
@@ -10687,7 +10968,7 @@
     }
     const editor = editing && editing.parentNode === el.chatList &&
       items.some(msg => String(msg?.id) === editing.dataset.msgKey) ? editing : null;
-    const drafts = sameRoom ? Array.from(el.chatList.querySelectorAll(".msg-draft")) : [];
+    const drafts = sameRoom ? trailingDrafts() : [];
     if (editing && !editor) keepInlineDraft(room, true);
     clearMessageList({ rebuilding: true, editor });
     const frag = document.createDocumentFragment();
@@ -10746,7 +11027,9 @@
     state.messagesLoad = load;
     let rendering = false;
     try {
-      const data = await apiFetch("/api/chat/messages", { signal: load.controller.signal });
+      const pendingSends = [...state.failedSends].filter(([room, f]) => (!load.room || room === load.room)
+        && f.uncertain && /^[a-z0-9-]{1,64}$/.test(f.id)).slice(-32).map(([, f]) => f.id);
+      const data = await apiFetch("/api/chat/messages", { signal: load.controller.signal, pendingSends });
       if (state.messagesLoad !== load) return;
       if (!Array.isArray(data?.messages)) throw new Error("대화 목록을 받지 못했어요.");
       if (data.session_id && state.activeSessionId && data.session_id !== state.activeSessionId) {
@@ -10757,7 +11040,7 @@
       const list = data.session_id && load.room && load.room !== data.session_id
         ? data.messages : mergeLiveMessages(data.messages, load.changes);
       rendering = true;
-      renderMessagesBulk(list, { ...opts, sessionId: data.session_id });
+      renderMessagesBulk(list, { ...opts, sessionId: data.session_id, sendCheck: data.send_check });
     } catch (err) {
       if (!rendering && state.messagesLoad !== load) return;
       showToast(`대화 불러오기 실패: ${formatError(err)}`, "err");
@@ -10806,31 +11089,35 @@
     dismissSendNotice(room, msg._send_id);
     if (pending && msg._send_id === pending.id && (!msg._chat_room || msg._chat_room === pending.room)) {
       pending.seen = true;
-      pending.savedText = msg.text;
       pending.wake?.();
       return;
     }
     // 복원한 다음에 도착 알림이 와도 그사이 손으로 바꾼 글은 건드리지 않아요.
     const failed = state.failedSends.get(room);
-    if (!failed || msg._send_id !== failed.id || roomDraft(room) !== failed.restored) return;
-    state.failedSends.delete(room);
-    if (room && room !== chatRoomId()) state.composerDrafts.set(room, failed.tail);
-    else {
-      el.chatInput.value = failed.tail;
-      autoResizeInput();
-    }
+    if (failed && msg._send_id === failed.id) clearDeliveredDraft(room, failed);
   }
 
-  // 새로고침하기 전에 결과를 못 본 글이 목록에 있으면 되살린 글에서 빼요.
-  // 투위치를 다시 켜면 서버가 전송 번호를 잊어서, 보낸 뒤에 생긴 같은 글인지로 확인해요.
-  function settleReloadedSend(room, list) {
+  // 다른 탭에서 같은 글을 쓸 수 있어요. 서버가 전송 번호를 잊었다면 확인 없이 지우지 않아요.
+  function settleReloadedSend(room, list, check) {
     const failed = state.failedSends.get(room);
-    if (!failed?.reloaded) return;
-    failed.reloaded = false;
-    if (failed.after == null) return; // 목록을 받기 전에 보냈으면 전송 번호로만 확인해요.
+    if (!failed?.uncertain) return;
+    const arrived = (Array.isArray(check?.saved) && check.saved.includes(failed.id))
+      || list.some(msg => msg?.role === "user" && msg._send_id === failed.id);
+    if (arrived) {
+      if (clearDeliveredDraft(room, failed)) showToast("앞서 보낸 글은 이미 도착해서 입력칸에서 뺐어요.", "info");
+      return;
+    }
+    if (failed.ambiguous || !check?.boot || !failed.boot || failed.after == null) return;
+    if (failed.boot === check.boot && !check.at_limit) return;
     const before = failed.after ? list.findIndex(msg => String(msg?.id) === failed.after) : -1;
     if (failed.after && before < 0) return;
-    if (!list.slice(before + 1).some(msg => msg?.role === "user" && msg.text === failed.text)) return;
+    if (!list.slice(before + 1).some(msg => msg?.role === "user" && !msg._send_id && msg.text === failed.text)) return;
+    failed.ambiguous = true;
+    showToast("대화에 같은 글이 있어요. 다시 보내기 전에 확인해 주세요.", "warn");
+  }
+
+  let lastEditedReceipt = null;
+  function clearDeliveredDraft(room, failed) {
     let settled = false;
     if (state.composerDrafts.get(room) === failed.restored) {
       if (failed.tail) state.composerDrafts.set(room, failed.tail);
@@ -10842,9 +11129,12 @@
       autoResizeInput();
       settled = true;
     }
-    if (!settled) return; // 그사이 손으로 바꾼 글은 건드리지 않아요.
-    state.failedSends.delete(room);
-    showToast("앞서 보낸 글은 이미 도착해서 입력칸에서 뺐어요.", "info");
+    dismissSendNotice(room, failed.id);
+    // 공백만 고쳤거나 뒷글을 지운 상태라면 다시 눌러도 도착한 번호로 확인해요.
+    const current = (state.composerDrafts.get(room) || roomDraft(room)).trim();
+    if (!settled && current && current !== failed.text) lastEditedReceipt = { room, text: failed.text };
+    if (settled || current !== failed.text) state.failedSends.delete(room);
+    return settled;
   }
 
   async function dispatchChatText(text, restoreOnError) {
@@ -10852,22 +11142,40 @@
     const room = chatRoomId();
     // 끊긴 직후 되살린 글을 두 번째 누름이 곧바로 다시 보내지 않게 해요.
     const failed = state.failedSends.get(room);
+    if ((!room && state.failedSends.size) || (failed?.uncertain && (!state.messagesSessionId || state.roomNeedsList))) {
+      if (!state.messagesLoad) loadMessages({ preserveView: true });
+      showToast("앞서 보낸 글을 확인하고 있어요. 대화가 보이면 다시 보내 주세요.", "info");
+      return;
+    }
     const retry = failed && (failed.text === text ||
       (failed.restored === restoreOnError && text === restoreOnError.trim() && failed.raw));
     if (retry && performance.now() < failed.until) return;
-    state.failedSends.delete(room);
+    const undone = lastEditedReceipt?.room === room && lastEditedReceipt?.text === text;
+    if ((undone || (retry && failed.ambiguous)) && !window.confirm("대화에 같은 글이 있어요. 답변 요금이 다시 들 수 있어요. 한 번 더 보낼까요?")) return;
     const sameRequest = retry && failed.uncertain;
+    if (sameRequest && text !== failed.text && failed.raw?.trim() !== failed.text
+      && !window.confirm("처음 보낸 글에는 스티커가 있어요. 스티커도 함께 다시 보낼까요?")) return;
+    if (lastEditedReceipt?.room === room) lastEditedReceipt = null;
+    state.failedSends.delete(room);
     const id = sameRequest ? failed.id : (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"));
     const tail = sameRequest && text !== failed.text ? failed.tail : "";
-    const pending = { id, room, seen: false, wake: null };
+    // 같은 번호에는 처음 보냈던 내용만 써요. 기다리며 쓴 뒷글은 계속 입력칸에 둬요.
+    if (sameRequest && text !== failed.text) {
+      text = failed.text;
+      restoreOnError = failed.raw;
+    }
     // 이 글보다 먼저 있던 마지막 글이에요. 새로고침한 뒤 그다음에 도착한 글만 견줘요.
     const after = sameRequest ? failed.after : !state.messagesSessionId || state.roomNeedsList ? null
       : Array.from(el.chatList.querySelectorAll('.msg[data-msg-key]:not([data-msg-key^="local_"])')).at(-1)?.dataset.msgKey || "";
-    state.pendingSend = pending;
     const way = state.flexOnce;
     // 확인하지 못한 글을 다시 눌러도 다른 게임이나 처음 뺀 화면이 붙으면 안 돼요.
     const target = state.targetHwnd || 0;
     const attach = Boolean(el.chkAttachScreen.checked && (!sameRequest || (failed.attach && failed.target === target)));
+    const pending = {
+      id, room, seen: false, wake: null, text: sameRequest ? failed.text : text, raw: restoreOnError,
+      after, target, attach, boot: known.boot,
+    };
+    state.pendingSend = pending;
     state.pilotComposing = false;
     reportPilotTyping(false, true);
 
@@ -10875,7 +11183,7 @@
     syncRegenerateButtons();
     el.btnSend.disabled = true;
     if (el.btnStickerPicker) el.btnStickerPicker.disabled = true;
-    el.chatInput.value = "";
+    el.chatInput.value = tail;
     autoResizeInput();
     state.autoFollow = true;
 
@@ -10893,7 +11201,6 @@
       }
       if (sameRequest) dismissSendNotice(room, id);
       if (res.already_saved) {
-        if (tail) restoreFailedDraft(tail, room);
         showToast(tail ? "앞 글은 이미 도착해서 새 글만 입력칸에 남겼어요." : "이미 도착한 글이라 다시 보내지 않았어요.", "info");
       }
       if (state.flexOnce === way) state.flexOnce = null;
@@ -10908,7 +11215,6 @@
         });
       }
       if (pending.seen) {
-        if (tail && pending.savedText !== text) restoreFailedDraft(tail, room);
         if (state.flexOnce === way) state.flexOnce = null;
         renderSpeed();
         showToast("글은 대화에 도착했어요. 답을 받는 중인지 확인해 주세요.", "info");
@@ -10919,8 +11225,8 @@
       const uncertain = !rejected && (!err.status || err.status >= 500);
       state.failedSends.set(room, {
         id, text: sameRequest ? failed.text : text, raw: restoreOnError,
-        restored: roomDraft(room), tail: [tail, nextDraft].filter(Boolean).join("\n"),
-        uncertain, target, attach, after,
+        restored: roomDraft(room), tail: nextDraft,
+        uncertain, target, attach, after, boot: pending.boot,
         until: performance.now() + SEND_REPEAT_MS,
       });
       if (err.status === 409 && room === chatRoomId()) syncState();
@@ -11435,6 +11741,7 @@
     if (el.chkTtsAutoPlay) {
       el.chkTtsAutoPlay.addEventListener("change", () => {
         state.ttsAutoPlay = Boolean(el.chkTtsAutoPlay.checked);
+        if (!state.ttsAutoPlay) cancelDisabledAutoRead();
         savePartialConfig({ tts_auto_play: state.ttsAutoPlay }, null);
       });
     }

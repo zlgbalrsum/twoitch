@@ -797,6 +797,8 @@ class WatcherEngine:
         self._state_key_revs: dict[tuple[str, ...], int] = {}  # 고치지 않고 새로 갈아 끼워요(잠금 없이 읽어요).
         self._state_tickets = itertools.count(1)
         self._state_ticket = 0
+        self._voice_map_snapshot: dict[str, Any] = {}
+        self._voice_map_rev = 0
         self._sent_state_rev = 0
         self._unsaved = ""  # 아직 방 파일에 안 쓴 답이 있으면, 못 썼을 때 알릴 말
         self._save_due: float | None = None
@@ -1492,6 +1494,11 @@ class WatcherEngine:
                 cfg, feature_state, active_stickers = read()
             else:
                 self._state_ticket = ticket
+            # 화자 이름과 목소리 값은 상태에 싣지 않아요. 설정 사본이 달라질 때만 각 창이 다시 읽어요.
+            voice_map = cfg.get("tts_voice_map") or {}
+            if self._voice_map_snapshot != voice_map:
+                self._voice_map_snapshot = voice_map
+                self._voice_map_rev += 1
             now = time.monotonic()
             cd_left = round(max(0.0, self._cooldown_until - now), 1)
             watch_mode_cfg, detected_watch_mode = self._resolve_watch_mode_locked(cfg)
@@ -1598,6 +1605,9 @@ class WatcherEngine:
                 "cooldown_left": cd_left,
                 "cooldown_remaining_sec": cd_left,
                 "config_warning": config_warning,
+                "tts_enabled": bool(cfg.get("tts_enabled", False)),
+                "tts_auto_play": bool(cfg.get("tts_auto_play", False)),
+                "tts_voice_rev": self._voice_map_rev,
                 "session_context_mismatch": session_context_mismatch,
                 "session_source_mode": self._session_source_mode,
                 "session_author_note": self._session_author_note,
@@ -2255,10 +2265,19 @@ class WatcherEngine:
         with self._lock:
             return list(self._messages)
 
-    def chat_snapshot(self) -> dict[str, Any]:
+    def chat_snapshot(self, pending_sends: tuple[str, ...] = ()) -> dict[str, Any]:
         """목록을 보내는 동안 방을 바꾸거나 글을 고쳐도 서로 섞이지 않게 해요."""
         with self._lock:
-            return {"session_id": self._active_session_id, "messages": [dict(m) for m in self._messages]}
+            sid = self._active_session_id
+            snapshot = {"session_id": sid, "messages": [dict(m) for m in self._messages]}
+            if pending_sends:
+                # 새로고침 직전 보냈던 번호만 확인해요. 메시지·보관 파일·AI 입력에는 남기지 않아요.
+                snapshot["send_check"] = {
+                    "boot": self._state_boot,
+                    "saved": [number for number in pending_sends if (sid, number) in self._saved_sends],
+                    "at_limit": len(self._saved_sends) >= _MAX_STORED_MESSAGES,
+                }
+            return snapshot
 
     def _check_chat_room_locked(self, expected_sid: str | None) -> None:
         # 방마다 글 번호가 1부터 시작해요. 확인과 변경 사이에 방을 바꿀 수 없게 같은 잠금에서 봐요.
