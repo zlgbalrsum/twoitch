@@ -1,0 +1,57 @@
+/* 준비 화면. 색과 부품은 앱과 같은 것을 쓰고, 여기에는 이 화면의 배치만 있어요. */
+:root { --icon-mask-expandDown: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4'%3E%3Cpath d='m5 9 7 7 7-7'/%3E%3C/svg%3E"); }
+.prepare { display: flex; flex-direction: column; min-height: 100%; height: 100dvh; overflow: hidden; }
+
+.prepare-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 62px;
+  padding: 0 24px;
+  border-bottom: 2px solid var(--accent);
+  background: linear-gradient(105deg, color-mix(in srgb, var(--accent) 22%, var(--head)), var(--head) 74%);
+  color: var(--tw-strip-text);
+}
+.receiver { width: 34px; height: 34px; }
+.prepare-head b { font: italic 800 25px/1 var(--font); letter-spacing: -.02em; }
+.prepare-head i { color: var(--tw-strip-icon); }
+.prepare-head span { margin-inline-start: auto; color: var(--tw-strip-live); font: 700 12px/1 var(--font); letter-spacing: .14em; }
+.prepare-head span::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-inline-end: 7px; border-radius: 50%; background: currentColor; }
+.prepare[data-phase="failed"] .prepare-head span { color: var(--tw-strip-bad); }
+
+.prepare main { flex: 1 1 auto; display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 22px 24px; overflow: auto; }
+.prepare h1 { font: 700 26px/1.4 var(--air-headline); text-wrap: balance; word-break: keep-all; }
+.prepare h1:focus { outline: 0; }
+.prepare #text { white-space: pre-line; line-height: 1.65; word-break: keep-all; overflow-wrap: anywhere; }
+.prepare[data-phase="failed"] h1 { color: var(--red); }
+
+.prepare-steps { display: flex; gap: 6px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: var(--ds-text-small); }
+.prepare-steps li { flex: 1; padding-top: 7px; border-top: 3px solid var(--line2); }
+.prepare-steps li.is-done { border-color: var(--green); color: var(--text); }
+.prepare-steps li[aria-current] { border-color: var(--accent-icon); color: var(--title); font-weight: var(--ds-weight-bold); }
+
+/* 방송 전에 나오는 색 막대가 진행만큼 차올라요 */
+.prepare-bar { flex: none; height: 14px; border: 1px solid var(--line2); border-radius: 3px; background: var(--field); overflow: hidden; }
+.prepare-bar i { display: block; width: 100%; height: 100%; background: var(--tw-test-card); clip-path: inset(0 calc(100% - var(--done, 0%)) 0 0); }
+.prepare-bar.is-open i { --done: 100%; opacity: .6; }
+@media (prefers-reduced-motion: no-preference) {
+  .prepare-bar i { transition: clip-path .4s; }
+  .prepare-bar.is-open i { animation: stand-by 1.4s ease-in-out infinite alternate; }
+  @keyframes stand-by { from { opacity: .3; } to { opacity: .9; } }
+}
+
+#voices { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; }
+.voice-card { position: relative; display: block; padding: 11px 14px; border: 1px solid var(--line2); border-radius: var(--ds-radius-control); background: var(--panel); cursor: pointer; }
+.voice-card input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.voice-card b { display: block; color: var(--title); }
+.voice-card span { color: var(--muted); font-size: var(--ds-text-small); }
+.voice-card:hover { background: var(--panel2); }
+.voice-card:has(:checked) { border-color: var(--accent-icon); background: var(--accent-soft); box-shadow: inset 4px 0 var(--accent-icon); }
+.voice-card:has(:focus-visible) { outline: 2px solid var(--tw-focus); outline-offset: 2px; }
+
+#more { flex: none; }
+#log { max-height: 190px; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--ds-radius-control); background: var(--field); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.prepare > .btn-row { flex: none; flex-direction: row-reverse; justify-content: flex-start; flex-wrap: wrap; gap: 8px; padding: 12px 24px; border-top: 1px solid var(--line); }
+.prepare > .btn-row:empty { display: none; }
+@media (forced-colors: active) { .prepare-bar i { forced-color-adjust: none; } }

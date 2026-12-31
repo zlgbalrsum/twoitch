@@ -61,7 +61,7 @@
         const isOff = off.has(packOf.get(tile.dataset.stickerId) || BASE);
         if (tile.classList.contains("is-pack-off") === isOff) continue;
         tile.classList.toggle("is-pack-off", isOff);
-        const label = TWControls.titleOf(tile).replace(/ · 꺼 둔 묶음$/, "");
+        const label = (globalThis.TWControls?.titleOf(tile) ?? tile.title).replace(/ · 꺼 둔 묶음$/, "");
         tile.title = isOff ? `${label} · 꺼 둔 묶음` : label;
       }
     }

@@ -50,7 +50,7 @@
       if (node.tagName === "KBD") {
         node.textContent = key;
       } else if (node.tagName === "BUTTON") {
-        node.title = TWControls.titleOf(node).replace(/ \([^()]*\)$/, "") + (key ? ` (${key})` : "");
+        node.title = (globalThis.TWControls?.titleOf(node) ?? node.title).replace(/ \([^()]*\)$/, "") + (key ? ` (${key})` : "");
         if (key) node.setAttribute("aria-keyshortcuts", key.replace("Ctrl", "Control"));
         else node.removeAttribute("aria-keyshortcuts");
       } else {
