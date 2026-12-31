@@ -900,6 +900,14 @@
     }
   }
 
+  // 확인 창. 닫힌 창 안에 알림이 갇히지 않게 제자리로 옮겨요.
+  async function askUser(question) {
+    const answer = TWControls.ask(question);
+    const yes = await answer;
+    syncNoticeSlot();
+    return yes;
+  }
+
   function formatError(err) {
     if (!err) return "알 수 없는 오류가 발생했습니다.";
     if (typeof err === "string") return err;
@@ -1318,14 +1326,14 @@
 
   function setControlValueIfIdle(node, value, force = false) {
     if (!node) return;
-    if (!force && document.activeElement === node) return;
+    if (!force && isFocusInside(node)) return; // 펼친 목록에서는 초점이 그 안의 줄에 있어요.
     const next = String(value);
     if (node.value !== next) node.value = next;
   }
 
   function setCheckboxIfIdle(node, checked, force = false) {
     if (!node) return;
-    if (!force && document.activeElement === node) return;
+    if (!force && isFocusInside(node)) return; // 펼친 목록에서는 초점이 그 안의 줄에 있어요.
     const next = Boolean(checked);
     if (node.checked !== next) node.checked = next;
   }
@@ -1699,7 +1707,7 @@
     syncSourceStation();
     if (el.btnTheater) el.btnTheater.setAttribute("aria-pressed", isTheater ? "true" : "false");
     if (el.stageLabel) el.stageLabel.textContent = formatDockAspectLabel(state.dockAspect);
-    if (el.dockAspectSelect && document.activeElement !== el.dockAspectSelect && el.dockAspectSelect.value !== state.dockAspect) {
+    if (el.dockAspectSelect && !isFocusInside(el.dockAspectSelect) && el.dockAspectSelect.value !== state.dockAspect) {
       el.dockAspectSelect.value = state.dockAspect;
     }
     if (el.gameStage) el.gameStage.hidden = !isTheater;
@@ -1873,16 +1881,7 @@
     try {
       const data = await apiFetch("/api/fonts");
       const fonts = data && Array.isArray(data.fonts) ? data.fonts : [];
-      clearChildren(el.pcFontList);
-      const frag = document.createDocumentFragment();
-      for (const name of fonts) {
-        const clean = String(name || "").trim();
-        if (!clean) continue;
-        const opt = document.createElement("option");
-        opt.value = clean;
-        frag.appendChild(opt);
-      }
-      el.pcFontList.appendChild(frag);
+      TWControls.setFonts(fonts.map((name) => String(name || "").trim()).filter(Boolean));
       state.pcFontsLoaded = true;
     } catch (err) {
       if (notifyError) showToast(`PC 글꼴 목록을 불러오지 못했어요: ${formatError(err)}`, "warn");
@@ -3155,7 +3154,7 @@
       setRadioValue("promptMode", cfg.prompt_mode);
     }
 
-    if (cfg.output_lang !== undefined && (force || document.activeElement !== el.outputLanguage)) {
+    if (cfg.output_lang !== undefined && (force || !isFocusInside(el.outputLanguage))) {
       const lang = String(cfg.output_lang);
       for (const opt of el.outputLanguage.options) {
         if (opt.value === lang || opt.textContent === lang) {
@@ -3195,7 +3194,7 @@
     if (cfg.cooldown_sec !== undefined) setControlValueIfIdle(el.cooldownSec, String(cfg.cooldown_sec), force);
     if (cfg.threshold !== undefined) setControlValueIfIdle(el.diffThreshold, String(cfg.threshold), force);
     if (cfg.stability_sec !== undefined) setControlValueIfIdle(el.settleSec, String(cfg.stability_sec), force);
-    if (cfg.max_width !== undefined && (force || document.activeElement !== el.sendWidth)) {
+    if (cfg.max_width !== undefined && (force || !isFocusInside(el.sendWidth))) {
       const mw = String(cfg.max_width);
       for (const opt of el.sendWidth.options) {
         if (opt.value === mw) {
@@ -8099,7 +8098,7 @@
     const node = target || document.activeElement;
     if (!node || !node.tagName) return false;
     const tag = String(node.tagName).toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "OPTION") return true;
     return Boolean(node.isContentEditable);
   }
 
@@ -10401,7 +10400,7 @@
           return node;
         }));
       }
-      if (document.activeElement !== sel) sel.value = saved || "standard";
+      if (!isFocusInside(sel)) sel.value = saved || "standard";
       const cur = opts.find((o) => o.id === sel.value) || opts[0];
       const off = opts.find((o) => o.why);
       say.textContent = cur.why
@@ -10451,9 +10450,11 @@
     try {
       let res = await request(false);
       if (res.confirm) {
-        // 확인창이 늦게 열려도 다음 답의 요금을 바꾸지는 않아요.
-        if (chatRoomId() !== room || state.speedWaiting?.[job]?.wait_id !== waitId) return;
-        if (!window.confirm(res.confirm)) return;
+        // 확인 창이 늦게 열리거나 늦게 답해도 다음 답의 요금을 바꾸지는 않아요.
+        const waiting = () => chatRoomId() === room && state.speedWaiting?.[job]?.wait_id === waitId;
+        if (!waiting()) return;
+        if (!await askUser({ title: "지금 바로 받을까요?", text: res.confirm, yes: "보통 값으로 받기" })) return;
+        if (!waiting()) return void showToast("그사이 기다리던 답이 끝나서 새로 받지 않았어요.", "info");
         res = await request(true);
       }
       if (!res.accepted && res.reason) {
@@ -11231,7 +11232,7 @@
 
   // typed 가 false 면 빠른 말이에요. 입력칸에 쓰던 글은 보내기 전에도, 실패한 뒤에도 그대로 둬요.
   async function dispatchChatText(text, restoreOnError, typed = true) {
-    if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
+    if (state.sendingChat || state.sendAsking || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
     const room = chatRoomId();
     // 끊긴 직후 되살린 글을 두 번째 누름이 곧바로 다시 보내지 않게 해요.
     const kept = state.failedSends.get(room);
@@ -11253,10 +11254,29 @@
     const quick = !typed && !resend;
     if (retry && performance.now() < failed.until) return;
     const undone = lastEditedReceipt?.room === room && lastEditedReceipt?.text === text;
-    if ((undone || (retry && failed.ambiguous)) && !window.confirm("대화에 같은 글이 있어요. 답변 요금이 다시 들 수 있어요. 한 번 더 보낼까요?")) return;
     const sameRequest = retry && failed.uncertain;
-    if (sameRequest && text !== failed.text && failed.raw?.trim() !== failed.text
-      && !window.confirm("처음 보낸 글에는 스티커가 있어요. 스티커도 함께 다시 보낼까요?")) return;
+    const questions = [
+      (undone || (retry && failed.ambiguous)) && {
+        title: "한 번 더 보낼까요?", text: "대화에 같은 글이 있어요. 답변 요금이 다시 들 수 있어요.", yes: "한 번 더 보내기",
+      },
+      sameRequest && text !== failed.text && failed.raw?.trim() !== failed.text && {
+        title: "스티커도 함께 보낼까요?", text: "처음 보낸 글에는 스티커가 있어요. 스티커도 함께 다시 보내요.", yes: "함께 보내기",
+      },
+    ].filter(Boolean);
+    let changedInput = null; // 묻는 사이에 입력칸이 바뀌었으면 그 글을 지우지 않아요.
+    if (questions.length) {
+      state.sendAsking = true;
+      try {
+        for (const question of questions) if (!await askUser(question)) return;
+      } finally {
+        state.sendAsking = false;
+      }
+      if (chatRoomId() !== room) return void showToast("대화방이 바뀌어서 보내지 않았어요.", "info");
+      if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy) {
+        return void showToast("다른 답을 받는 중이라 보내지 않았어요. 잠시 뒤 다시 눌러 주세요.", "info");
+      }
+      if (el.chatInput.value !== input) changedInput = el.chatInput.value;
+    }
     if (lastEditedReceipt?.room === room && (typed || undone)) lastEditedReceipt = null;
     // 직접 친 글을 지우고 다른 빠른 말을 쓰면 앞 글은 그만둔 거예요.
     if (!quick || keptAgain || (!input && kept?.raw)) state.failedSends.delete(room);
@@ -11290,7 +11310,7 @@
     el.btnSend.disabled = true;
     if (el.btnStickerPicker) el.btnStickerPicker.disabled = true;
     if (!quick) {
-      el.chatInput.value = tail;
+      el.chatInput.value = changedInput ?? tail;
       autoResizeInput();
     }
     state.autoFollow = true;
@@ -11529,11 +11549,15 @@
       // 먼저 무엇이 바뀌는지만 물어보고, 덮는 것은 확인한 뒤에 해요.
       const plan = await apiFetch("/api/config/import?preview=1", { method: "POST", body: parsed });
       const count = plan.applied_keys.length;
-      if (count > 0 && !window.confirm(`설정 ${count}개가 이 파일의 값으로 바뀌어요. 지금 설정은 사본으로 남겨 둬요.\n불러올까요?`)) return;
+      if (count > 0 && !await askUser({
+        title: "설정을 불러올까요?", text: `설정 ${count}개가 이 파일의 값으로 바뀌어요.\n지금 설정은 사본으로 남겨 둬요.`, yes: "불러오기",
+      })) return;
       const lines = plan.addresses.map((a) => `${ADJUST_LABELS[a.field] || a.field}: ${a.from || "공식 주소"} → ${a.to || "공식 주소"}`);
-      const withAddresses = lines.length > 0 && window.confirm(
-        `이 파일은 AI 서버 주소도 바꿔요. 아는 주소일 때만 바꾸세요. 화면과 대화가 그 서버로 가요(저장된 키는 보내지 않아요).\n\n${lines.join("\n")}\n\n주소도 바꿀까요? 「취소」를 누르면 주소는 그대로 둬요.`
-      );
+      const withAddresses = lines.length > 0 && await askUser({
+        title: "AI 서버 주소도 바꿀까요?",
+        text: `아는 주소일 때만 바꾸세요. 화면과 대화가 그 서버로 가요(저장된 키는 보내지 않아요).\n\n${lines.join("\n")}`,
+        yes: "주소도 바꾸기", no: "주소는 그대로",
+      });
       if (count === 0 && !withAddresses) {
         showToast(lines.length > 0 ? "주소는 바꾸지 않았어요." : "지금 설정과 같아서 바꿀 것이 없어요.", "info");
         return;
@@ -12616,6 +12640,9 @@
       const file = el.vertexSaFile.files && el.vertexSaFile.files[0];
       handleVertexSaFile(file);
     });
+    const saZone = document.getElementById("vertexSaDropzone");
+    ["dragenter", "dragover"].forEach((name) => saZone.addEventListener(name, () => saZone.classList.add("is-dragover")));
+    ["dragleave", "drop"].forEach((name) => saZone.addEventListener(name, () => saZone.classList.remove("is-dragover"))); // 놓은 파일은 칸이 받아서 change 로 알려요.
     el.btnClearVertexSa.addEventListener("click", clearVertexSa);
     el.btnClearVertexProxyKey.addEventListener("click", clearVertexProxyKey);
 
@@ -12939,6 +12966,7 @@
       fns.add(fn);
       return () => fns.delete(fn);
     },
+    ask: askUser, // ({ title, text, yes, no, danger }) → 하겠다고 했는지. 취소 · Esc · 바깥 누르기는 false 예요
     toast: showToast, // (글, "ok" | "info" | "warn" | "err")
     slot: (name) => document.querySelector(`[data-slot="${name}"]`),
     reveal: revealPanel, // (설정 패널, 초점 둘 것) 옆창을 열고 그 탭의 그 자리로 가요
@@ -12947,6 +12975,7 @@
   /* ---------- Bootstrap ---------- */
 
   async function init() {
+    TWControls.useToast(showToast);
     restoreDrafts();
     restoreDisplayPrefs();
     initSidebar();

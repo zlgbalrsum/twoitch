@@ -61,7 +61,7 @@
         const isOff = off.has(packOf.get(tile.dataset.stickerId) || BASE);
         if (tile.classList.contains("is-pack-off") === isOff) continue;
         tile.classList.toggle("is-pack-off", isOff);
-        const label = tile.title.replace(/ · 꺼 둔 묶음$/, "");
+        const label = TWControls.titleOf(tile).replace(/ · 꺼 둔 묶음$/, "");
         tile.title = isOff ? `${label} · 꺼 둔 묶음` : label;
       }
     }
@@ -196,8 +196,12 @@
   async function remove(id) {
     const pack = packs.find((p) => p.id === id);
     if (!pack || busy) return;
-    const ask = `「${pack.name}」 묶음과 스티커 ${pack.count}개를 뺄까요?\n옛 대화에 나온 이 스티커도 안 보이게 돼요. 다시 쓸 거면 끄기만 하거나 먼저 내보내 두세요.`;
-    if (!window.confirm(ask)) return;
+    if (!await TW.ask({
+      title: "스티커 묶음을 뺄까요?",
+      text: `「${pack.name}」 묶음과 스티커 ${pack.count}개를 빼요.\n옛 대화에 나온 이 스티커도 안 보이게 돼요. 다시 쓸 거면 끄기만 하거나 먼저 내보내 두세요.`,
+      yes: "묶음 빼기", danger: true,
+    })) return;
+    if (!packs.some((p) => p.id === id)) return void TW.toast("그사이 묶음이 이미 빠졌어요.", "info");
     await work("빼는 중...", async () => {
       await saving;
       await TW.apiFetch("/api/stickerpacks/delete", { method: "POST", body: { id } });

@@ -55,6 +55,7 @@
   <link rel="stylesheet" href="./icons.css">
   <link rel="stylesheet" href="./parts.css">
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./controls.css">
   <link rel="stylesheet" href="./features/capture.css">
   <link rel="stylesheet" href="./features/voicefast.css">
   <link rel="stylesheet" href="./features/stickerpacks.css">
@@ -397,7 +398,10 @@
                     <label class="field-label" for="vertexSaFile">서비스 계정 JSON</label>
                     <button type="button" class="link-btn" id="btnClearVertexSa">JSON 지우기</button>
                   </div>
-                  <input type="file" id="vertexSaFile" class="file-control" accept=".json">
+                  <div class="dropzone" id="vertexSaDropzone">
+                    <span class="dropzone-title">JSON 파일을 여기에 끌어 놓거나 클릭</span>
+                    <input type="file" id="vertexSaFile" class="dropzone-input" accept=".json" title="" aria-describedby="vertexSaStatus">
+                  </div>
                   <span class="hint mono" id="vertexSaStatus">등록된 JSON 없음</span>
                   <div data-slot="keyvault-vertex"></div>
                 </div>
@@ -488,7 +492,7 @@
                 <div class="dropzone" id="cardDropzone" role="button" tabindex="0" aria-label="캐릭터 카드 파일을 끌어 놓거나 눌러서 선택">
                   <span class="dropzone-title">파일을 여기에 끌어 놓거나 클릭</span>
                   <span class="dropzone-sub">PNG · JSON · TXT · MD</span>
-                  <input type="file" id="cardFileInput" class="dropzone-input" accept=".png,.json,.txt,.md" tabindex="-1">
+                  <input type="file" id="cardFileInput" class="dropzone-input" accept=".png,.json,.txt,.md" tabindex="-1" title="">
                 </div>
               </div>
 
@@ -952,10 +956,10 @@
 
               <div class="field" id="customFontWrap" hidden>
                 <div class="input-row custom-font-row">
-                  <input type="text" id="customFont" class="control" list="pcFontList" maxlength="80" autocomplete="off" placeholder="예: Pretendard, 나눔고딕, 리디바탕" aria-label="PC 글꼴 이름">
+                  <input type="text" id="customFont" class="control" maxlength="80" autocomplete="off" placeholder="예: Pretendard, 나눔고딕, 리디바탕" aria-label="PC 글꼴 이름">
                   <button type="button" class="btn btn-sm" id="btnApplyCustomFont">적용</button>
                 </div>
-                <datalist id="pcFontList"></datalist>
+                <div class="font-list" id="pcFontList" role="listbox" aria-label="PC에 설치된 글꼴" hidden></div>
                 <span class="hint">내 PC에 설치된 글꼴 이름을 고르거나 입력해요.</span>
               </div>
 
@@ -1144,7 +1148,7 @@
                 <div class="dropzone sticker-dropzone" id="stickerDropzone" role="button" tabindex="0" aria-label="스티커 이미지를 끌어 놓거나 눌러서 여러 장 선택">
                   <span class="dropzone-title">이미지를 끌어 놓거나 클릭</span>
                   <span class="dropzone-sub">PNG · JPG · WEBP · GIF (여러 장 가능)</span>
-                  <input type="file" id="stickerFileInput" class="dropzone-input" multiple accept="image/png,image/jpeg,image/webp,image/gif" tabindex="-1">
+                  <input type="file" id="stickerFileInput" class="dropzone-input" multiple accept="image/png,image/jpeg,image/webp,image/gif" tabindex="-1" title="">
                 </div>
                 <span class="hint" id="stickerStatus">총 0개 스티커</span>
               </div>
@@ -1854,6 +1858,7 @@
   <script src="./brand.js" defer></script>
   <script src="./icons.js" defer></script>
   <script src="./icon-motion.js" defer></script>
+  <script src="./controls.js" defer></script>
   <script src="./app.js" defer></script>
   <script src="./features/capture.js" defer></script>
   <script src="./features/voicefast.js" defer></script>
