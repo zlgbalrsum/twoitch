@@ -11778,7 +11778,9 @@
       el.btnQuickChips.addEventListener("click", () => {
         state.quickChipsOpen = !state.quickChipsOpen;
         writeStorage(LS_KEYS.quickChipsOpen, state.quickChipsOpen ? "1" : "0");
+        const atEnd = state.autoFollow && el.chatList.childElementCount;
         renderQuickChips();
+        if (atEnd) scrollToBottom(false); // 단추 줄이 마지막 글을 가리지 않게 해요.
       });
     }
     if (el.chkTtsEnabled) {
