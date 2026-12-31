@@ -372,6 +372,12 @@ def show(work: Prepare, opener: Any = _open_window) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(work, key))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    for old in Path(tempfile.gettempdir()).glob("twoitch-prepare-*"):  # 지난번에 바로 못 지운 준비용 폴더예요.
+        try:
+            if not old.is_symlink() and time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
     profile = Path(tempfile.mkdtemp(prefix="twoitch-prepare-"))
     window = None
     try:
@@ -391,7 +397,7 @@ def show(work: Prepare, opener: Any = _open_window) -> None:
                 window.terminate()
         server.shutdown()
         server.server_close()
-        for _ in range(12):
+        for _ in range(60):  # 브라우저가 파일을 놓을 때까지 창 없이 기다려요.
             shutil.rmtree(profile, ignore_errors=True)
             if not profile.exists():
                 break
