@@ -1445,13 +1445,20 @@ class WatcherEngine:
         now.update({("features", name): val for name, val in state["features"].items()})
         now[("sessions",)] = [room["id"] for room in state["sessions"]]
         now.update({("sessions", room["id"]): room for room in state["sessions"]})
-        for gone in self._state_values.keys() - now.keys():
-            now[gone] = None
+        gone = self._state_values.keys() - now.keys()
+        for part in gone:
+            # 사라진 방은 새 방 순서로 알려. 기능만 빈 값으로 남겨야 해.
+            if part[0] != "sessions":
+                now[part] = None
         changed = [part for part, val in now.items() if part not in self._state_values or self._state_values[part] != val]
         if changed:
             self._state_rev += 1
             self._state_values = now
-            self._state_key_revs = {**self._state_key_revs, **dict.fromkeys(changed, self._state_rev)}
+            revs = {**self._state_key_revs, **dict.fromkeys(changed, self._state_rev)}
+            for part in gone:
+                if part[0] == "sessions":
+                    revs.pop(part, None)
+            self._state_key_revs = revs
         return {**state, "state_boot": self._state_boot, "state_rev": self._state_rev}
 
     def state_since(self, state: dict[str, Any], boot: str, rev: int) -> dict[str, Any]:

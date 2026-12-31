@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextlib
 import json
 import queue
@@ -13,7 +14,7 @@ import time
 from typing import Any
 
 from ..livechat import Gone, Item, Reader, Said, Trouble, chzzk, twitch
-from ..livechat.digest import Digest
+from ..livechat.digest import AGE_SEC, Digest
 
 DEFAULTS: dict[str, Any] = {
     "livechat_enabled": False,
@@ -24,6 +25,7 @@ DEFAULTS: dict[str, Any] = {
 }
 PLATFORMS = ("twitch", "chzzk")
 _PUSH_SEC = 1.0
+_SEEN_LIMIT = 2048
 _OVERLAY_SEC = 3.0  # 채팅이 빨라도 캐릭터 대사가 밀려나지 않게 뜸하게 띄워요.
 
 
@@ -60,6 +62,7 @@ class _Live:
         self._captions: dict[str, tuple[float, str, str]] = {}
         self._save_lock = threading.Lock()  # 등록 값을 읽고 고쳐 쓰는 동안만. 고리에서는 잡지 않아요.
         self._digest = Digest()
+        self._seen: OrderedDict[str, float] = OrderedDict()
         self._reader: Reader | None = None
         self._want: tuple[Any, ...] | None = None
         self._round = 0  # 등록 값이나 로그인을 사용자가 바꿀 때마다 올려 새로 붙게 해요.
@@ -132,6 +135,7 @@ class _Live:
             self._reader.stop()
             self._reader = None
         self._digest.clear()
+        self._seen.clear()
         self._remove_captions_locked()
         self._shown_at = 0.0
 
@@ -154,6 +158,7 @@ class _Live:
                 self._digest.clear()  # 끊긴 동안 지워진 글을 알 수 없어요.
                 self._remove_captions_locked()
             if level == "err":
+                self._seen.clear()
                 self._reader = None
         self.push(force=True)
 
@@ -162,9 +167,19 @@ class _Live:
         with self._lock:
             if self._closed or reader is not self._reader:
                 return
+            # 잠깐 끊겼다 다시 온 글도 한 번만 써. 본문은 남기지 않아.
+            now = time.monotonic()
+            while self._seen and next(iter(self._seen.values())) <= now:
+                self._seen.popitem(last=False)
             if isinstance(item, Said):
                 if not cfg.get("livechat_enabled") or cfg.get("pilot_enabled") or self._plan(cfg)[0] != self._want:
                     return
+                if item.id:
+                    if item.id in self._seen:
+                        return
+                    self._seen[item.id] = now + AGE_SEC
+                    if len(self._seen) > _SEEN_LIMIT:
+                        self._seen.popitem(last=False)
                 text = self._digest.add(item)
                 if text:
                     self._show_locked(text, item, cfg)
@@ -188,8 +203,18 @@ class _Live:
                     continue
                 self._captions.pop(mid)
                 for q in overlay._open:
-                    with contextlib.suppress(queue.Full):
-                        q.put_nowait(("message_deleted", {"id": mid}))
+                    # 아직 기다리는 자막은 보내지 않아. 이미 보냈으면 지우기를 먼저 알려.
+                    with q.mutex:
+                        if q.queue and q.queue[0][0] is None:
+                            continue
+                        for i, (event, data) in enumerate(q.queue):
+                            if event == "message" and data.get("id") == mid:
+                                del q.queue[i]
+                                q.not_full.notify()
+                                break
+                        else:
+                            q.queue.appendleft(("message_deleted", {"id": mid}))
+                            q.not_empty.notify()
 
     def _show_locked(self, text: str, item: Said, cfg: dict[str, Any]) -> None:
         """방송 자막 화면에만 보내요. 대화 기록에는 남지 않아요."""

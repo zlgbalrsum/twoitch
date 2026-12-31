@@ -943,7 +943,7 @@
       if (toggles.enabled !== ttsSwitchEdits.enabled) payload.tts_enabled = state.ttsEnabled;
       if (toggles.auto !== ttsSwitchEdits.auto) payload.tts_auto_play = state.ttsAutoPlay;
       if (voiceWriteCount || toggles.voices !== ttsSwitchEdits.voices) delete payload.tts_voice_map;
-      noteConfig(payload);
+      if (!options.configStillCurrent || options.configStillCurrent()) noteConfig(payload);
     }
     return payload;
   }
@@ -9618,6 +9618,18 @@
     return true;
   }
 
+  function forgetEvictedSpeaker(row) {
+    if (!row.classList.contains("msg-ai") || row.classList.contains("msg-draft")) return false;
+    const name = normalizeSpeakerName(row.dataset.speaker);
+    if (!name) return false;
+    for (const other of el.chatList.children) {
+      if (other.dataset.speaker && !other.classList.contains("msg-draft") &&
+          normalizeSpeakerName(other.dataset.speaker) === name) return false;
+    }
+    state.speakers = state.speakers.filter(speaker => speaker !== name);
+    return true;
+  }
+
   function highlightSearch(focused, query) {
     // 글꼴·스티커·선택한 글을 건드리지 않고, 지금 찾아간 줄의 일치한 낱말만 칠해요.
     const highlights = window.CSS?.highlights;
@@ -10789,12 +10801,9 @@
     }
     const follow = state.autoFollow || isNearBottom();
     const role = String(msg.role || "assistant").toLowerCase();
-    if (role !== "user" && role !== "system" && role !== "error") {
-      if (registerSpeaker(msg.speaker || "동행")) {
-        renderSpeakerBar();
-        renderAvatarPanel();
-      }
-    }
+    const previousSpeaker = state.activeSpeaker;
+    let speakersChanged = role !== "user" && role !== "system" && role !== "error" &&
+      registerSpeaker(msg.speaker || "동행");
     const grouped = shouldGroupWithPrev(msg);
     const node = buildMessageNode(msg, { animate: true, grouped });
     const draft = trailingDrafts()[0];
@@ -10809,11 +10818,13 @@
         state.seenMsgIds.delete(removed.dataset.msgKey);
       }
       el.chatList.removeChild(removed);
+      if (forgetEvictedSpeaker(removed)) speakersChanged = true;
       ungroupMessageRowIfNeeded(next, null);
     }
     recordLastRenderedMsg(msg);
-    if (el.chatList.children.length === 1) renderSpeakerBar();
-    if (state.chatSearchQuery) applySpeakerFilter();
+    if (speakersChanged || el.chatList.children.length === 1) renderSpeakerBar();
+    if (speakersChanged) renderAvatarPanel();
+    if (state.chatSearchQuery || previousSpeaker !== state.activeSpeaker) applySpeakerFilter();
     syncRegenerateButtons();
     updateEmptyBanner();
     if (shouldScroll) {
@@ -11509,6 +11520,11 @@
       if (isReconnect) {
         clearMessageDrafts();
         loadMessages({ preserveView: true }); // 상태는 이 연결이 맨 먼저 통째로 보내 줘요
+        // 끊긴 사이 바뀐 기능 설정을 받아. 새 연결이나 나중에 저장한 값이 먼저야.
+        const previous = featureHooks.config.last;
+        apiFetch("/api/config", {
+          configStillCurrent: () => state.sse === es && featureHooks.config.last === previous,
+        }).catch(() => {});
       } else {
         syncTopStatusPill();
       }
