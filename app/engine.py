@@ -5568,11 +5568,13 @@ class WatcherEngine:
                 self._pilot_last_error = err_msg
                 self._pilot_last_action = {"type": "wait", "speaker": spk, "reason": "유효한 행동 없음", "status": "skipped", "error": err_msg, "ts": ts, "ts_ms": ts_ms}
                 self._record_pilot_history_locked({"type": "wait", "reason": "유효한 행동 없음"}, "skipped", error=err_msg)
-                if job.get("pilot_from_chat"):
+                from_chat = bool(job.get("pilot_from_chat"))
+                if from_chat:
                     self._pilot_resume_auto_after_pending = False
-                self._pilot_consec_errors += 1
+                else:  # 채팅에 대답만 한 것은 자동 진행의 실패로 세지 않아요.
+                    self._pilot_consec_errors += 1
                 err_cnt = self._pilot_consec_errors
-                gave_up = bool(self._pilot_auto_running and err_cnt >= _PILOT_MAX_CONSEC_ERRORS)
+                gave_up = bool(not from_chat and self._pilot_auto_running and err_cnt >= _PILOT_MAX_CONSEC_ERRORS)
                 if gave_up:  # 움직이지도 못하면서 한도까지 요청만 보내지 않게 해요.
                     self._pilot_epoch += 1
                     self._pilot_auto_running = False

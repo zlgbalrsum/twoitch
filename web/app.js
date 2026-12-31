@@ -810,6 +810,7 @@
     sendingChat: false,
     pendingSend: null,
     failedSends: new Map(),
+    quickSends: [], // 빠른 말의 실패 기록이에요. 입력칸 글과 섞지 않게 따로 둬요.
     loadingCard: false,
     modelsByProvider: {
       openai_compat: { loaded: false, loading: false, items: [], source: "", warning: "", keyMode: "", requestSeq: 0 },
@@ -1981,8 +1982,14 @@
     const sends = [...receipts].filter(([room, failed]) => failed.uncertain && composer.has(room));
     // 전송 직후 새로고침하면 오류 처리보다 먼저 여기로 와요. 아직 도착을 못 본 글과
     // 입력칸을 비운 사이 새로 쓴 글을 나눠 두고, 나중에 앞 글의 접수만 확인해요.
+    const quicks = state.quickSends.filter(failed => failed.uncertain);
     const waiting = state.pendingSend;
-    if (waiting?.room && waiting.raw && !waiting.seen) {
+    if (waiting?.room && waiting.quick && !waiting.seen) {
+      quicks.push({
+        room: waiting.room, id: waiting.id, text: waiting.text, uncertain: true,
+        target: waiting.target, attach: waiting.attach, after: waiting.after, boot: waiting.boot,
+      });
+    } else if (waiting?.room && waiting.raw && !waiting.seen) {
       const next = composer.get(waiting.room) || "";
       const restored = next ? waiting.raw + "\n" + next : waiting.raw;
       composer.set(waiting.room, restored);
@@ -1993,8 +2000,8 @@
       }]);
     }
     try {
-      if (composer.size || notes.length) {
-        window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes, sends }));
+      if (composer.size || notes.length || quicks.length) {
+        window.sessionStorage.setItem(DRAFTS_KEY, JSON.stringify({ composer: [...composer], notes, sends, quicks }));
       } else window.sessionStorage.removeItem(DRAFTS_KEY);
     } catch {
       // 저장이 막혀 있으면 지금처럼 화면이 열려 있는 동안만 기억해요.
@@ -2008,6 +2015,7 @@
       state.composerDrafts = new Map(kept.composer || []);
       state.noteDrafts = new Map(kept.notes || []);
       state.failedSends = new Map((kept.sends || []).map(([room, failed]) => [room, { ...failed, until: 0 }]));
+      state.quickSends = (kept.quicks || []).map(failed => ({ ...failed, until: 0 }));
     } catch {
       // 읽지 못하면 빈 칸으로 시작해요.
     }
@@ -5898,6 +5906,8 @@
     if (readingFeatureConfig) return;
     readingFeatureConfig = true;
     while (needFeatureConfig) {
+      // 막대를 끄는 동안 바뀐 것은 잠깐 모아 한 번에 읽어요.
+      await new Promise(done => window.setTimeout(done, 250));
       needFeatureConfig = false;
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 4000);
@@ -10890,8 +10900,10 @@
   function isCurrentRoomList(res) {
     const room = res.state?.active_session_id;
     // 방 전환 응답에는 전송 확인이 없어요. 보류 중인 글이 있으면 목록에서 번호도 확인해요.
+    const current = room || state.activeSessionId;
     return Array.isArray(res.messages) && (!room || room === state.activeSessionId)
-      && !state.failedSends.get(room || state.activeSessionId)?.uncertain;
+      && !state.failedSends.get(current)?.uncertain
+      && !state.quickSends.some(failed => failed.room === current && failed.uncertain);
   }
 
   function beginChatRoom(room, previous = state.messagesSessionId) {
@@ -11082,7 +11094,7 @@
     state.messagesLoad = load;
     let rendering = false;
     try {
-      const pendingSends = [...state.failedSends].filter(([room, f]) => (!load.room || room === load.room)
+      const pendingSends = [...state.failedSends, ...state.quickSends.map(f => [f.room, f])].filter(([room, f]) => (!load.room || room === load.room)
         && f.uncertain && /^[a-z0-9-]{1,64}$/.test(f.id)).slice(-32).map(([, f]) => f.id);
       const data = await apiFetch("/api/chat/messages", { signal: load.controller.signal, pendingSends });
       if (state.messagesLoad !== load) return;
@@ -11150,23 +11162,40 @@
     // 복원한 다음에 도착 알림이 와도 그사이 손으로 바꾼 글은 건드리지 않아요.
     const failed = state.failedSends.get(room);
     if (failed && msg._send_id === failed.id) clearDeliveredDraft(room, failed);
+    state.quickSends = state.quickSends.filter(quick => quick.id !== msg._send_id);
+  }
+
+  function sendArrived(failed, list, check) {
+    return (Array.isArray(check?.saved) && check.saved.includes(failed.id))
+      || list.some(msg => msg?.role === "user" && msg._send_id === failed.id);
   }
 
   // 다른 탭에서 같은 글을 쓸 수 있어요. 서버가 전송 번호를 잊었다면 확인 없이 지우지 않아요.
+  function sendLooksRepeated(failed, list, check) {
+    if (failed.ambiguous || !check?.boot || !failed.boot || failed.after == null) return false;
+    if (failed.boot === check.boot && !check.at_limit) return false;
+    const before = failed.after ? list.findIndex(msg => String(msg?.id) === failed.after) : -1;
+    if (failed.after && before < 0) return false;
+    return list.slice(before + 1).some(msg => msg?.role === "user" && !msg._send_id && msg.text === failed.text);
+  }
+
   function settleReloadedSend(room, list, check) {
+    state.quickSends = state.quickSends.filter(quick => {
+      if (quick.room !== room || !quick.uncertain) return true;
+      if (sendArrived(quick, list, check)) {
+        dismissSendNotice(room, quick.id);
+        return false;
+      }
+      if (sendLooksRepeated(quick, list, check)) quick.ambiguous = true;
+      return true;
+    });
     const failed = state.failedSends.get(room);
     if (!failed?.uncertain) return;
-    const arrived = (Array.isArray(check?.saved) && check.saved.includes(failed.id))
-      || list.some(msg => msg?.role === "user" && msg._send_id === failed.id);
-    if (arrived) {
+    if (sendArrived(failed, list, check)) {
       if (clearDeliveredDraft(room, failed)) showToast("앞서 보낸 글은 이미 도착해서 입력칸에서 뺐어요.", "info");
       return;
     }
-    if (failed.ambiguous || !check?.boot || !failed.boot || failed.after == null) return;
-    if (failed.boot === check.boot && !check.at_limit) return;
-    const before = failed.after ? list.findIndex(msg => String(msg?.id) === failed.after) : -1;
-    if (failed.after && before < 0) return;
-    if (!list.slice(before + 1).some(msg => msg?.role === "user" && !msg._send_id && msg.text === failed.text)) return;
+    if (!sendLooksRepeated(failed, list, check)) return;
     failed.ambiguous = true;
     showToast("대화에 같은 글이 있어요. 다시 보내기 전에 확인해 주세요.", "warn");
   }
@@ -11192,19 +11221,27 @@
     return settled;
   }
 
-  // typed 가 false 면 빠른 말이에요. 입력칸에 쓰던 글은 그대로 둬요.
+  // typed 가 false 면 빠른 말이에요. 입력칸에 쓰던 글은 보내기 전에도, 실패한 뒤에도 그대로 둬요.
   async function dispatchChatText(text, restoreOnError, typed = true) {
     if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
     const room = chatRoomId();
     // 끊긴 직후 되살린 글을 두 번째 누름이 곧바로 다시 보내지 않게 해요.
-    const failed = state.failedSends.get(room);
-    if ((!room && state.failedSends.size) || (failed?.uncertain && (!state.messagesSessionId || state.roomNeedsList))) {
+    const kept = state.failedSends.get(room);
+    const unsure = kept?.uncertain || state.quickSends.some(quick => quick.room === room && quick.uncertain);
+    if ((!room && (state.failedSends.size || state.quickSends.length)) || (unsure && (!state.messagesSessionId || state.roomNeedsList))) {
       if (!state.messagesLoad) loadMessages({ preserveView: true });
       showToast("앞서 보낸 글을 확인하고 있어요. 대화가 보이면 다시 보내 주세요.", "info");
       return;
     }
-    const retry = failed && (failed.text === text ||
-      (failed.restored === restoreOnError && text === restoreOnError.trim() && failed.raw));
+    const keptAgain = kept && (kept.text === text ||
+      (typed && kept.restored === restoreOnError && text === restoreOnError.trim() && kept.raw));
+    const failed = keptAgain ? kept : state.quickSends.find(quick => quick.room === room && quick.text === text);
+    const retry = Boolean(failed);
+    // 직접 쳐서 실패한 글이 입력칸에 그대로 있으면, 같은 빠른 말을 눌러도 그 글을 다시 보내는 거예요.
+    const input = el.chatInput.value;
+    const resend = !typed && keptAgain && (input === kept.restored || input.trim() === text);
+    if (resend) restoreOnError = input === kept.restored ? kept.raw : input;
+    const quick = !typed && !resend;
     if (retry && performance.now() < failed.until) return;
     const undone = lastEditedReceipt?.room === room && lastEditedReceipt?.text === text;
     if ((undone || (retry && failed.ambiguous)) && !window.confirm("대화에 같은 글이 있어요. 답변 요금이 다시 들 수 있어요. 한 번 더 보낼까요?")) return;
@@ -11212,10 +11249,12 @@
     if (sameRequest && text !== failed.text && failed.raw?.trim() !== failed.text
       && !window.confirm("처음 보낸 글에는 스티커가 있어요. 스티커도 함께 다시 보낼까요?")) return;
     if (lastEditedReceipt?.room === room && (typed || undone)) lastEditedReceipt = null;
-    if (typed || retry || failed?.typed === false || !el.chatInput.value) state.failedSends.delete(room);
+    if (!quick || keptAgain) state.failedSends.delete(room);
+    state.quickSends = state.quickSends.filter(old => old.room !== room || old.text !== text);
     const id = sameRequest ? failed.id : (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"));
-    const tail = !typed ? (failed?.typed === false && el.chatInput.value === failed.restored ? failed.tail : el.chatInput.value)
-      : sameRequest && text !== failed.text ? failed.tail : "";
+    const tail = quick ? input
+      : resend ? (input === kept.restored ? kept.tail : "")
+        : sameRequest && text !== failed.text ? failed.tail : "";
     // 같은 번호에는 처음 보냈던 내용만 써요. 기다리며 쓴 뒷글은 계속 입력칸에 둬요.
     if (sameRequest && text !== failed.text) {
       text = failed.text;
@@ -11230,7 +11269,7 @@
     const attach = Boolean(el.chkAttachScreen.checked && (!sameRequest || (failed.attach && failed.target === target)));
     const pending = {
       id, room, seen: false, wake: null, text: sameRequest ? failed.text : text, raw: restoreOnError,
-      after, target, attach, boot: known.boot,
+      after, target, attach, boot: known.boot, quick,
     };
     state.pendingSend = pending;
     state.pilotComposing = false;
@@ -11240,8 +11279,10 @@
     syncRegenerateButtons();
     el.btnSend.disabled = true;
     if (el.btnStickerPicker) el.btnStickerPicker.disabled = true;
-    el.chatInput.value = tail;
-    autoResizeInput();
+    if (!quick) {
+      el.chatInput.value = tail;
+      autoResizeInput();
+    }
     state.autoFollow = true;
 
     let rejected = false;
@@ -11258,7 +11299,7 @@
       }
       if (sameRequest) dismissSendNotice(room, id);
       if (res.already_saved) {
-        showToast(tail ? "앞 글은 이미 도착해서 새 글만 입력칸에 남겼어요." : "이미 도착한 글이라 다시 보내지 않았어요.", "info");
+        showToast(tail && !quick ? "앞 글은 이미 도착해서 새 글만 입력칸에 남겼어요." : "이미 도착한 글이라 다시 보내지 않았어요.", "info");
       }
       if (state.flexOnce === way) state.flexOnce = null;
       renderSpeed();
@@ -11277,16 +11318,18 @@
         showToast("글은 대화에 도착했어요. 답을 받는 중인지 확인해 주세요.", "info");
         return;
       }
-      const nextDraft = roomDraft(room);
-      if (restoreOnError) restoreFailedDraft(restoreOnError, room);
       const uncertain = !rejected && (!err.status || err.status >= 500);
-      // 빠른 말이 실패해도 입력칸에 남아 있던 앞 글의 전송 번호는 잊지 않아요.
-      if (typed || !state.failedSends.has(room)) state.failedSends.set(room, {
-        typed, id, text: sameRequest ? failed.text : text, raw: restoreOnError,
-        restored: roomDraft(room), tail: nextDraft,
-        uncertain, target, attach, after, boot: pending.boot,
+      const record = {
+        id, text: sameRequest ? failed.text : text, uncertain, target, attach, after, boot: pending.boot,
         until: performance.now() + SEND_REPEAT_MS,
-      });
+      };
+      if (quick) {
+        state.quickSends.push({ ...record, room });
+      } else {
+        const nextDraft = roomDraft(room);
+        if (restoreOnError) restoreFailedDraft(restoreOnError, room);
+        state.failedSends.set(room, { ...record, raw: restoreOnError, restored: roomDraft(room), tail: nextDraft });
+      }
       if (err.status === 409 && room === chatRoomId()) syncState();
       showToast(rejected || err.status ? `전송 실패: ${formatError(err)}`
         : "전송 결과를 확인하지 못했어요. 대화에 글이 있는지 먼저 확인해 주세요.", "err", uncertain ? { room, id } : null);
