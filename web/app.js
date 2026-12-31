@@ -99,6 +99,7 @@
   const MSG_DELETE_CONFIRM_MS = 3000;
   const DELETE_CONFIRM_GAP_MS = 400;
   const SEND_REPEAT_MS = 400;
+  const QUICK_RETRY_MS = 120000; // 이보다 나중에 누른 같은 빠른 말은 다시 보내기가 아니라 새 말이에요.
   const SERVER_GONE_MS = 6000;
   const SERVER_GONE_TEXT = "투위치가 꺼졌어요. run.bat 을 다시 실행해 주세요.";
   const MSG_EDIT_MAX = 12000;
@@ -1982,11 +1983,11 @@
     const sends = [...receipts].filter(([room, failed]) => failed.uncertain && composer.has(room));
     // 전송 직후 새로고침하면 오류 처리보다 먼저 여기로 와요. 아직 도착을 못 본 글과
     // 입력칸을 비운 사이 새로 쓴 글을 나눠 두고, 나중에 앞 글의 접수만 확인해요.
-    const quicks = state.quickSends.filter(failed => failed.uncertain);
+    const quicks = recentQuickSends().filter(failed => failed.uncertain);
     const waiting = state.pendingSend;
     if (waiting?.room && waiting.quick && !waiting.seen) {
       quicks.push({
-        room: waiting.room, id: waiting.id, text: waiting.text, uncertain: true,
+        room: waiting.room, id: waiting.id, text: waiting.text, uncertain: true, at: Date.now(),
         target: waiting.target, attach: waiting.attach, after: waiting.after, boot: waiting.boot,
       });
     } else if (waiting?.room && waiting.raw && !waiting.seen) {
@@ -10903,7 +10904,7 @@
     const current = room || state.activeSessionId;
     return Array.isArray(res.messages) && (!room || room === state.activeSessionId)
       && !state.failedSends.get(current)?.uncertain
-      && !state.quickSends.some(failed => failed.room === current && failed.uncertain);
+      && !recentQuickSends().some(failed => failed.room === current && failed.uncertain);
   }
 
   function beginChatRoom(room, previous = state.messagesSessionId) {
@@ -11094,7 +11095,7 @@
     state.messagesLoad = load;
     let rendering = false;
     try {
-      const pendingSends = [...state.failedSends, ...state.quickSends.map(f => [f.room, f])].filter(([room, f]) => (!load.room || room === load.room)
+      const pendingSends = [...recentQuickSends().map(f => [f.room, f]), ...state.failedSends].filter(([room, f]) => (!load.room || room === load.room)
         && f.uncertain && /^[a-z0-9-]{1,64}$/.test(f.id)).slice(-32).map(([, f]) => f.id);
       const data = await apiFetch("/api/chat/messages", { signal: load.controller.signal, pendingSends });
       if (state.messagesLoad !== load) return;
@@ -11165,6 +11166,12 @@
     state.quickSends = state.quickSends.filter(quick => quick.id !== msg._send_id);
   }
 
+  function recentQuickSends() {
+    const now = Date.now();
+    state.quickSends = state.quickSends.filter(quick => now - quick.at < QUICK_RETRY_MS);
+    return state.quickSends;
+  }
+
   function sendArrived(failed, list, check) {
     return (Array.isArray(check?.saved) && check.saved.includes(failed.id))
       || list.some(msg => msg?.role === "user" && msg._send_id === failed.id);
@@ -11180,7 +11187,8 @@
   }
 
   function settleReloadedSend(room, list, check) {
-    state.quickSends = state.quickSends.filter(quick => {
+    state.quickSends = recentQuickSends().filter(quick => {
+      if (!quick.room) quick.room = room; // 방을 알기 전에 누른 빠른 말이에요.
       if (quick.room !== room || !quick.uncertain) return true;
       if (sendArrived(quick, list, check)) {
         dismissSendNotice(room, quick.id);
@@ -11227,15 +11235,16 @@
     const room = chatRoomId();
     // 끊긴 직후 되살린 글을 두 번째 누름이 곧바로 다시 보내지 않게 해요.
     const kept = state.failedSends.get(room);
-    const unsure = kept?.uncertain || state.quickSends.some(quick => quick.room === room && quick.uncertain);
-    if ((!room && (state.failedSends.size || state.quickSends.length)) || (unsure && (!state.messagesSessionId || state.roomNeedsList))) {
+    const quicks = recentQuickSends();
+    const unsure = kept?.uncertain || quicks.some(quick => quick.room === room && quick.uncertain);
+    if ((!room && (state.failedSends.size || quicks.length)) || (unsure && (!state.messagesSessionId || state.roomNeedsList))) {
       if (!state.messagesLoad) loadMessages({ preserveView: true });
       showToast("앞서 보낸 글을 확인하고 있어요. 대화가 보이면 다시 보내 주세요.", "info");
       return;
     }
     const keptAgain = kept && (kept.text === text ||
       (typed && kept.restored === restoreOnError && text === restoreOnError.trim() && kept.raw));
-    const failed = keptAgain ? kept : state.quickSends.find(quick => quick.room === room && quick.text === text);
+    const failed = keptAgain ? kept : quicks.find(quick => quick.room === room && quick.text === text);
     const retry = Boolean(failed);
     // 직접 쳐서 실패한 글이 입력칸에 그대로 있으면, 같은 빠른 말을 눌러도 그 글을 다시 보내는 거예요.
     const input = el.chatInput.value;
@@ -11249,7 +11258,8 @@
     if (sameRequest && text !== failed.text && failed.raw?.trim() !== failed.text
       && !window.confirm("처음 보낸 글에는 스티커가 있어요. 스티커도 함께 다시 보낼까요?")) return;
     if (lastEditedReceipt?.room === room && (typed || undone)) lastEditedReceipt = null;
-    if (!quick || keptAgain) state.failedSends.delete(room);
+    // 직접 친 글을 지우고 다른 빠른 말을 쓰면 앞 글은 그만둔 거예요.
+    if (!quick || keptAgain || (!input && kept?.raw)) state.failedSends.delete(room);
     state.quickSends = state.quickSends.filter(old => old.room !== room || old.text !== text);
     const id = sameRequest ? failed.id : (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"));
     const tail = quick ? input
@@ -11324,7 +11334,7 @@
         until: performance.now() + SEND_REPEAT_MS,
       };
       if (quick) {
-        state.quickSends.push({ ...record, room });
+        state.quickSends.push({ ...record, room, at: Date.now() });
       } else {
         const nextDraft = roomDraft(room);
         if (restoreOnError) restoreFailedDraft(restoreOnError, room);
