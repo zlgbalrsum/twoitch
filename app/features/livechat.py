@@ -342,7 +342,7 @@ class _Live:
                 raise ValueError("등록이 필요해요. Client ID 와 Secret 을 먼저 저장해 주세요.")
             for _ in range(20):  # 방금 그만둔 로그인이 포트를 놓을 틈을 줘요.
                 try:
-                    shown = chzzk.login(kept["chzzk_id"], kept["chzzk_secret"], stop, done)
+                    shown = chzzk.login(kept["chzzk_id"], kept["chzzk_secret"], stop, done, str(self._store.get_config().get("theme") or ""))
                     break
                 except Trouble as exc:
                     trouble = exc

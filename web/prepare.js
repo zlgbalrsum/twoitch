@@ -67,9 +67,13 @@
     $("actions").replaceChildren(...s.actions.map(([name, label], i) => {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = i ? "btn" : "btn btn-primary";
+      const asking = s.phase === "ask"; // 묻는 화면은 앱의 확인 창처럼 처음 초점이 취소예요.
+      button.className = asking ? (name === "stop" ? "btn btn-danger" : "btn") : i ? "btn" : "btn btn-primary";
       button.textContent = label;
-      button.addEventListener("click", () => press(name));
+      button.addEventListener("click", (ev) => {
+        if (asking && ev.detail > 1) return; // 앞 단추를 두 번 누른 것이 여기까지 오지 않게 해요.
+        press(name);
+      });
       return button;
     }));
     if (s.phase === "failed") $("title").focus();
@@ -98,6 +102,7 @@
     }
     setTimeout(() => { $("copy").textContent = "기록 복사"; }, 1800);
   });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && document.body.dataset.phase === "ask") press("stuck"); });
   document.addEventListener("contextmenu", (ev) => { if (!String(getSelection())) ev.preventDefault(); });
   look();
 })();

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import errno
 import http.client
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 import urllib.request
@@ -17,6 +20,8 @@ try:
     import msvcrt
 except ImportError:  # pragma: no cover
     msvcrt = None  # type: ignore[assignment]
+
+STUCK = 3  # 먼저 켠 투위치가 답하지 않을 때 start.main 이 돌려주는 번호. 준비 화면이 끄는 단추를 보여 줘요.
 
 
 def key_cookie(port: int, key: str) -> str:
@@ -37,6 +42,67 @@ def read_running(data_dir: Path) -> tuple[int, str]:
         return (port, str(info.get("key") or "")) if 0 < port < 65536 else (0, "")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return 0, ""
+
+
+class _Holder(ctypes.Structure):
+    """윈도우 Restart Manager 의 RM_PROCESS_INFO."""
+
+    _fields_ = [("pid", wintypes.DWORD), ("born", wintypes.FILETIME), ("name", wintypes.WCHAR * 256), ("service", wintypes.WCHAR * 64),
+                ("kind", ctypes.c_int), ("status", wintypes.ULONG), ("session", wintypes.DWORD), ("restartable", wintypes.BOOL)]
+
+
+def _lock_holders(path: Path) -> list[tuple[int, int]]:
+    """그 파일을 열어 둔 프로세스의 (번호, 태어난 때)."""
+    rm = ctypes.WinDLL("rstrtmgr")
+    session, key = wintypes.DWORD(), ctypes.create_unicode_buffer(33)
+    if rm.RmStartSession(ctypes.byref(session), 0, key):
+        return []
+    try:
+        files = (wintypes.LPCWSTR * 1)(str(path))
+        if rm.RmRegisterResources(session, 1, files, 0, None, 0, None):
+            return []
+        need, have, why = wintypes.UINT(), wintypes.UINT(16), wintypes.DWORD()
+        found = (_Holder * 16)()
+        if rm.RmGetList(session, ctypes.byref(need), ctypes.byref(have), found, ctypes.byref(why)):
+            return []
+        return [(one.pid, one.born.dwHighDateTime << 32 | one.born.dwLowDateTime) for one in found[:have.value]]
+    finally:
+        rm.RmEndSession(session)
+
+
+def end_stuck(data_dir: Path) -> bool:
+    """답하지 않는 투위치를 꺼요. running.lock 을 쥔 파이썬만 골라서 다른 프로그램은 건드리지 않아요. 남은 것이 없으면 True."""
+    if os.name != "nt":
+        return False
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    for pid, born in _lock_holders(Path(data_dir) / "running.lock"):
+        if pid == os.getpid():
+            continue
+        process = kernel.OpenProcess(0x0001 | 0x1000 | 0x00100000, False, pid)  # 끄기 · 이름 보기 · 끝나기 기다리기
+        if not process:
+            continue
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            name, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+            if not kernel.GetProcessTimes(process, *map(ctypes.byref, times)) or not kernel.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size)):
+                continue
+            same = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime == born  # 그사이 번호를 물려받은 딴 프로그램이면 달라요.
+            exe = Path(name.value).name.lower()
+            if same and (exe.startswith("python") or exe == Path(sys.executable).name.lower()) and kernel.TerminateProcess(process, 1):
+                kernel.WaitForSingleObject(process, 5000)
+        finally:
+            kernel.CloseHandle(process)
+    lock = InstanceLock(data_dir)
+    free = lock.acquire()
+    lock.release()
+    return free
 
 
 class InstanceLock:

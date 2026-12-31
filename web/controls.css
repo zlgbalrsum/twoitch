@@ -147,6 +147,36 @@ input[type="number"].control::-webkit-inner-spin-button { appearance: none; marg
 
 @media (forced-colors: active) { .tally-btn { color: ButtonText; forced-color-adjust: none; } }
 
+/* ---------- 비밀 칸의 눈 · 찾는 칸의 지우기 ----------
+   누르는 일은 브라우저가 그대로 맡고 그림만 바꿔요. 눈은 엣지에만 있어요. */
+input.control::-ms-reveal {
+  width: 20px;
+  height: 20px;
+  margin: 0 0 0 var(--ds-space-xs);
+  background: var(--accent2);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M2.4 12.4Q6.8 5.8 12 5.8T21.6 12.4Q17.2 19 12 19T2.4 12.4Z'/%3E%3Cpath d='M10.4 9.2h3.2v1.6h1.6v3.2h-1.6v1.6h-3.2V14H8.8v-3.2h1.6Z' fill='%23000' stroke='none'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M2.4 12.4Q6.8 5.8 12 5.8T21.6 12.4Q17.2 19 12 19T2.4 12.4Z'/%3E%3Cpath d='M10.4 9.2h3.2v1.6h1.6v3.2h-1.6v1.6h-3.2V14H8.8v-3.2h1.6Z' fill='%23000' stroke='none'/%3E%3C/svg%3E") center / contain no-repeat;
+  cursor: pointer;
+}
+
+input[type="search"].control::-webkit-search-cancel-button {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin: 0 0 0 var(--ds-space-xs);
+  background: var(--accent2);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.8' stroke-linecap='round'%3E%3Cpath d='m6 6 12 12M18 6 6 18'/%3E%3C/svg%3E") center / 14px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.8' stroke-linecap='round'%3E%3Cpath d='m6 6 12 12M18 6 6 18'/%3E%3C/svg%3E") center / 14px no-repeat;
+  cursor: pointer;
+}
+
+input.control::-ms-reveal:hover,
+input[type="search"].control::-webkit-search-cancel-button:hover { background: var(--title); }
+@media (forced-colors: active) {
+  input.control::-ms-reveal,
+  input[type="search"].control::-webkit-search-cancel-button { background: ButtonText; forced-color-adjust: none; }
+}
+
 /* ---------- 여러 줄 칸의 손잡이 ---------- */
 textarea::-webkit-resizer {
   background: linear-gradient(135deg, transparent 0 48%, var(--tw-scroll-thumb) 48% 56%, transparent 56% 70%, var(--tw-scroll-thumb) 70% 78%, transparent 78%);

@@ -53,5 +53,6 @@
 #more { flex: none; }
 #log { max-height: 190px; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--ds-radius-control); background: var(--field); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
 .prepare > .btn-row { flex: none; flex-direction: row-reverse; justify-content: flex-start; flex-wrap: wrap; gap: 8px; padding: 12px 24px; border-top: 1px solid var(--line); }
+.prepare[data-phase="ask"] > .btn-row { flex-direction: row; justify-content: flex-end; }
 .prepare > .btn-row:empty { display: none; }
 @media (forced-colors: active) { .prepare-bar i { forced-color-adjust: none; } }

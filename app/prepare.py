@@ -152,7 +152,11 @@ class Prepare:
             self.state = {**self.state, "actions": ()}
         if what == "voice" and voice:  # 실패한 뒤 「다시 하기」에는 고르는 칸이 없어서 앞에 고른 것을 다시 깔아요.
             self.voice = voice if voice in deps.OPTIONAL else "1"
-        jobs = {"install": self.install, "voice": self.install_voice, "start": self.start, "folder": self.open_folder}
+        jobs = {"install": self.install, "voice": self.install_voice, "start": self.start, "folder": self.open_folder, "stop": self.stop_stuck}
+        page = {"stuck": self.show_stuck, "ask": self.ask_stop}.get(what)
+        if page:  # 글만 바꾸는 단추예요.
+            page()
+            return True
         job = jobs.get(what)
         if job is None:  # close
             self.closed.set()
@@ -240,6 +244,25 @@ class Prepare:
             time.sleep(.15)
         time.sleep(1.2)  # 앱 창이 뜰 때까지 빈 바탕이 보이지 않게 해요.
         self.closed.set()
+
+    # ---------- 멈춘 투위치 ----------
+    def show_stuck(self) -> None:
+        self.set("failed", "먼저 켠 투위치가 답하지 않아요", "잠깐 바쁜 것일 수 있어요. 조금 뒤 「다시 켜기」를 누르고, 또 이 화면이 나오면 멈춘 투위치를 꺼 주세요.",
+                 step=3, actions=(("start", "다시 켜기"), ("ask", "멈춘 투위치 끄기"), ("close", "닫기")))
+
+    def ask_stop(self) -> None:
+        self.set("ask", "멈춘 투위치를 끌까요?", "끄고 바로 새로 켜요. 마지막 대화 몇 마디는 저장되지 않았을 수 있어요.",
+                 step=3, actions=(("stuck", "취소"), ("stop", "끄고 다시 켜기")))
+
+    def stop_stuck(self) -> None:
+        from .instance import InstanceLock, end_stuck  # 켜 볼 때만 필요해요.
+
+        self.set("work", "멈춘 투위치를 끄고 있어요", "잠시만 기다려 주세요.", step=3)
+        # 그사이 깨어났으면 끄지 않아요. 다시 켜면 창만 새로 열려요.
+        if InstanceLock(data_dir()).find_running(2)[0] or end_stuck(data_dir()):
+            self.start()
+            return
+        self.set("failed", "멈춘 투위치를 끄지 못했어요", "PC를 다시 켠 뒤 run.bat을 눌러 주세요.", step=3, actions=(("start", "다시 켜기"), ("close", "닫기")))
 
     def open_folder(self) -> None:
         if os.name == "nt":
@@ -442,6 +465,8 @@ def run_app(mode: str) -> int:
     work.log.extend(line for line in (said, trace) if line)
     if mode == "report" and code == 0:
         work.set("done", "문제 기록을 만들었어요", said, progress=1, actions=(("folder", "폴더 열기"), ("close", "닫기")))
+    elif mode == "run" and code == importlib.import_module("app.instance").STUCK:
+        work.show_stuck()
     elif trace:
         broken = "ImportError" in trace or "ModuleNotFoundError" in trace
         work.set("failed", "투위치가 갑자기 꺼졌어요" if not broken else "부품을 읽지 못했어요",

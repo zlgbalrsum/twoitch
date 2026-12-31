@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import html
 import io
 import json
 import os
@@ -148,6 +150,41 @@ def build_chromium_theme_prefs(theme: Any) -> dict[str, Any]:
 def shown_theme(raw: Any) -> str:
     """저장된 테마 값이 화면에서 실제로 보이는 판입니다. 옛 이름은 web/app.js 의 LEGACY_THEME_MAP 과 같게 옮겨요."""
     return "light" if str(raw or "").strip().lower() in {"light", "halo_light"} else "default"
+
+
+_NOTICE_FILES = ("design-shared.css", "theme.css", "style.css")
+_NOTICE_CSS = """
+body{display:grid;place-items:center;min-height:100vh;height:auto;padding:var(--tw-page);overflow:auto;word-break:keep-all;overflow-wrap:anywhere}
+main{max-width:34em;border:1px solid var(--line2);border-top:3px solid var(--accent);background:var(--panel);padding:clamp(18px,4vw,36px);border-radius:6px;letter-spacing:.05em}
+h1{display:flex;align-items:center;gap:12px;margin-bottom:var(--ds-space-md);font:700 var(--ds-text-heading)/1.5 var(--air-headline);color:var(--title)}
+h1::before{content:"";flex:none;width:16px;height:16px;border-left:5px solid var(--accent-icon);border-right:5px solid var(--green)}
+main.is-bad{border-top-color:var(--red)}
+.is-bad h1{color:var(--red)}
+.is-bad h1::before{border-color:var(--red)}
+p{margin:0;line-height:1.7;white-space:pre-line}
+"""
+
+
+def notice_page(theme: Any, title: str, text: str, *, bad: bool = False, alone: bool = False) -> bytes:
+    """글만 있는 안내 화면. 파일을 내줄 서버가 곧 닫히는 자리에서는(alone) 색과 글꼴까지 한 파일에 담아요."""
+    if alone:
+        css = ""
+        for name in _NOTICE_FILES:
+            try:
+                css += (_WEB_DIR / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                pass  # 파일이 없어도 글은 보여요.
+        look = f"<style>{css}</style>"
+    else:
+        look = "".join(f'<link rel="stylesheet" href="/{name}">' for name in _NOTICE_FILES)
+    shown = shown_theme(theme)
+    icon = base64.b64encode(_render_favicon_svg(shown)).decode()
+    return f"""<!doctype html>
+<html lang="ko" data-theme="{shown}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{brand.SHORT}</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,{icon}">
+{look}<style>{_NOTICE_CSS}</style>
+</head><body><main{' class="is-bad"' if bad else ""}><h1>{html.escape(title)}</h1><p>{html.escape(text)}</p></main></body></html>
+""".encode()
 
 
 def _window_color_rules(css: str) -> Iterator[tuple[str, str]]:

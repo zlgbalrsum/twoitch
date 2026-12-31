@@ -26,6 +26,7 @@ import urllib.parse
 
 import requests
 
+from ..appearance import notice_page
 from . import Item, Said, Trouble, Up
 
 API = "https://openapi.chzzk.naver.com"
@@ -242,10 +243,7 @@ def read(stop: threading.Event, load: Load, save: Save) -> Iterator[Item]:
 
 
 # --- 로그인 ---
-_PAGE = "<!doctype html><html lang=ko><meta charset=utf-8><title>투위치</title><body style='font:16px/1.6 sans-serif;padding:2rem'>{}</body></html>"
-
-
-def login(client_id: str, secret: str, stop: threading.Event, done: Callable[[dict[str, str], str], None]) -> dict[str, str]:
+def login(client_id: str, secret: str, stop: threading.Event, done: Callable[[dict[str, str], str], None], theme: str = "") -> dict[str, str]:
     """로그인 주소를 돌려주고, 허락한 뒤 돌아오는 것을 이 PC 안에서 기다려요. 끝나면 done(토큰들, 까닭)."""
     state = secrets.token_urlsafe(24)
     result: list[tuple[dict[str, str], str]] = []
@@ -259,7 +257,7 @@ def login(client_id: str, secret: str, stop: threading.Event, done: Callable[[di
             given = (query.get("state") or [""])[0]
             code = (query.get("code") or [""])[0]
             if to.path != "/chzzk" or not secrets.compare_digest(given.encode(), state.encode()):
-                self.send_error(404)
+                self._show(404, "이 주소로는 로그인할 수 없어요", "이 창을 닫고 투위치에서 로그인 단추를 다시 눌러 주세요.", bad=True)
                 return
             fresh = None
             with contextlib.suppress(OSError, ValueError, KeyError, AttributeError):
@@ -267,8 +265,14 @@ def login(client_id: str, secret: str, stop: threading.Event, done: Callable[[di
                     fresh = _token({"grantType": "authorization_code", "clientId": client_id, "clientSecret": secret, "code": code, "state": state})
             why = "" if fresh else "로그인이 되지 않았어요. 등록 값과 돌아올 주소를 확인하고 다시 눌러 주세요."
             result.append((fresh or {}, why))
-            page = _PAGE.format(why or "로그인됐어요. 이 창을 닫고 투위치로 돌아가 주세요.").encode()
-            self.send_response(200)
+            if why:
+                self._show(200, "로그인이 되지 않았어요", "등록 값과 돌아올 주소를 확인하고, 투위치에서 다시 눌러 주세요.", bad=True)
+            else:
+                self._show(200, "로그인됐어요", "이 창을 닫고 투위치로 돌아가 주세요.")
+
+        def _show(self, status: int, title: str, text: str, *, bad: bool = False) -> None:
+            page = notice_page(theme, title, text, bad=bad, alone=True)
+            self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
             self.send_header("Referrer-Policy", "no-referrer")

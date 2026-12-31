@@ -32,7 +32,7 @@ from app.dock import WindowDocker
 from app.window_size import NativeWindow, WindowSize, read_size
 from app.engine import WatcherEngine
 from app.hotkeys import HotkeyManager, key_names
-from app.instance import InstanceLock, entry_url
+from app.instance import STUCK, InstanceLock, entry_url
 from app.server import (
     DEFAULT_PORT,
     MAX_PORT_SCAN,
@@ -550,8 +550,8 @@ def _tell_entry(entry: str, args: argparse.Namespace) -> None:
 def _open_running_instance(lock: InstanceLock, args: argparse.Namespace, pair: tuple[int, str] | None = None) -> int:
     port, key = pair if pair is not None else lock.find_running()
     if not port:
-        print("투위치가 이미 켜져 있는데 응답이 없어요. 잠시 뒤 다시 켜거나, 먼저 켠 창을 닫아 주세요.")
-        return 1
+        print("투위치가 이미 켜져 있는데 응답이 없어요. 잠시 뒤 다시 켜 보고, 또 그러면 run.bat 을 옵션 없이 눌러 「멈춘 투위치 끄기」를 골라 주세요.")
+        return STUCK
     url = f"http://127.0.0.1:{port}"
     entry = entry_url(port, key)
     print(f"투위치가 이미 켜져 있어요: {url}")
