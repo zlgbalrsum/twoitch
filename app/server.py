@@ -287,7 +287,7 @@ def _list_st_cards(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 def _resolve_st_filename(st_filename: str, cfg: dict[str, Any]) -> Path:
     """st_filename의 경로 탈출·심볼릭 링크·secrets.json을 차단하고 실제 경로를 반환합니다."""
     name = str(st_filename or "").strip()
-    if not name or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+    if not name or "/" in name or "\\" in name or "\x00" in name:
         raise ValueError("올바르지 않은 카드 파일 이름입니다.")
     if Path(name).name != name:
         raise ValueError("올바르지 않은 카드 파일 이름입니다.")
@@ -2135,7 +2135,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
         try:
             with Image.open(io.BytesIO(img_bytes), formats=_UPLOAD_IMAGE_FORMATS) as opened:
                 im = ImageOps.exif_transpose(opened)
-                has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+                has_alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
                 conv = im.convert("RGBA" if has_alpha else "RGB")
                 w, h = conv.size
                 if w <= 0 or h <= 0:
@@ -2222,7 +2222,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
                         animated_flag = True
                     else:
                         im = ImageOps.exif_transpose(opened)
-                        has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+                        has_alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
                         conv = im.convert("RGBA" if has_alpha else "RGB")
                         conv.thumbnail((STICKER_MAX_PX, STICKER_MAX_PX), Image.Resampling.LANCZOS)
                         buf = io.BytesIO()

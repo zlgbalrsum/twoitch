@@ -2811,8 +2811,8 @@
       }
       syncTtsSwitches(data);
     }
-    if (received.tts_voice_rev !== undefined) syncVoiceMapRevision(data.tts_voice_rev);
-    if (received.feature_cfg_rev !== undefined) syncFeatureConfig(data.feature_cfg_rev);
+    if (data.tts_voice_rev !== undefined) syncVoiceMapRevision(data.tts_voice_rev);
+    if (data.feature_cfg_rev !== undefined) syncFeatureConfig(data.feature_cfg_rev);
     if (data.preview_shield !== undefined && data.preview_shield !== state.previewShield) {
       applyPreviewShield(data.preview_shield, { persistLocal: true });
     }
@@ -9760,6 +9760,7 @@
       : null;
     const rows = Array.from(el.chatList.children || []);
     const matches = [];
+    let shown = false;
     for (const row of rows) {
       const isAi = row.classList && row.classList.contains("msg-ai");
       const isDraft = row.classList && row.classList.contains("msg-draft");
@@ -9769,7 +9770,10 @@
         continue;
       }
       const searchHide = Boolean(q) && !getRowSearchText(row).includes(q);
-      if (row.hidden !== (speakerHide || searchHide)) row.hidden = speakerHide || searchHide;
+      if (row.hidden !== (speakerHide || searchHide)) {
+        row.hidden = speakerHide || searchHide;
+        shown ||= !row.hidden;
+      }
       if (!row.hidden && q) matches.push(row);
     }
     state.chatSearchMatches = matches;
@@ -9780,6 +9784,8 @@
       state.chatSearchIdx = -1;
     }
     syncChatSearchFocus({ scroll: false });
+    // 줄어든 목록에서 맨 끝을 보고 있었으면, 글이 다시 펼쳐져도 맨 위로 튀지 않고 끝에 있어요.
+    if (shown && !q && state.autoFollow) scrollToBottom(false);
   }
 
   function syncChatSearchUi() {
@@ -10305,7 +10311,10 @@
     wrap.appendChild(changed);
     wrap.appendChild(actions);
     body.appendChild(wrap);
-    if (focus) ta.focus();
+    if (focus) {
+      ta.focus();
+      revealEditActions(actions);
+    }
   }
 
   function createEditMessageButton(row, rawId, msgKey) {
@@ -10547,7 +10556,7 @@
           btn.type = "button";
           btn.className = "pill-btn";
           setChoiceName(btn, phrase);
-          btn.addEventListener("click", () => dispatchChatText(phrase, phrase));
+          btn.addEventListener("click", () => dispatchChatText(phrase, phrase, false));
           frag.appendChild(btn);
         }
         box.appendChild(frag);
@@ -10865,7 +10874,7 @@
     if (shouldScroll) {
       if (follow) {
         scrollToBottom(false);
-      } else {
+      } else if (!node.hidden) {
         state.unreadBelow += 1;
         el.scrollBottomFace.dataset.unread = String(Math.min(99, state.unreadBelow));
         setLatestHidden(false);
@@ -11183,7 +11192,8 @@
     return settled;
   }
 
-  async function dispatchChatText(text, restoreOnError) {
+  // typed 가 false 면 빠른 말이에요. 입력칸에 쓰던 글은 그대로 둬요.
+  async function dispatchChatText(text, restoreOnError, typed = true) {
     if (state.sendingChat || state.regeneratingChat || state.sessionBusy || state.pilotBusy || !text) return;
     const room = chatRoomId();
     // 끊긴 직후 되살린 글을 두 번째 누름이 곧바로 다시 보내지 않게 해요.
@@ -11202,9 +11212,10 @@
     if (sameRequest && text !== failed.text && failed.raw?.trim() !== failed.text
       && !window.confirm("처음 보낸 글에는 스티커가 있어요. 스티커도 함께 다시 보낼까요?")) return;
     if (lastEditedReceipt?.room === room) lastEditedReceipt = null;
-    state.failedSends.delete(room);
+    if (typed || retry || !el.chatInput.value) state.failedSends.delete(room);
     const id = sameRequest ? failed.id : (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"));
-    const tail = sameRequest && text !== failed.text ? failed.tail : "";
+    const tail = !typed ? (retry && el.chatInput.value === failed.restored ? failed.tail : el.chatInput.value)
+      : sameRequest && text !== failed.text ? failed.tail : "";
     // 같은 번호에는 처음 보냈던 내용만 써요. 기다리며 쓴 뒷글은 계속 입력칸에 둬요.
     if (sameRequest && text !== failed.text) {
       text = failed.text;
@@ -11724,6 +11735,7 @@
     }
     if (el.btnChatSearchToggle) {
       el.btnChatSearchToggle.addEventListener("click", () => {
+        const atEnd = state.autoFollow && el.chatList.childElementCount;
         state.chatSearchOpen = !state.chatSearchOpen;
         if (!state.chatSearchOpen && state.chatSearchQuery) {
           state.chatSearchQuery = "";
@@ -11731,6 +11743,7 @@
           applySpeakerFilter();
         }
         renderSpeakerBar();
+        if (atEnd && !state.chatSearchQuery) scrollToBottom(false);
         if (state.chatSearchOpen && el.chatSearchInput && typeof el.chatSearchInput.focus === "function") {
           el.chatSearchInput.focus();
         }
@@ -11758,6 +11771,7 @@
           el.chatSearchInput.value = "";
           applySpeakerFilter();
           renderSpeakerBar();
+          if (state.autoFollow) scrollToBottom(false);
           el.btnChatSearchToggle?.focus?.();
         }
       });

@@ -223,6 +223,16 @@ def _needs_tts_repair(text: str, tts: str, tts_lang: str, output_lang: str) -> b
     return False
 
 
+def _others_busy(busy: dict[str, float], client: str, on: bool, now: float, ttl: float) -> bool:
+    """이 창의 소식을 적고, 이 창은 끝났지만 다른 창이 아직 바쁘면 True 예요."""
+    busy.pop(client, None)
+    for name in [name for name, at in busy.items() if now - at > ttl]:
+        del busy[name]
+    if on:
+        busy[client] = now
+    return not on and bool(busy)
+
+
 def _said_together(a: dict[str, Any], b: dict[str, Any], gap: float = 10.0) -> bool:
     try:
         return abs((datetime.fromisoformat(b["ts_iso"]) - datetime.fromisoformat(a["ts_iso"])).total_seconds()) <= gap
@@ -764,7 +774,8 @@ class WatcherEngine:
         self._pilot_client_typing: bool = False
         self._pilot_client_typing_ts: float = 0.0
         self._pilot_client_seqs: dict[str, int] = {}  # 화면마다 따로 세요. 새로고침하면 1부터 다시 와요.
-        self._pilot_client_tts_from = self._pilot_client_typing_from = ""
+        self._pilot_client_tts_from: dict[str, float] = {}  # 말하는 중이라고 알린 창과 그때
+        self._pilot_client_typing_from: dict[str, float] = {}
         self._pilot_client_turn_id: str = ""
         self._pilot_client_is_lead: bool | None = None
         self._pilot_last_lead_done_turn_id: str = ""
@@ -2246,6 +2257,7 @@ class WatcherEngine:
         trim: bool = True,
         outside: bool = False,
         turn: int | None = None,
+        screen: bool = False,
     ) -> dict[str, Any]:
         now_dt = datetime.now()
         msg = {
@@ -2267,6 +2279,8 @@ class WatcherEngine:
             msg["outside"] = True  # 모르는 사람의 글(방송 채팅)을 읽고 한 답. 대리 플레이와 장기 기억에는 안 넘겨요.
         if turn is not None:
             msg["turn"] = int(turn)  # 한 번의 답에 온 줄끼리 같은 번호예요. 다시 받을 때 그 답만 바꿔요.
+        if screen:
+            msg["screen"] = True  # 내 말이 아니라 화면을 보고 한 답. 다시 받을 때 앞의 옛 말에 대답하지 않게 해요.
         self._next_msg_id += 1
         self._messages.append(msg)
         if trim:
@@ -2588,7 +2602,7 @@ class WatcherEngine:
         while cut > 0 and self._messages[cut - 1].get("role") == "assistant":
             msg = self._messages[cut - 1]
             if after is not None:
-                if msg.get("turn") != after.get("turn") or msg.get("trigger") != after.get("trigger"):
+                if any(msg.get(k) != after.get(k) for k in ("turn", "trigger", "pilot_turn_id")):
                     break
                 if msg.get("turn") is None and not _said_together(msg, after):  # 전 판에서 받은 답에는 번호가 없어요.
                     break
@@ -2625,7 +2639,9 @@ class WatcherEngine:
             has_trailing_ai = cut < len(self._messages)
             remaining = self._messages[:cut]
             last_user: dict[str, Any] | None = None
-            screen_answer = has_trailing_ai and self._messages[-1].get("trigger") in ("auto", "manual")
+            screen_answer = has_trailing_ai and (
+                bool(self._messages[-1].get("screen")) or self._messages[-1].get("trigger") in ("auto", "manual")
+            )
             if remaining and remaining[-1].get("role") == "user" and not screen_answer:
                 last_user = remaining[-1]
             if not has_trailing_ai and last_user is None:
@@ -2685,6 +2701,7 @@ class WatcherEngine:
                 job = {
                     "trigger": "regenerate",
                     "pilot": False,
+                    "screen_again": True,
                     "user_text": prompt_text,
                     "image_jpeg": last_img,
                     "session_id": self._active_session_id,
@@ -3876,17 +3893,11 @@ class WatcherEngine:
                 while len(self._pilot_client_seqs) > 32:
                     del self._pilot_client_seqs[next(iter(self._pilot_client_seqs))]
             # 두 창 가운데 하나가 말하거나 글을 쓰는 중이면, 조용한 다른 창의 「끝났어요」로 풀지 않아요.
-            speaking, _, writing = self._client_wait_flags_locked(now)
             if tts_playing is not None or tts_pending is not None:
-                if tts_playing or tts_pending or not speaking or self._pilot_client_tts_from == client:
-                    self._pilot_client_tts_from = client
-                else:
+                if _others_busy(self._pilot_client_tts_from, client, bool(tts_playing or tts_pending), now, _PILOT_CLIENT_TTS_TTL):
                     tts_playing = tts_pending = turn_id = is_lead = None
-            if typing is not None:
-                if typing or not writing or self._pilot_client_typing_from == client:
-                    self._pilot_client_typing_from = client
-                else:
-                    typing = None
+            if typing is not None and _others_busy(self._pilot_client_typing_from, client, typing, now, _PILOT_CLIENT_TYPING_TTL):
+                typing = None
             prev_phase = self._compute_pilot_phase_locked(cfg, now)
             if tts_playing is not None:
                 self._pilot_client_tts_playing = bool(tts_playing)
@@ -6553,6 +6564,7 @@ class WatcherEngine:
                         trim=False,
                         outside=outside,
                         turn=job.setdefault("turn", self._next_msg_id),
+                        screen=job.get("trigger") in ("auto", "manual") or bool(job.get("screen_again")),
                     )
                     self._pilot_last_emitted_ts = now_emit
                     self._save_soon_locked(job_source_mode or None, job_source_process if job_source_mode else None)
@@ -6768,6 +6780,7 @@ class WatcherEngine:
                                     trim=False,
                                     outside=outside,
                                     turn=job.setdefault("turn", self._next_msg_id),
+                                    screen=job.get("trigger") in ("auto", "manual") or bool(job.get("screen_again")),
                                 )
                             )
                     elif not same_session and (streamed_records or remaining_prepared) and job_source_mode:

@@ -1156,13 +1156,13 @@ def redact(text: str, secrets: Iterable[str] | None = None) -> str:
     return out
 
 
-_MARKED_NAME_RE = re.compile(r"^(\*{1,3}|__)(?P<name>[^*]+?)\s*:?\s*\1\s*:?$")
+_MARKED_NAME_RE = re.compile(r"^(\*{1,3}|__)(?P<name>(?:(?!__)[^*])+?)\s*[:：]?\s*\1\s*[:：]?$")
 
 
 def _plain_name(name: str) -> str:
     """**루나** · 루나: 처럼 꾸며 온 이름도 루나 한 사람으로 읽어요. 색과 목소리가 이름을 따라가요."""
     found = _MARKED_NAME_RE.fullmatch(name.strip())
-    return (found["name"] if found else name.strip().removesuffix(":")).strip()
+    return (found["name"] if found else name).strip().rstrip(":：").strip()
 
 
 def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]:
