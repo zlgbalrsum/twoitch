@@ -611,6 +611,7 @@
     lastPilotTtsTurnId: "",
     lastPilotTtsIsLead: false,
     pilotClientSeq: 0,
+    pilotClientId: Math.random().toString(36).slice(2) + Date.now().toString(36), // 창마다 달라요
     pilotClientPendingPatch: null,
     pilotClientInFlight: false,
     pilotClientUnloadSent: false,
@@ -2811,6 +2812,7 @@
       syncTtsSwitches(data);
     }
     if (received.tts_voice_rev !== undefined) syncVoiceMapRevision(data.tts_voice_rev);
+    if (received.feature_cfg_rev !== undefined) syncFeatureConfig(data.feature_cfg_rev);
     if (data.preview_shield !== undefined && data.preview_shield !== state.previewShield) {
       applyPreviewShield(data.preview_shield, { persistLocal: true });
     }
@@ -5882,6 +5884,39 @@
     }
   }
 
+  // 방송 자막 · 채팅처럼 기능 파일이 그리는 설정이에요. 다른 창에서 바꾸면 이 창의 스위치와 자막 주소도 따라가요.
+  let featureRevision = "";
+  let needFeatureConfig = false;
+  let readingFeatureConfig = false;
+  async function syncFeatureConfig(rev) {
+    const next = known.boot + "." + rev;
+    if (featureRevision === next) return;
+    const first = !featureRevision;
+    featureRevision = next;
+    if (first) return;
+    needFeatureConfig = true;
+    if (readingFeatureConfig) return;
+    readingFeatureConfig = true;
+    while (needFeatureConfig) {
+      needFeatureConfig = false;
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 4000);
+      const previous = featureHooks.config.last;
+      try {
+        await apiFetch("/api/config", {
+          signal: controller.signal,
+          // 읽는 사이 이 창에서 저장했으면 덮지 않고 한 번 더 읽어요.
+          configStillCurrent: () => featureHooks.config.last === previous || !(needFeatureConfig = true),
+        });
+      } catch {
+        if (!needFeatureConfig) featureRevision = "retry"; // 다음 상태를 받을 때 다시 읽어요.
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
+    readingFeatureConfig = false;
+  }
+
   function queueVoiceChange(speaker, mute, write) {
     const norm = normalizeSpeakerName(speaker) || String(speaker || "").trim();
     const job = voiceChange.then(async () => {
@@ -6230,7 +6265,7 @@
         const payload = state.pilotClientPendingPatch;
         state.pilotClientPendingPatch = null;
         const seq = (state.pilotClientSeq += 1);
-        const body = { ...payload, seq };
+        const body = { ...payload, seq, client: state.pilotClientId };
         let sent = false;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           try {
@@ -6269,7 +6304,7 @@
         fetch("/api/pilot/client-state", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...payload, seq }),
+          body: JSON.stringify({ ...payload, seq, client: state.pilotClientId }),
           keepalive: true,
         }).catch(() => {});
       } catch {

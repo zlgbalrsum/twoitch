@@ -1777,6 +1777,7 @@ class GameBuddyHandler(BaseHTTPRequestHandler):
             seq=seq,
             turn_id=turn_id,
             is_lead=is_lead,
+            client=str(body.get("client") or "")[:64],
         )
         self._send_json({"ok": True, **res})
 

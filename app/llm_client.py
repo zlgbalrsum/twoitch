@@ -916,7 +916,7 @@ class IncrementalMessageExtractor:
                                 except Exception:
                                     dec_sp = raw_sp
                                 if isinstance(dec_sp, str):
-                                    self._obj_speaker_so_far = dec_sp
+                                    self._obj_speaker_so_far = _plain_name(dec_sp)
                                     if self._obj_text_decoded and dec_sp.strip():
                                         self._obj_text_dirty = True
                                         self._flush_text_delta()
@@ -1156,6 +1156,15 @@ def redact(text: str, secrets: Iterable[str] | None = None) -> str:
     return out
 
 
+_MARKED_NAME_RE = re.compile(r"^(\*{1,3}|__)(?P<name>[^*]+?)\s*:?\s*\1\s*:?$")
+
+
+def _plain_name(name: str) -> str:
+    """**루나** · 루나: 처럼 꾸며 온 이름도 루나 한 사람으로 읽어요. 색과 목소리가 이름을 따라가요."""
+    found = _MARKED_NAME_RE.fullmatch(name.strip())
+    return (found["name"] if found else name.strip().removesuffix(":")).strip()
+
+
 def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]:
     items: Any = None
     if isinstance(obj, dict):
@@ -1170,7 +1179,7 @@ def _coerce_message_list(obj: Any, default_speaker: str) -> list[dict[str, str]]
     result: list[dict[str, str]] = []
     for item in items:
         if isinstance(item, dict):
-            speaker = str(item.get("speaker") or item.get("name") or default_speaker).strip() or default_speaker
+            speaker = _plain_name(str(item.get("speaker") or item.get("name") or "")) or default_speaker
             text = str(item.get("text") or item.get("content") or item.get("message") or "").strip()
             if text:
                 entry: dict[str, str] = {"speaker": speaker[:40], "text": text}
