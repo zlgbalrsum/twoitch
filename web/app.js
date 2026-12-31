@@ -9785,7 +9785,7 @@
     }
     syncChatSearchFocus({ scroll: false });
     // 줄어든 목록에서 맨 끝을 보고 있었으면, 글이 다시 펼쳐져도 맨 위로 튀지 않고 끝에 있어요.
-    if (shown && !q && state.autoFollow) scrollToBottom(false);
+    if (shown && state.autoFollow) scrollToBottom(false);
   }
 
   function syncChatSearchUi() {
@@ -11211,10 +11211,10 @@
     const sameRequest = retry && failed.uncertain;
     if (sameRequest && text !== failed.text && failed.raw?.trim() !== failed.text
       && !window.confirm("처음 보낸 글에는 스티커가 있어요. 스티커도 함께 다시 보낼까요?")) return;
-    if (lastEditedReceipt?.room === room) lastEditedReceipt = null;
-    if (typed || retry || !el.chatInput.value) state.failedSends.delete(room);
+    if (lastEditedReceipt?.room === room && (typed || undone)) lastEditedReceipt = null;
+    if (typed || retry || failed?.typed === false || !el.chatInput.value) state.failedSends.delete(room);
     const id = sameRequest ? failed.id : (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"));
-    const tail = !typed ? (retry && el.chatInput.value === failed.restored ? failed.tail : el.chatInput.value)
+    const tail = !typed ? (failed?.typed === false && el.chatInput.value === failed.restored ? failed.tail : el.chatInput.value)
       : sameRequest && text !== failed.text ? failed.tail : "";
     // 같은 번호에는 처음 보냈던 내용만 써요. 기다리며 쓴 뒷글은 계속 입력칸에 둬요.
     if (sameRequest && text !== failed.text) {
@@ -11280,8 +11280,9 @@
       const nextDraft = roomDraft(room);
       if (restoreOnError) restoreFailedDraft(restoreOnError, room);
       const uncertain = !rejected && (!err.status || err.status >= 500);
-      state.failedSends.set(room, {
-        id, text: sameRequest ? failed.text : text, raw: restoreOnError,
+      // 빠른 말이 실패해도 입력칸에 남아 있던 앞 글의 전송 번호는 잊지 않아요.
+      if (typed || !state.failedSends.has(room)) state.failedSends.set(room, {
+        typed, id, text: sameRequest ? failed.text : text, raw: restoreOnError,
         restored: roomDraft(room), tail: nextDraft,
         uncertain, target, attach, after, boot: pending.boot,
         until: performance.now() + SEND_REPEAT_MS,

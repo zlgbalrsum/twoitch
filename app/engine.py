@@ -3896,8 +3896,10 @@ class WatcherEngine:
             if tts_playing is not None or tts_pending is not None:
                 if _others_busy(self._pilot_client_tts_from, client, bool(tts_playing or tts_pending), now, _PILOT_CLIENT_TTS_TTL):
                     tts_playing = tts_pending = turn_id = is_lead = None
+                    self._pilot_client_tts_ts = max(self._pilot_client_tts_from.values())  # 남은 창이 알린 때부터만 기다려요.
             if typing is not None and _others_busy(self._pilot_client_typing_from, client, typing, now, _PILOT_CLIENT_TYPING_TTL):
                 typing = None
+                self._pilot_client_typing_ts = max(self._pilot_client_typing_from.values())
             prev_phase = self._compute_pilot_phase_locked(cfg, now)
             if tts_playing is not None:
                 self._pilot_client_tts_playing = bool(tts_playing)
