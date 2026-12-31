@@ -151,7 +151,10 @@ def _account(load: Load, save: Save) -> tuple[str, str]:
 def login(client_id: str, stop: threading.Event, done: Callable[[dict[str, str], str], None]) -> dict[str, str]:
     """기기 코드를 받아 돌려줘요. 사용자가 허락하면 done(토큰들, "") · 안 되면 done({}, 까닭)."""
     ask = {"client_id": client_id, "scopes": "chat:read"}
-    res = requests.post(f"{AUTH}/device", data=ask, timeout=10)
+    try:
+        res = requests.post(f"{AUTH}/device", data=ask, timeout=10)
+    except OSError as exc:
+        raise Trouble("트위치 로그인 서버에 닿지 못했어요. 인터넷 연결을 확인하고 다시 눌러 주세요.") from exc
     if not res.ok:
         raise Trouble("트위치가 이 Client ID 를 받지 않았어요. 「공개(Public)」 앱의 ID 인지 봐 주세요.")
     got = res.json()

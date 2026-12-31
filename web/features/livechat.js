@@ -118,7 +118,7 @@
         const signed = Boolean(view[`${platform}_login`]);
         const now = view.login || {};
         for (const { input } of inputs) input.placeholder = keys ? "저장돼 있어요. 바꿀 때만 넣어요" : "";
-        login.hidden = !keys || signed;
+        login.hidden = !keys || (signed && view.level !== "err"); // 「다시 로그인해 주세요」라고 할 때는 단추도 보여요.
         logout.hidden = !signed;
         forget.hidden = !keys;
         const mine = now.platform === platform;

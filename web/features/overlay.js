@@ -52,7 +52,7 @@
       })
       .finally(() => {
         pending.set(key, pending.get(key) - 1);
-        paint(TW.getConfig(), key);
+        paint(TW.getConfig());
       }).catch(() => TW.toast("자막 설정 표시를 새로 고치지 못했어요.", "warn"));
   }
 
@@ -80,7 +80,7 @@
     const finish = () => {
       if (!adjusting.has(key)) return;
       window.setTimeout(() => {
-        if (!input.matches(":active") && adjusting.delete(key)) paint(TW.getConfig(), key);
+        if (!input.matches(":active") && adjusting.delete(key)) paint(TW.getConfig());
       }, 0);
     };
     input.addEventListener("lostpointercapture", finish);
@@ -183,7 +183,7 @@
     renew.disabled = Boolean(busy);
   }
 
-  function paint(cfg, settled) {
+  function paint(cfg) {
     if (!pending.get("overlay_enabled")) enabled.input.checked = Boolean(cfg.overlay_enabled);
     if (!pending.get("overlay_show_name")) named.input.checked = cfg.overlay_show_name !== false;
     hint.textContent = cfg.livechat_enabled && cfg.livechat_on_overlay && !cfg.pilot_enabled
@@ -191,8 +191,8 @@
       : "방송 화면에 캐릭터 대사만 투명하게 띄워요. 내가 쓴 말은 나오지 않아요.";
     for (const [part, value] of [[size, cfg.overlay_font_size], [hold, cfg.overlay_hold_sec]]) {
       const key = part.input.id;
-      // 실패한 막대만 되돌려요. 같은 막대를 다시 끄는 중이어도 새 값은 지켜요.
-      if (!pending.get(key) && !adjusting.has(key) && value !== undefined && (key === settled || document.activeElement !== part.input)) part.input.value = value;
+      // 저장 중이거나 끄는 중인 막대만 지키고, 나머지는 다른 창에서 바꾼 값도 따라가요.
+      if (!pending.get(key) && !adjusting.has(key) && value !== undefined) part.input.value = value;
       part.say();
     }
     paintAddress(cfg);

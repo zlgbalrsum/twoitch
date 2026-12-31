@@ -99,7 +99,7 @@ class _Live:
                     return
                 if not cfg.get("livechat_on_overlay") or not cfg.get("overlay_enabled"):
                     self._remove_captions_locked()
-                if not cfg["livechat_enabled"] and self._want is not None:
+                if not cfg["livechat_enabled"]:
                     self._login_stop.set()
                     self._login = {}
                 if cfg["livechat_secret_enc"] != self._enc:

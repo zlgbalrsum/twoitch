@@ -36,7 +36,7 @@ _STICKER_RE = re.compile(r"\[sticker:[^\]]*\]", re.IGNORECASE)
 _EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D]")
 _PAREN_ASCII_RE = re.compile(r"\([^()]*\)")
 _PAREN_WIDE_RE = re.compile(r"（[^（）]*）")
-_MARKDOWN_RE = re.compile(r"[*`#~]+")
+_MARKDOWN_RE = re.compile(r"[*`#]+|~{2,}|~(?!\s*\d)")  # 「1~2분」의 물결은 남겨요. 지우면 「12분」으로 읽어요.
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _OPENAI_TTS_PRESET_VOICES: tuple[str, ...] = (
