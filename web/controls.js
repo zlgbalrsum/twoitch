@@ -219,24 +219,36 @@
     box.append(input);
     for (const [name, move, mark] of [["빼기", "stepDown", "minus"], ["더하기", "stepUp", "plus"]]) {
       const button = make("button", `tally-btn is-${mark}`, { type: "button", tabindex: "-1", "aria-hidden": "true", "data-step": name });
-      let timer = 0, moved = false;
+      let timer = 0, moved = false, pointer = null;
       const step = () => {
-        if (input.disabled || input.readOnly || !input.isConnected || document.hidden) return stop();
+        if (input.disabled || input.readOnly || !input.isConnected || document.hidden ||
+            !button.getClientRects().length || button.closest("[inert]")) return stop();
         const before = input.value;
         input[move]();
         if (input.value === before) return;
         moved = true;
         tell(input, "input");
       };
-      const stop = () => {
+      const stop = (ev) => {
+        if (ev?.pointerId != null && ev.pointerId !== pointer) return;
         clearTimeout(timer);
         timer = 0;
+        pointer = null;
         window.removeEventListener("pointerup", stop, true);
         window.removeEventListener("pointercancel", stop, true);
+        window.removeEventListener("pointermove", track, true);
+        window.removeEventListener("keydown", stop, true);
+        document.removeEventListener("visibilitychange", stop);
         window.removeEventListener("blur", stop);
         window.removeEventListener("pagehide", stop);
         if (moved) tell(input, "change"); // 누르고 있던 동안은 한 번만 저장해요.
         moved = false;
+      };
+      // 손가락으로 끌면 브라우저가 누른 단추에 계속 신호를 줘요. 실제 위치도 확인해요.
+      const track = (ev) => {
+        if (ev.pointerId !== pointer) return;
+        const { left, top, right, bottom } = button.getBoundingClientRect();
+        if (ev.clientX < left || ev.clientX >= right || ev.clientY < top || ev.clientY >= bottom) stop();
       };
       const again = () => {
         // 칸이 잠기면 step 안에서 다음 반복까지 끊을 수 있게 먼저 예약해요.
@@ -246,14 +258,19 @@
       button.addEventListener("pointerdown", (ev) => {
         if (timer || ev.button || input.disabled || input.readOnly) return;
         ev.preventDefault();
+        pointer = ev.pointerId;
         if (ev.pointerType === "mouse") input.focus({ preventScroll: true }); // 폰에서는 자판이 튀어나오지 않게 해요.
         window.addEventListener("pointerup", stop, true);
         window.addEventListener("pointercancel", stop, true);
+        window.addEventListener("pointermove", track, true);
+        window.addEventListener("keydown", stop, true);
+        document.addEventListener("visibilitychange", stop);
         window.addEventListener("blur", stop);
         window.addEventListener("pagehide", stop);
         timer = setTimeout(again, 420);
         step();
       });
+      button.addEventListener("pointerleave", stop);
       button.addEventListener("mousedown", (ev) => ev.preventDefault());
       button.addEventListener("click", (ev) => ev.preventDefault()); // 이름표 안에 있어도 칸을 다시 누르지 않아요.
       button.addEventListener("contextmenu", (ev) => ev.preventDefault());
@@ -267,6 +284,11 @@
   const menu = make("div", "context-menu", { role: "menu", id: "contextMenu", "aria-label": "글 메뉴" });
   menu.hidden = true;
   let menuField = null, menuBefore = null, pasteBlocked = !navigator.clipboard?.readText;
+  let roomRevision = 0;
+  function roomChanged() {
+    roomRevision += 1;
+    closeMenu();
+  }
   if (!pasteBlocked) {
     navigator.permissions?.query({ name: "clipboard-read" }).then((found) => {
       const look = () => { pasteBlocked = found.state === "denied"; };
@@ -279,12 +301,13 @@
   async function paste(field) {
     // 읽는 동안 다른 창이 방을 바꾸면 빈 입력칸도 새 방의 것이에요.
     const rooms = document.getElementById("sessionSelect"), room = rooms?.value;
+    const revision = roomRevision;
     const active = document.activeElement;
     const { value, selectionStart, selectionEnd } = field;
     try {
       const text = await navigator.clipboard.readText();
       if (!text || !field.isConnected || field.disabled || field.readOnly) return;
-      if (rooms?.value !== room || document.activeElement !== active || field.value !== value
+      if (revision !== roomRevision || rooms?.value !== room || document.activeElement !== active || field.value !== value
           || field.selectionStart !== selectionStart || field.selectionEnd !== selectionEnd) {
         return toast("입력할 곳이 바뀌었어요. 다시 붙여넣어 주세요.", "warn");
       }
@@ -528,5 +551,5 @@
     tell(input, "input", "change");
   }, true);
 
-  window.TWControls = Object.freeze({ ask, titleOf, setFonts, useToast: (fn) => { toast = fn; } });
+  window.TWControls = Object.freeze({ ask, titleOf, setFonts, roomChanged, useToast: (fn) => { toast = fn; } });
 })();

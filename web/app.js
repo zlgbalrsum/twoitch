@@ -693,6 +693,8 @@
     sessions: [],
     activeSessionId: "",
     sessionBusy: false,
+    sessionRenameId: "",
+    sessionRenameDrafts: new Map(),
     sessionDeleteConfirmId: "",
     sessionDeleteConfirmTimer: null,
     memorySummarizing: false,
@@ -8441,6 +8443,7 @@
 
   function closeSessionRename() {
     const inside = el.sessionRenameRow?.contains?.(document.activeElement);
+    state.sessionRenameId = "";
     if (el.sessionRenameRow) el.sessionRenameRow.hidden = true;
     if (el.sessionRenameInput) el.sessionRenameInput.value = "";
     if (inside) el.btnSessionRename?.focus?.();
@@ -8448,6 +8451,7 @@
 
   function setSessionBusy(busy) {
     state.sessionBusy = Boolean(busy);
+    if (el.sessionRenameInput) el.sessionRenameInput.readOnly = state.sessionBusy;
     renderSessions();
     if (!busy && state.noteRoom !== state.activeSessionId) {
       syncNoteRoom({});
@@ -8620,16 +8624,18 @@
     const cur = findActiveSession();
     if (!cur) return;
     resetSessionDeleteConfirm();
-    el.sessionRenameInput.value = String(cur.title || cur.game_title || "");
+    state.sessionRenameId = String(cur.id);
+    el.sessionRenameInput.value = state.sessionRenameDrafts.get(state.sessionRenameId) ?? String(cur.title || cur.game_title || "");
+    state.sessionRenameDrafts.delete(state.sessionRenameId);
     el.sessionRenameRow.hidden = false;
     el.sessionRenameInput.focus();
   }
 
   async function saveSessionRename() {
-    if (state.sessionBusy || !el.sessionRenameInput) return;
-    const id = el.sessionSelect ? el.sessionSelect.value : "";
+    if (state.sessionBusy || !el.sessionRenameInput || el.sessionRenameRow?.hidden) return;
+    const id = state.sessionRenameId;
+    if (!id || id !== state.activeSessionId || id !== el.sessionSelect?.value) return;
     const title = el.sessionRenameInput.value.trim().slice(0, 60);
-    if (!id) return;
     if (!title) {
       showToast("대화방 이름을 입력하세요.", "warn");
       el.sessionRenameInput.focus();
@@ -8650,6 +8656,7 @@
         else state.sessions = state.sessions.map((s) => (s && String(s.id) === String(id) ? { ...s, title } : s));
         renderSessions();
       }
+      state.sessionRenameDrafts.delete(id);
       closeSessionRename();
       showToast("대화방 이름을 바꿨어요.", "ok");
     } catch (err) {
@@ -10910,6 +10917,18 @@
 
   function beginChatRoom(room, previous = state.messagesSessionId) {
     if (!room || !previous || room === previous) return;
+    // 다른 창에서 방을 바꿔도, 이미 연 편집과 글 메뉴는 원래 방에만 속해요.
+    window.TWControls?.roomChanged?.();
+    if (state.sessionRenameId && state.sessionRenameId !== room) {
+      const id = state.sessionRenameId;
+      const old = state.sessions.find(s => String(s?.id) === id);
+      const draft = el.sessionRenameInput.value;
+      if (old && draft !== String(old.title || old.game_title || "")) {
+        state.sessionRenameDrafts.set(id, draft);
+        if (!state.sessionBusy) showToast("대화방이 바뀌었어요. 이전 방에서 이름을 다시 누르면 이어서 고칠 수 있어요.", "info");
+      }
+      closeSessionRename();
+    }
     keepInlineDraft(previous, true);
     if (el.chatInput.value) state.composerDrafts.set(previous, el.chatInput.value);
     else state.composerDrafts.delete(previous);
