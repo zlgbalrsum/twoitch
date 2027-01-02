@@ -221,7 +221,7 @@
       const button = make("button", `tally-btn is-${mark}`, { type: "button", tabindex: "-1", "aria-hidden": "true", "data-step": name });
       let timer = 0, moved = false;
       const step = () => {
-        if (input.disabled || input.readOnly) return stop();
+        if (input.disabled || input.readOnly || !input.isConnected || document.hidden) return stop();
         const before = input.value;
         input[move]();
         if (input.value === before) return;
@@ -230,23 +230,29 @@
       };
       const stop = () => {
         clearTimeout(timer);
+        timer = 0;
         window.removeEventListener("pointerup", stop, true);
         window.removeEventListener("pointercancel", stop, true);
+        window.removeEventListener("blur", stop);
+        window.removeEventListener("pagehide", stop);
         if (moved) tell(input, "change"); // 누르고 있던 동안은 한 번만 저장해요.
         moved = false;
       };
       const again = () => {
-        step();
+        // 칸이 잠기면 step 안에서 다음 반복까지 끊을 수 있게 먼저 예약해요.
         timer = setTimeout(again, 60);
+        step();
       };
       button.addEventListener("pointerdown", (ev) => {
-        if (ev.button || input.disabled || input.readOnly) return;
+        if (timer || ev.button || input.disabled || input.readOnly) return;
         ev.preventDefault();
         if (ev.pointerType === "mouse") input.focus({ preventScroll: true }); // 폰에서는 자판이 튀어나오지 않게 해요.
-        step();
-        timer = setTimeout(again, 420);
         window.addEventListener("pointerup", stop, true);
         window.addEventListener("pointercancel", stop, true);
+        window.addEventListener("blur", stop);
+        window.addEventListener("pagehide", stop);
+        timer = setTimeout(again, 420);
+        step();
       });
       button.addEventListener("mousedown", (ev) => ev.preventDefault());
       button.addEventListener("click", (ev) => ev.preventDefault()); // 이름표 안에 있어도 칸을 다시 누르지 않아요.
@@ -271,11 +277,19 @@
   const WRITABLE = 'textarea, input:is(:not([type]), [type="text"], [type="search"], [type="password"], [type="number"], [type="url"], [type="email"], [type="tel"])';
 
   async function paste(field) {
+    // 읽는 동안 다른 창이 방을 바꾸면 빈 입력칸도 새 방의 것이에요.
+    const rooms = document.getElementById("sessionSelect"), room = rooms?.value;
+    const active = document.activeElement;
+    const { value, selectionStart, selectionEnd } = field;
     try {
       const text = await navigator.clipboard.readText();
-      if (!field.isConnected) return;
+      if (!text || !field.isConnected || field.disabled || field.readOnly) return;
+      if (rooms?.value !== room || document.activeElement !== active || field.value !== value
+          || field.selectionStart !== selectionStart || field.selectionEnd !== selectionEnd) {
+        return toast("입력할 곳이 바뀌었어요. 다시 붙여넣어 주세요.", "warn");
+      }
       field.focus({ preventScroll: true });
-      if (text) document.execCommand("insertText", false, text); // 되돌리기와 글자 수 한도가 그대로 먹어요.
+      if (document.activeElement === field) document.execCommand("insertText", false, text); // 되돌리기와 글자 수 한도가 그대로 먹어요.
     } catch {
       toast("브라우저가 붙여넣기를 막았어요. Ctrl+V로 붙여 주세요.", "warn");
     }
